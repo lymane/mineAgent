@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MineAgent · Minecraft 单机科技包 AI 参谋</title>
+<style>
+:root{color-scheme:dark;--mint:#72f6bd;--ink:#071321;--line:#25384a;--muted:#a8bacb}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{background:var(--ink);color:#f3f8fc;margin:0;font:16px/1.75 'Microsoft YaHei',sans-serif}
+a{color:inherit;text-decoration:none}
+.wrap{width:min(86%,1200px);margin:auto}
+header,nav,.brand,.actions,.split,footer,.modes{display:flex;align-items:center}
+header,footer,.split{justify-content:space-between}
+header{height:76px}
+.brand{font:bold 23px Arial;letter-spacing:-1px;gap:13px}
+.logo{width:32px;height:32px;display:grid;place-items:center;background:var(--mint);box-shadow:inset 0 -6px #219f84;clip-path:polygon(12% 0,88% 0,88% 12%,100% 12%,100% 88%,88% 88%,88% 100%,12% 100%,12% 88%,0 88%,0 12%,12% 12%)}
+.logo:after{content:'';height:8px;width:5px;background:var(--ink);box-shadow:11px 0 var(--ink);transform:translate(-5px,-2px)}
+nav{gap:34px;color:#c4d1de;font-size:14px}
+nav a:hover,footer a:hover{color:var(--mint)}
+.outline{border:1px solid #496374;border-radius:6px;padding:6px 16px}
+.hero{isolation:isolate;position:relative;background:#0c1931;overflow:hidden}
+canvas,.hero:after{position:absolute;inset:0;width:100%;height:100%;z-index:-1;image-rendering:pixelated}
+.hero:after{content:'';background:linear-gradient(90deg,#071321 1%,#081427ee 21%,#09152aaa 39%,transparent 62%),linear-gradient(transparent 81%,var(--ink))}
+.intro{padding:clamp(70px,7.2vw,126px) 0 clamp(86px,8vw,150px)}
+small{font: bold 13px/1.5 Consolas,monospace;color:var(--mint);letter-spacing:2px}
+small:before{content:'';display:inline-block;width:8px;height:8px;background:var(--mint);margin:0 11px 1px 0;box-shadow:0 0 12px #69ffb580}
+h1{font:900 clamp(68px,7.6vw,118px)/1.1 Arial;letter-spacing:-.065em;margin:14px 0 8px}
+h1 span,strong{color:var(--mint)}
+.subtitle{font-size:clamp(22px,2.15vw,36px);font-weight:700;letter-spacing:.03em}
+p{color:var(--muted);margin:12px 0}
+.intro p{color:#c2d2df;max-width:27em;font-size:17px;margin:18px 0 30px}
+.actions{gap:16px}
+.actions a{padding:11px 23px;font-weight:bold;border-radius:6px}
+.primary{background:var(--mint);color:#082422;box-shadow:0 4px #238771}
+.primary:hover{background:#a3ffdb}
+.actions .outline{background:#0c1e31cc}
+.outline:hover{border-color:var(--mint)}
+section.wrap{padding:62px 0;border-bottom:1px solid var(--line)}
+h2,h3{margin:0;line-height:1.4}
+h2{font-size:clamp(26px,2.6vw,38px);letter-spacing:-.04em}
+h3{font-size:21px}
+.modes{gap:6px;flex-wrap:wrap}
+button,input{font:inherit;color:inherit;background:#0c1d2d;border:1px solid var(--line);border-radius:6px}
+button{cursor:pointer;padding:8px 18px;font-size:15px;color:#bbccdc}
+button[aria-pressed=true]{color:var(--mint);background:#123132;border-color:#317565}
+button:hover{border-color:var(--mint)}
+.panel{margin-top:26px;background:#0d1e30;border:1px solid var(--line);border-radius:12px;display:grid;grid-template-columns:1fr 1fr;min-height:234px}
+.panel>div{padding:32px}
+.answer{border-left:1px dashed #385268;background:#0c2230;border-radius:0 12px 12px 0}
+.panel p{margin:8px 0 0}
+.inputs{display:flex;gap:16px;margin-top:18px}
+label{font-size:14px;color:#bdcddb}
+input{display:block;width:100%;margin-top:6px;padding:6px 10px;color:white;font-size:17px}
+.answer h3{margin-top:14px;color:var(--mint)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4%;margin-top:32px}
+.grid article{padding-top:20px;border-top:2px solid #348f82}
+.grid p,.road p{font-size:15px}
+.road{display:grid;grid-template-columns:1fr 1fr;gap:0 6%;margin-top:22px}
+details{border-bottom:1px solid var(--line);padding:16px 0}
+summary{cursor:pointer;font-weight:bold}
+summary strong{font:16px Consolas;margin:0 16px 0 6px}
+footer{color:var(--muted);padding:30px 0;font-size:14px}
+@media(max-width:900px){nav{gap:18px}.intro p{max-width:46%}.split{align-items:start;flex-direction:column;gap:18px}.panel>div{padding:22px}.inputs{gap:8px}}
+@media(max-width:720px){header{height:62px}nav a:not(.outline){display:none}.wrap{width:89%}.brand{font-size:20px}.logo{width:28px;height:28px}.intro{padding:42px 0 67vw}.intro p{max-width:none;font-size:15px;margin:14px 0 22px}h1{font-size:16vw}.subtitle{font-size:5.1vw}.actions a{padding:9px 16px;font-size:14px}canvas{inset:auto auto 0 -79%;width:188%;height:auto}.hero:after{background:linear-gradient(#0c1931 calc(100% - 78vw),transparent calc(100% - 56vw),transparent 94%,var(--ink))}.panel,.grid,.road{grid-template-columns:1fr;gap:0}.grid{gap:14px}.answer{border:0;border-top:1px dashed #385268;border-radius:0 0 12px 12px}button{padding:7px 12px;font-size:14px}section.wrap{padding:38px 0}.inputs label{flex:1}.panel>div{padding:18px}footer{font-size:12px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body id="top">
+<header class="wrap">
+  <a class="brand" href="#top"><i class="logo"></i>MineAgent</a>
+  <nav><a href="#demo">场景演示</a><a href="#how">工作原理</a><a href="#plan">开发路线</a><a class="outline" href="README.md" download>下载落地文档 ↓</a></nav>
+</header>
+<main>
+<section class="hero">
+  <canvas width="480" height="200" aria-hidden="true"></canvas>
+  <div class="wrap intro">
+    <small>项目预览 · 单机版</small>
+    <h1>Mine<span>Agent</span></h1>
+    <div class="subtitle">Minecraft 科技整合包 AI 参谋</div>
+    <p>照着攻略做，配方却对不上？让 AI 读懂你的存档，按本包配方算材料、规划下一步，帮你查出产线卡在哪里。</p>
+    <div class="actions"><a class="primary" href="#demo">体验模拟算料　→</a><a class="outline" href="#plan">查看开发路线</a></div>
+  </div>
+</section>
+<section class="wrap" id="demo">
+  <div class="split"><h2>试着问问参谋</h2><div class="modes" role="group" aria-label="切换模拟场景">
+    <button aria-pressed="true">材料计算</button><button aria-pressed="false">任务规划</button><button aria-pressed="false">产线排障</button>
+  </div></div>
+  <div class="panel">
+    <div><h3 id="question">做这些铁板，还差多少铁锭？</h3><p id="context">示例配方 · 3 个铁锭压成 4 块铁板</p>
+      <div class="inputs">
+        <label>目标铁板<input type="number" value="10" min="1" max="999999"></label>
+        <label>已有铁板<input type="number" value="0" min="0" max="999999"></label>
+        <label>已有铁锭<input type="number" value="5" min="0" max="999999"></label>
+      </div>
+    </div>
+    <div class="answer" aria-live="polite"><small>MineAgent · 模拟数据</small><h3 id="result"></h3><p id="detail"></p></div>
+  </div>
+</section>
+<section class="wrap" id="how">
+  <h2>参谋怎么了解你的世界？</h2>
+  <div class="grid">
+    <article><h3>读取游戏里的实际配方</h3><p>桥接 Mod 从单机世界读取已生效的配方和玩家状态。即使整合包改过配方，也能用本地数据核对攻略。</p></article>
+    <article><h3>逐批计算材料缺口</h3><p>本地程序把配方逐层拆开，扣掉能看见的库存。遇到读不到的仓库或特殊工艺，会标出哪些还需要你确认。</p></article>
+    <article><h3>记住每个存档的进度</h3><p>基地坐标、已建产线和下次要做的事按存档保存在本机。下次回来，可以从之前的计划接着玩。</p></article>
+  </div>
+</section>
+<section class="wrap" id="plan">
+  <h2>开发路线</h2><p>首期暂定 Minecraft 1.21.1 + NeoForge，仅支持单机。整合包可自由组合，特殊能力按安装的 Mod 逐步适配。</p>
+  <div class="road">
+    <details open><summary><strong>M1</strong>连接单机世界</summary><p>让 AI 通过 MCP 读取当前维度、坐标和手持物品。切换世界时结束旧会话。</p></details>
+    <details open><summary><strong>M2</strong>查询本包配方</summary><p>输入中文物品名称，查看实际生效的标准配方、每批产量和相关魔改脚本。</p></details>
+    <details><summary><strong>M3</strong>规划任务与记录基地</summary><p>结合 FTB Quests 进度和基地台账，列出可做的前置任务，并核对网络攻略。</p></details>
+    <details><summary><strong>M4</strong>计算材料与库存</summary><p>展开多级配方，扣除普通容器库存，处理批次余量、共享材料和循环配方。</p></details>
+    <details><summary><strong>M5</strong>定位产线故障</summary><p>比较机器两次采样的变化，结合供电、输入和输出空间，给出检查顺序。</p></details>
+    <details><summary><strong>M6</strong>扩展专属 Mod 支持</summary><p>按需接入 AE2 网络库存、Mekanism 化学品和 Create 应力网络等数据。</p></details>
+  </div>
+</section>
+</main>
+<footer class="wrap"><a href="README.md" download>MineAgent · 下载落地文档 ↓</a><a href="#top">返回顶部 ↑</a></footer>
+<script src="valley.js"></script>
+<script>
+const inputs = document.querySelector('.inputs');
+const fields = [...inputs.querySelectorAll('input')];
+const buttons = document.querySelectorAll('.modes button');
+const result = document.querySelector('#result');
+const detail = document.querySelector('#detail');
+function calculate() {
+  if (fields.some(field => !field.value || !field.validity.valid)) {
+    result.textContent = '请检查数量';
+    detail.textContent = '目标至少为 1，库存可以为 0。请输入不超过 999999 的整数。';
+    return;
+  }
+  const [target, plates, iron] = fields.map(field => field.valueAsNumber);
+  const batches = Math.ceil(Math.max(0,target - plates) / 4);
+  const missing = Math.max(0,batches * 3 - iron);
+  result.textContent = missing ? '还缺 ' + missing + ' 个铁锭' : '现有材料已足够';
+  detail.textContent = batches ? '需要生产 ' + batches + ' 批，消耗 ' + batches * 3 + ' 个铁锭，产出 ' + batches * 4 + ' 块铁板。加上已有铁板，完成目标后还剩 ' + (plates + batches * 4 - target) + ' 块。' : '已有铁板足够，无需开机。';
+}
+const scenes = [
+  ['做这些铁板，还差多少铁锭？','示例配方 · 3 个铁锭压成 4 块铁板'],
+  ['想做 ME 网络，先做哪个任务？','模拟任务书 · 已完成供电，压印器已解锁，处理器仍锁定。','先制作压印器','这个存档里，处理器任务需要先完成压印器任务。已有供电可以复用，接下来依次制作压印器和处理器，再检查控制器所需的材料。'],
+  ['粉碎机有电，为什么停了？','模拟采样 · 主世界 (128, 64, −40)，间隔 40 个游戏刻。','先检查输出箱和管道','两次采样都有原料和电量，输出槽一直是 64/64，进度没有变化。先取走一组产物，如果机器恢复运行，再检查下游箱子是否已满。']
+];
+buttons.forEach((button,index) => button.addEventListener('click', () => {
+  buttons.forEach(item => item.setAttribute('aria-pressed',item === button));
+  inputs.style.display = index === 0 ? 'flex' : 'none';
+  const [question,context,title,body] = scenes[index];
+  document.querySelector('#question').textContent = question;
+  document.querySelector('#context').textContent = context;
+  if (index === 0) return calculate();
+  result.textContent = title;
+  detail.textContent = body;
+}));
+inputs.addEventListener('input',calculate);
+calculate();
+</script>
+</body>
+</html>
