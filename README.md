@@ -1,6 +1,6 @@
 # MineAgent · Minecraft 单机科技包 AI 参谋
 
-**当前开发方案**　[v0.2 · 基于 Hindsight 的存档记忆](v0.2开发方案.md) 沿用 TypeScript Advisor，定义存档记忆、Agent 交互与验收流程。下文保留 v0.1 设计，服务选型和存档记忆以 v0.2 为准。
+**当前开发方案**　[v0.2 · 通过 Agent Harness 与游戏世界交互](v0.2开发方案.md) 以 Minecraft Mod、TypeScript MCP 服务和 MineAgent Skill 为核心。玩家通过宿主对话，自选原生记忆、Hindsight 或工作区文件。下文保留 v0.1 设计，开发以 v0.2 为准。
 
 **落地方案 v0.1 · 设计阶段**　[介绍页](index.html) 可在本地浏览器直接打开。当前交付为技术方案与交互示例，以下接口和验收条件均为开发草案。
 

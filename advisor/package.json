@@ -1,0 +1,22 @@
+{
+  "name": "@mineagent/advisor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MineAgent read-only advisor service (TypeScript skeleton with MockDataSource and BOM calculator)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "start": "node dist/src/mcp-server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  }
+}
