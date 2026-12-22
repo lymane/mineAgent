@@ -1,0 +1,1297 @@
+import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
+import type {
+  Capability,
+  DataEnvelope,
+  GameDataSource,
+  InventorySnapshot,
+  ItemStack,
+  ModInfo,
+  PackProfile,
+  PlayerContext,
+  QuestNode,
+  QuestProgress,
+  RecipeIngredient,
+  RecipeQueryInput,
+  RecipeQueryResult,
+  RecipeRecord,
+  WorldIdentity,
+} from "./contracts.js";
+import { AdvisorError } from "./errors.js";
+import { computeWorkspaceId } from "./workspace.js";
+
+/** Strict read-only allow-list of upstream AIM MCP tool names. */
+export const AIM_READ_ONLY_TOOLS = new Set<string>([
+  "mc_status",
+  "mc_inventory",
+  "mc_recipe",
+  "mc_quests",
+  "mc_knowledge",
+]);
+
+export interface AimMcpOptions {
+  /** Direct MCP endpoint URL, e.g. http://127.0.0.1:38121/mcp */
+  url?: string;
+  /** Bearer token from agentinminecraft.json */
+  token?: string;
+  /** Explicit path to config/agentinminecraft.json */
+  configPath?: string;
+  /** Explicit path to ~/.mcagent/active.json */
+  activeJsonPath?: string;
+  /** Explicit Minecraft instance root directory */
+  instancePath?: string;
+  /** Per-request timeout in ms (default 10000) */
+  timeoutMs?: number;
+  /** Custom fetch implementation for testing */
+  fetchFn?: typeof fetch;
+}
+
+interface ResolvedAimEndpoint {
+  url: string;
+  token?: string;
+  instancePath: string;
+}
+
+interface AimStatusPayload {
+  dist?: string;
+  running?: boolean;
+  version?: string;
+  tick?: number;
+  playerCount?: number;
+  world?: string;
+  worldSessionId?: string;
+  saveFolder?: string;
+  players?: Array<{
+    name?: string;
+    uuid?: string;
+    dim?: string;
+    x?: number;
+    y?: number;
+    z?: number;
+    health?: number;
+    food?: number;
+    gameMode?: string;
+  }>;
+  client?: {
+    worldLoaded?: boolean;
+    screen?: string;
+  };
+  bridge?: {
+    mod?: string;
+    port?: number;
+    dist?: string;
+    allowCommands?: boolean;
+    allowWrite?: boolean;
+  };
+}
+
+interface AimKnowledgePayload {
+  minecraft?: string;
+  bridgeVersion?: string;
+  mods?: Array<{ id?: string; name?: string; version?: string }>;
+}
+
+export interface LogTailInspection {
+  openToLan: boolean;
+  reloadCount: number;
+}
+
+export interface ParsedAimInventory {
+  playerName: string;
+  selectedSlot: number | null;
+  slots: Map<number, ItemStack>;
+  items: ItemStack[];
+}
+
+export interface ParsedSnbtQuestMeta {
+  id: string;
+  dependencies: string[];
+  dependencyMode: "all" | "any";
+}
+
+function readTailUtf8(filePath: string, maxBytes = 256 * 1024): string | null {
+  if (!existsSync(filePath)) return null;
+  let fd: number | null = null;
+  try {
+    const stat = statSync(filePath);
+    const size = stat.size;
+    const length = Math.min(size, maxBytes);
+    const start = Math.max(0, size - length);
+    const buf = Buffer.allocUnsafe(length);
+    fd = openSync(filePath, "r");
+    const bytesRead = readSync(fd, buf, 0, length, start);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+/**
+ * Inspects the segment of logs/latest.log after the most recent world load to detect
+ * Open-to-LAN hosting and /reload invocations without modifying any game files.
+ */
+export function inspectLatestLogTail(logText: string): LogTailInspection {
+  const lines = logText.split(/\r?\n/);
+  let startIdx = 0;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i] ?? "";
+    if (
+      line.includes("Starting integrated minecraft server") ||
+      line.includes("[mcagent] world loaded:")
+    ) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  let openToLan = false;
+  let reloadCount = 0;
+
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (
+      line.includes("Started serving on ") ||
+      line.includes("Local game hosted on port ") ||
+      line.includes("commands.publish.started")
+    ) {
+      openToLan = true;
+    }
+    if (
+      line.includes("Reloading!") ||
+      line.includes("commands.reload.success") ||
+      (i > startIdx && line.includes("[Server thread/INFO]") && line.includes("Reloading ResourceManager"))
+    ) {
+      reloadCount += 1;
+    }
+  }
+
+  return { openToLan, reloadCount };
+}
+
+/**
+ * Minimal read-only NBT scanner to extract Data.WorldGenSettings.seed (or Data.RandomSeed)
+ * from a gzipped Minecraft level.dat file for same-path world recreation detection.
+ */
+export function extractWorldSeedFromLevelDat(rawBuffer: Buffer): string | null {
+  try {
+    const buf =
+      rawBuffer.length >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b
+        ? gunzipSync(rawBuffer)
+        : rawBuffer;
+
+    let offset = 0;
+    const readU8 = (): number => buf.readUInt8(offset++);
+    const readU16 = (): number => {
+      const v = buf.readUInt16BE(offset);
+      offset += 2;
+      return v;
+    };
+    const readI32 = (): number => {
+      const v = buf.readInt32BE(offset);
+      offset += 4;
+      return v;
+    };
+    const readI64 = (): bigint => {
+      const v = buf.readBigInt64BE(offset);
+      offset += 8;
+      return v;
+    };
+    const readStr = (): string => {
+      const len = readU16();
+      const s = buf.subarray(offset, offset + len).toString("utf8");
+      offset += len;
+      return s;
+    };
+
+    let foundSeed: string | null = null;
+
+    const skipTag = (tagType: number, path: string[]): void => {
+      if (offset >= buf.length) return;
+      switch (tagType) {
+        case 0:
+          return;
+        case 1:
+          offset += 1;
+          return;
+        case 2:
+          offset += 2;
+          return;
+        case 3:
+          offset += 4;
+          return;
+        case 4: {
+          const val = readI64();
+          const joined = path.join(".");
+          if (joined === "Data.WorldGenSettings.seed" || (joined === "Data.RandomSeed" && !foundSeed)) {
+            foundSeed = val.toString();
+          }
+          return;
+        }
+        case 5:
+          offset += 4;
+          return;
+        case 6:
+          offset += 8;
+          return;
+        case 7: {
+          const len = readI32();
+          offset += len;
+          return;
+        }
+        case 8: {
+          const len = readU16();
+          offset += len;
+          return;
+        }
+        case 9: {
+          const elemType = readU8();
+          const len = readI32();
+          for (let i = 0; i < len; i += 1) {
+            skipTag(elemType, path);
+          }
+          return;
+        }
+        case 10: {
+          while (offset < buf.length) {
+            const childType = readU8();
+            if (childType === 0) break;
+            const name = readStr();
+            skipTag(childType, [...path, name]);
+          }
+          return;
+        }
+        case 11: {
+          const len = readI32();
+          offset += len * 4;
+          return;
+        }
+        case 12: {
+          const len = readI32();
+          offset += len * 8;
+          return;
+        }
+        default:
+          throw new Error(`Unsupported NBT tag ${tagType}`);
+      }
+    };
+
+    const rootType = readU8();
+    if (rootType !== 10) return null;
+    readStr(); // root name
+    skipTag(10, []);
+    return foundSeed;
+  } catch {
+    return null;
+  }
+}
+
+export function computeSaveFingerprint(savePath: string): string | undefined {
+  if (!existsSync(savePath)) return undefined;
+  const parts: string[] = [];
+
+  const levelDat = join(savePath, "level.dat");
+  if (existsSync(levelDat)) {
+    try {
+      const seed = extractWorldSeedFromLevelDat(readFileSync(levelDat));
+      if (seed) {
+        parts.push(`seed=${seed}`);
+      }
+    } catch {
+      // ignore read errors while Minecraft is saving
+    }
+  }
+
+  // datapacks/ is created once on world creation and never overwritten on restart.
+  const anchorDir = existsSync(join(savePath, "datapacks")) ? join(savePath, "datapacks") : savePath;
+  try {
+    const birthSec = Math.floor(statSync(anchorDir).birthtimeMs / 1000);
+    if (Number.isFinite(birthSec) && birthSec > 0) {
+      parts.push(`birth=${birthSec}`);
+    }
+  } catch {
+    // ignore stat errors
+  }
+
+  return parts.length > 0 ? parts.join(";") : undefined;
+}
+
+export function parseAimInventoryText(text: string): ParsedAimInventory {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let playerName = "";
+  let selectedSlot: number | null = null;
+  const slots = new Map<number, ItemStack>();
+  const aggregated = new Map<string, ItemStack>();
+
+  for (const line of lines) {
+    const headerMatch = /^player=(\S+)\s+selected=(\d+)/.exec(line);
+    if (headerMatch && headerMatch[1] && headerMatch[2]) {
+      playerName = headerMatch[1];
+      selectedSlot = Number.parseInt(headerMatch[2], 10);
+      continue;
+    }
+
+    const slotMatch = /^slot(\d+):\s+(\S+)\s+x(\d+)(?:\s+\("(.*)"\))?$/.exec(line);
+    if (slotMatch && slotMatch[1] && slotMatch[2] && slotMatch[3]) {
+      const slotIdx = Number.parseInt(slotMatch[1], 10);
+      const itemId = slotMatch[2];
+      const count = Number.parseInt(slotMatch[3], 10);
+      const displayName = slotMatch[4];
+      const stack: ItemStack = {
+        itemId,
+        count,
+        ...(displayName ? { displayName } : {}),
+      };
+      slots.set(slotIdx, stack);
+
+      const existing = aggregated.get(itemId);
+      if (existing) {
+        existing.count += count;
+      } else {
+        aggregated.set(itemId, { ...stack });
+      }
+    }
+  }
+
+  return {
+    playerName,
+    selectedSlot,
+    slots,
+    items: [...aggregated.values()],
+  };
+}
+
+export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unparsedCount: number } {
+  const lines = text.split(/\r?\n/);
+  let inProducedBy = false;
+  const recipes: RecipeRecord[] = [];
+  let unparsedCount = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("== produced by")) {
+      inProducedBy = true;
+      continue;
+    }
+    if (trimmed.startsWith("==")) {
+      inProducedBy = false;
+      continue;
+    }
+    if (!inProducedBy) continue;
+
+    // Example:
+    // allthemods:universal_press  -> 1x kubejs:universal_press  <- 1x megacells:sky_steel_ingot + ...
+    // extendedae:slicing/universal_press  -> 1x kubejs:universal_press
+    const lineMatch = /^(\S+)\s+->\s+(\d+)x\s+(\S+)(?:\s+<-\s+(.+))?$/.exec(trimmed);
+    if (!lineMatch || !lineMatch[1] || !lineMatch[2] || !lineMatch[3]) {
+      unparsedCount += 1;
+      continue;
+    }
+
+    const recipeId = lineMatch[1];
+    const outAmount = Number.parseInt(lineMatch[2], 10);
+    const outItemId = lineMatch[3];
+    const rawInputs = lineMatch[4];
+
+    const isModpackOverride =
+      recipeId.startsWith("kubejs:") ||
+      recipeId.startsWith("allthemods:") ||
+      recipeId.startsWith("atm:");
+    const source = isModpackOverride
+      ? "runtime:RecipeManager (modpack/KubeJS)"
+      : "runtime:RecipeManager";
+
+    if (!rawInputs) {
+      unparsedCount += 1;
+      recipes.push({
+        recipeId,
+        process: inferProcessFromRecipeId(recipeId),
+        inputs: [],
+        outputs: [{ itemId: outItemId, amount: outAmount }],
+        source,
+        sourceNotes: "Upstream AIM could not inspect inputs for this modded recipe type.",
+        incomplete: true,
+      });
+      continue;
+    }
+
+    const mergedInputs = new Map<string, RecipeIngredient>();
+    let hasTagAlternatives = false;
+
+    for (const part of rawInputs.split(/\s+\+\s+/)) {
+      const token = part.trim();
+      if (!token || token === "(empty)") continue;
+      const inMatch = /^(\d+)x\s+(\S+)(?:\s+\(1 of (\d+)\))?$/.exec(token);
+      if (!inMatch || !inMatch[1] || !inMatch[2]) continue;
+      const qty = Number.parseInt(inMatch[1], 10);
+      const itemId = inMatch[2];
+      const altCount = inMatch[3] ? Number.parseInt(inMatch[3], 10) : 1;
+      if (altCount > 1) hasTagAlternatives = true;
+
+      const existing = mergedInputs.get(itemId);
+      if (existing) {
+        existing.amount += qty;
+      } else {
+        mergedInputs.set(itemId, {
+          itemId,
+          candidates: [itemId],
+          amount: qty,
+        });
+      }
+    }
+
+    recipes.push({
+      recipeId,
+      process: inferProcessFromRecipeId(recipeId),
+      inputs: [...mergedInputs.values()],
+      outputs: [{ itemId: outItemId, amount: outAmount }],
+      source,
+      ...(hasTagAlternatives
+        ? { sourceNotes: "Some ingredients have multiple tag candidates; AIM reports the primary representative item." }
+        : {}),
+    });
+  }
+
+  // Prefer complete recipes and standard/pack recipes over niche decompression/recycling recipes
+  // when BOM selects a default route without explicit preferredRecipes.
+  const recipePriority = (r: RecipeRecord): number => {
+    if (r.incomplete) return 40;
+    const id = r.recipeId.toLowerCase();
+    if (id.includes("decompress") || id.includes("uncraft") || id.includes("recycling") || id.includes("transmutation")) {
+      return 30;
+    }
+    if (id.startsWith("allthemods:") || id.startsWith("kubejs:")) return 5;
+    if (id.startsWith("minecraft:") && !id.includes("_from_")) return 10;
+    if (id.startsWith("minecraft:")) return 15;
+    return 20;
+  };
+  recipes.sort((a, b) => recipePriority(a) - recipePriority(b));
+
+  return { recipes, unparsedCount };
+}
+
+function inferProcessFromRecipeId(recipeId: string): string {
+  const lower = recipeId.toLowerCase();
+  if (lower.includes("/inscriber/") || lower.includes("inscriber")) return "ae2:inscriber";
+  if (lower.includes("/slicing/") || lower.includes("crystal_assembler")) return "extendedae:machine";
+  if (lower.includes("/pressing/") || lower.includes("press")) return "modded:pressing";
+  if (lower.includes("/smelting/") || lower.includes("smelt")) return "minecraft:smelting";
+  if (lower.includes("/blasting/")) return "minecraft:blasting";
+  if (lower.includes("/crushing/")) return "modded:crushing";
+  if (lower.includes("/sieve/")) return "exdeorum:sieve";
+  return "minecraft:crafting";
+}
+
+function stripMcFormatting(text: string): string {
+  return text.replace(/[&§][0-9a-fk-or]/gi, "").trim();
+}
+
+export function hexQuestIdToSignedLongString(hexId: string): string | null {
+  const cleaned = hexId.trim();
+  if (!/^[0-9a-fA-F]{1,16}$/.test(cleaned)) return null;
+  try {
+    return BigInt.asIntN(64, BigInt(`0x${cleaned}`)).toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lightweight SNBT extractor for FTB Quests chapter files to obtain dependency edges
+ * and dependency_requirement ("all" | "any") while keeping 64-bit IDs as exact strings.
+ */
+export function parseFtbQuestSnbt(snbt: string): Map<string, ParsedSnbtQuestMeta> {
+  const result = new Map<string, ParsedSnbtQuestMeta>();
+  const questsIdx = snbt.indexOf("quests:");
+  if (questsIdx < 0) return result;
+  const listStart = snbt.indexOf("[", questsIdx);
+  if (listStart < 0) return result;
+
+  // Walk quest objects at depth 1 inside quests: [ { ... }, { ... } ]
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let objStart = -1;
+
+  for (let i = listStart + 1; i < snbt.length; i += 1) {
+    const ch = snbt[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0 && objStart >= 0) {
+        const block = snbt.slice(objStart, i + 1);
+        parseSingleQuestBlock(block, result);
+        objStart = -1;
+      }
+    } else if (ch === "]" && depth === 0) {
+      break;
+    }
+  }
+
+  return result;
+}
+
+function parseSingleQuestBlock(block: string, out: Map<string, ParsedSnbtQuestMeta>): void {
+  // Top-level id inside quest object appears with single-tab or matching indentation, or outside nested blocks.
+  // Strip nested [...] and {...} except dependencies:[...] to safely match top-level id and dependency_requirement.
+  const depMatch = /dependencies:\s*\[([^\]]*)\]/s.exec(block);
+  const dependencies: string[] = [];
+  if (depMatch?.[1]) {
+    for (const m of depMatch[1].matchAll(/"([0-9a-fA-F]{1,16})"/g)) {
+      const hex = m[1];
+      if (!hex) continue;
+      const dec = hexQuestIdToSignedLongString(hex);
+      if (dec) dependencies.push(dec);
+    }
+  }
+
+  const reqMatch = /dependency_requirement:\s*"([^"]+)"/.exec(block);
+  const reqVal = reqMatch?.[1] ?? "all_completed";
+  const dependencyMode: "all" | "any" =
+    reqVal === "one_completed" || reqVal === "one_started" ? "any" : "all";
+
+  // Find top-level `id: "HEX"` at brace depth 1.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let topLevelText = "";
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i];
+    if (inString) {
+      if (depth === 1) topLevelText += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      if (depth === 1) topLevelText += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+    } else if (depth === 1) {
+      topLevelText += ch;
+    }
+  }
+
+  const idMatch = /\bid:\s*"([0-9a-fA-F]{1,16})"/.exec(topLevelText);
+  if (!idMatch?.[1]) return;
+  const decId = hexQuestIdToSignedLongString(idMatch[1]);
+  if (!decId) return;
+
+  out.set(decId, { id: decId, dependencies, dependencyMode });
+}
+
+export function parseAimQuestsText(
+  text: string,
+  snbtMeta?: Map<string, ParsedSnbtQuestMeta>
+): QuestProgress {
+  const lines = text.split(/\r?\n/);
+  let teamId = "unknown";
+  let teamName = "unknown";
+  let currentChapter = "General";
+  const rawNodes: Array<{ id: string; title: string; chapter: string; completed: boolean }> = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const teamMatch = /^team:\s+(.+?)\s+\(([^)]+)\)$/.exec(trimmed);
+    if (teamMatch && teamMatch[1] && teamMatch[2]) {
+      teamName = teamMatch[1].trim();
+      teamId = teamMatch[2].trim();
+      continue;
+    }
+
+    const chapterMatch = /^==\s+(.+?)\s+\[id=(-?\d+)\].*==$/.exec(trimmed);
+    if (chapterMatch?.[1]) {
+      currentChapter = stripMcFormatting(chapterMatch[1]) || "General";
+      continue;
+    }
+
+    const questMatch = /^\[(x| )\]\s+(.+?)\s+id=(-?\d+)\b/.exec(trimmed);
+    if (questMatch && questMatch[1] && questMatch[2] && questMatch[3]) {
+      const completed = questMatch[1] === "x";
+      const title = stripMcFormatting(questMatch[2]);
+      const id = questMatch[3];
+      rawNodes.push({ id, title, chapter: currentChapter, completed });
+    }
+  }
+
+  const completedSet = new Set<string>(rawNodes.filter((n) => n.completed).map((n) => n.id));
+  const nodes: QuestNode[] = rawNodes.map((n) => {
+    const meta = snbtMeta?.get(n.id);
+    const dependencies = meta?.dependencies ?? [];
+    const dependencyMode = meta?.dependencyMode ?? "all";
+    let unlocked = true;
+    if (dependencies.length > 0) {
+      unlocked =
+        dependencyMode === "any"
+          ? dependencies.some((dep) => completedSet.has(dep))
+          : dependencies.every((dep) => completedSet.has(dep));
+    }
+    return {
+      id: n.id,
+      title: n.title,
+      chapter: n.chapter,
+      completed: n.completed,
+      unlocked: n.completed || unlocked,
+      dependencyMode,
+      dependencies,
+    };
+  });
+
+  return { teamId, teamName, nodes };
+}
+
+export class AimMcpDataSource implements GameDataSource {
+  readonly kind = "aim_mcp" as const;
+
+  private readonly options: AimMcpOptions;
+  private readonly fetchFn: typeof fetch;
+  private readonly timeoutMs: number;
+
+  private mcpSessionId: string | null = null;
+  private rpcId = 1;
+  private cachedEndpoint: ResolvedAimEndpoint | null = null;
+  private cachedKnowledge: { sessionId: string; payload: AimKnowledgePayload; toolNames: Set<string> } | null = null;
+  private cachedSnbtMeta: { instancePath: string; meta: Map<string, ParsedSnbtQuestMeta> } | null = null;
+  private recipeCacheKey = "";
+  private recipeCache = new Map<string, RecipeRecord[]>();
+  private displayNameToItemId = new Map<string, string>();
+
+  constructor(options: AimMcpOptions = {}) {
+    this.options = options;
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.timeoutMs = options.timeoutMs ?? 10000;
+  }
+
+  private resolveEndpoint(): ResolvedAimEndpoint {
+    if (this.options.url && this.options.instancePath) {
+      return {
+        url: this.options.url,
+        token: this.options.token,
+        instancePath: this.options.instancePath,
+      };
+    }
+
+    let configPath = this.options.configPath;
+    if (!configPath) {
+      const activePath =
+        this.options.activeJsonPath ?? join(homedir(), ".mcagent", "active.json");
+      if (!existsSync(activePath)) {
+        throw new AdvisorError(
+          "BRIDGE_OFFLINE",
+          `AIM active bridge file not found at "${activePath}". Start Minecraft with AIM loaded and enter a singleplayer world.`
+        );
+      }
+      try {
+        const active = JSON.parse(readFileSync(activePath, "utf8")) as { configPath?: string };
+        configPath = active.configPath;
+      } catch (err) {
+        throw new AdvisorError(
+          "BRIDGE_OFFLINE",
+          `Failed to read AIM active.json at "${activePath}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    if (!configPath || !existsSync(configPath)) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `AIM config file not found at "${configPath ?? "<unset>"}".`
+      );
+    }
+
+    try {
+      const cfg = JSON.parse(readFileSync(configPath, "utf8")) as {
+        host?: string;
+        port?: number;
+        token?: string;
+      };
+      const host = cfg.host || "127.0.0.1";
+      const port = cfg.port ?? 38121;
+      const instancePath = this.options.instancePath ?? resolve(dirname(configPath), "..");
+      const endpoint: ResolvedAimEndpoint = {
+        url: this.options.url ?? `http://${host}:${port}/mcp`,
+        token: this.options.token ?? cfg.token,
+        instancePath,
+      };
+      if (this.cachedEndpoint && this.cachedEndpoint.url !== endpoint.url) {
+        this.mcpSessionId = null;
+      }
+      this.cachedEndpoint = endpoint;
+      return endpoint;
+    } catch (err) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `Failed to parse AIM config at "${configPath}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  private async rpcRaw(
+    endpoint: ResolvedAimEndpoint,
+    method: string,
+    params: Record<string, unknown> | undefined,
+    includeSession: boolean
+  ): Promise<{ status: number; sessionId: string | null; json: Record<string, unknown> }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      };
+      if (endpoint.token) {
+        headers.Authorization = `Bearer ${endpoint.token}`;
+      }
+      if (includeSession && this.mcpSessionId) {
+        headers["Mcp-Session-Id"] = this.mcpSessionId;
+      }
+
+      const id = this.rpcId++;
+      const res = await this.fetchFn(endpoint.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} }),
+        signal: controller.signal,
+      });
+      const sid = res.headers.get("mcp-session-id");
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      if (text.trim().length > 0) {
+        json = JSON.parse(text) as Record<string, unknown>;
+      }
+      return { status: res.status, sessionId: sid, json };
+    } catch (err) {
+      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+        throw new AdvisorError("TIMEOUT", `AIM MCP request "${method}" timed out after ${this.timeoutMs}ms.`);
+      }
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `Unable to reach AIM MCP bridge at "${endpoint.url}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async ensureMcpSession(endpoint: ResolvedAimEndpoint): Promise<void> {
+    if (this.mcpSessionId) return;
+    const init = await this.rpcRaw(
+      endpoint,
+      "initialize",
+      {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "mineagent-advisor", version: "0.2.0" },
+      },
+      false
+    );
+    if (init.status !== 200 || !init.sessionId) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `AIM MCP initialize failed with HTTP ${init.status}.`
+      );
+    }
+    this.mcpSessionId = init.sessionId;
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "Mcp-Session-Id": this.mcpSessionId,
+    };
+    if (endpoint.token) {
+      headers.Authorization = `Bearer ${endpoint.token}`;
+    }
+    await this.fetchFn(endpoint.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    }).catch(() => {
+      // notification failure is non-fatal if session is already established
+    });
+  }
+
+  private async callReadOnlyTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
+    if (!AIM_READ_ONLY_TOOLS.has(toolName)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Upstream AIM tool "${toolName}" is blocked by MineAgent read-only policy.`
+      );
+    }
+
+    await this.ensureMcpSession(endpoint);
+    let res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
+    if (res.status === 404 || res.status === 400) {
+      this.mcpSessionId = null;
+      await this.ensureMcpSession(endpoint);
+      res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
+    }
+
+    if (res.status !== 200) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `AIM tool "${toolName}" failed with HTTP ${res.status}.`
+      );
+    }
+
+    const result = res.json.result as
+      | { content?: Array<{ type?: string; text?: string }>; isError?: boolean }
+      | undefined;
+    const text = result?.content?.map((c) => c.text ?? "").join("\n") ?? "";
+    if (result?.isError) {
+      throw new AdvisorError("CAPABILITY_UNAVAILABLE", `AIM tool "${toolName}" returned error: ${text}`);
+    }
+    return text;
+  }
+
+  private async listUpstreamToolNames(endpoint: ResolvedAimEndpoint): Promise<Set<string>> {
+    await this.ensureMcpSession(endpoint);
+    const res = await this.rpcRaw(endpoint, "tools/list", {}, true);
+    const tools = ((res.json.result as { tools?: Array<{ name?: string }> } | undefined)?.tools ?? []);
+    return new Set(tools.map((t) => t.name).filter((n): n is string => typeof n === "string"));
+  }
+
+  private async getLiveContext(
+    expectedSessionId?: string,
+    expectedDataRevision?: number
+  ): Promise<{
+    endpoint: ResolvedAimEndpoint;
+    status: AimStatusPayload;
+    world: WorldIdentity;
+    worldId: string;
+    sessionId: string;
+    dataRevision: number;
+    sampledAt: string;
+  }> {
+    const endpoint = this.resolveEndpoint();
+    const rawText = await this.callReadOnlyTool(endpoint, "mc_status");
+    let status: AimStatusPayload;
+    try {
+      status = JSON.parse(rawText) as AimStatusPayload;
+    } catch (err) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        `Failed to parse mc_status JSON: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const worldLoaded = status.client?.worldLoaded ?? Boolean(status.saveFolder);
+    if (!status.running || !worldLoaded || !status.saveFolder || !status.worldSessionId) {
+      throw new AdvisorError(
+        "BRIDGE_OFFLINE",
+        "Minecraft is not currently loaded into an active singleplayer world."
+      );
+    }
+
+    const logTail = readTailUtf8(join(endpoint.instancePath, "logs", "latest.log"));
+    const logInfo = logTail ? inspectLatestLogTail(logTail) : { openToLan: false, reloadCount: 0 };
+    const isClient = status.dist === "client";
+    const multiPlayers = (status.playerCount ?? 0) > 1;
+    const openToLan = logInfo.openToLan || multiPlayers;
+
+    if (!isClient || openToLan) {
+      throw new AdvisorError(
+        "NOT_SINGLEPLAYER",
+        openToLan
+          ? "World is open to LAN (or has multiple players); MineAgent world queries are disabled outside private singleplayer."
+          : "Connected bridge is not a private singleplayer client; world queries are disabled."
+      );
+    }
+
+    const savePath = join(endpoint.instancePath, "saves", status.saveFolder);
+    const saveFingerprint = computeSaveFingerprint(savePath);
+    const world: WorldIdentity = {
+      instancePath: endpoint.instancePath,
+      savePath,
+      displayName: status.saveFolder,
+      ...(saveFingerprint ? { saveFingerprint } : {}),
+      isSingleplayer: true,
+      openToLan: false,
+    };
+
+    const worldId = computeWorkspaceId(world);
+    const sessionId = status.worldSessionId;
+    const dataRevision = 1 + logInfo.reloadCount;
+
+    if (expectedSessionId !== undefined && expectedSessionId !== sessionId) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        `Session "${expectedSessionId}" is no longer active; call pack_get_profile to refresh.`,
+        {
+          activeWorldId: worldId,
+          activeSessionId: sessionId,
+          currentDataRevision: dataRevision,
+        }
+      );
+    }
+
+    if (expectedDataRevision !== undefined && expectedDataRevision !== dataRevision) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        `Recipe revision ${expectedDataRevision} is stale; current revision is ${dataRevision}.`,
+        {
+          activeWorldId: worldId,
+          activeSessionId: sessionId,
+          currentDataRevision: dataRevision,
+        }
+      );
+    }
+
+    const cacheKey = `${worldId}:${sessionId}:${dataRevision}`;
+    if (this.recipeCacheKey !== cacheKey) {
+      this.recipeCacheKey = cacheKey;
+      this.recipeCache.clear();
+    }
+
+    return {
+      endpoint,
+      status,
+      world,
+      worldId,
+      sessionId,
+      dataRevision,
+      sampledAt: new Date().toISOString(),
+    };
+  }
+
+  private async getKnowledgeCached(
+    endpoint: ResolvedAimEndpoint,
+    sessionId: string
+  ): Promise<{ payload: AimKnowledgePayload; toolNames: Set<string> }> {
+    if (this.cachedKnowledge && this.cachedKnowledge.sessionId === sessionId) {
+      return {
+        payload: this.cachedKnowledge.payload,
+        toolNames: this.cachedKnowledge.toolNames,
+      };
+    }
+
+    const [rawKnow, toolNames] = await Promise.all([
+      this.callReadOnlyTool(endpoint, "mc_knowledge"),
+      this.listUpstreamToolNames(endpoint),
+    ]);
+    let payload: AimKnowledgePayload = {};
+    try {
+      payload = JSON.parse(rawKnow) as AimKnowledgePayload;
+    } catch {
+      payload = {};
+    }
+    this.cachedKnowledge = { sessionId, payload, toolNames };
+    return { payload, toolNames };
+  }
+
+  private loadSnbtQuestMetaCached(instancePath: string): Map<string, ParsedSnbtQuestMeta> {
+    if (this.cachedSnbtMeta && this.cachedSnbtMeta.instancePath === instancePath) {
+      return this.cachedSnbtMeta.meta;
+    }
+    const meta = new Map<string, ParsedSnbtQuestMeta>();
+    const chaptersDir = join(instancePath, "config", "ftbquests", "quests", "chapters");
+    if (existsSync(chaptersDir)) {
+      try {
+        for (const file of readdirSync(chaptersDir)) {
+          if (!file.endsWith(".snbt")) continue;
+          const content = readFileSync(join(chaptersDir, file), "utf8");
+          for (const [id, entry] of parseFtbQuestSnbt(content)) {
+            meta.set(id, entry);
+          }
+        }
+      } catch {
+        // ignore unreadable chapter files
+      }
+    }
+    this.cachedSnbtMeta = { instancePath, meta };
+    return meta;
+  }
+
+  async getProfile(sessionId?: string): Promise<DataEnvelope<PackProfile>> {
+    const live = await this.getLiveContext(sessionId);
+    const { payload: know, toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+
+    const mods: ModInfo[] = (know.mods ?? [])
+      .filter((m): m is { id: string; version?: string } => typeof m.id === "string")
+      .map((m) => ({ id: m.id, version: m.version ?? "unknown" }));
+
+    const neoForgeMod = mods.find((m) => m.id === "neoforge");
+    const fabricMod = mods.find((m) => m.id === "fabricloader");
+    const forgeMod = mods.find((m) => m.id === "forge");
+
+    const loader = neoForgeMod
+      ? "neoforge"
+      : fabricMod
+        ? "fabric"
+        : forgeMod
+          ? "forge"
+          : "unknown";
+    const loaderVersion = neoForgeMod?.version ?? fabricMod?.version ?? forgeMod?.version ?? "unknown";
+
+    const capabilities: Capability[] = ["player.state", "recipes.query", "storage.snapshot"];
+    const hasFtbQuests = toolNames.has("mc_quests") && mods.some((m) => m.id === "ftbquests");
+    if (hasFtbQuests) {
+      capabilities.push("quests.progress");
+    }
+
+    const notes: string[] = [
+      `Connected to live AIM bridge v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
+      "AIM mc_recipe inspects RecipeManager outputs; custom mod machine inputs without standard ingredient exposure are flagged incomplete: true.",
+    ];
+    if (live.status.bridge?.allowCommands) {
+      notes.push("Upstream AIM config has allowCommands=true; MineAgent enforces a strict read-only tool allow-list.");
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: {
+        world: live.world,
+        mcVersion: live.status.version ?? know.minecraft ?? "unknown",
+        loader,
+        loaderVersion,
+        mods,
+        capabilities,
+        coverage: {
+          recipes: "partial_modded",
+          notes,
+        },
+      },
+    };
+  }
+
+  async getPlayerContext(sessionId?: string): Promise<DataEnvelope<PlayerContext>> {
+    const live = await this.getLiveContext(sessionId);
+    const player = live.status.players?.[0];
+    if (!player) {
+      throw new AdvisorError("BRIDGE_OFFLINE", "No active player found in singleplayer world.");
+    }
+
+    let mainHand: ItemStack | null = null;
+    try {
+      const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+        ...(player.name ? { player: player.name } : {}),
+      });
+      const parsed = parseAimInventoryText(invText);
+      for (const stack of parsed.items) {
+        if (stack.displayName) {
+          this.displayNameToItemId.set(stack.displayName.toLowerCase(), stack.itemId);
+        }
+      }
+      if (parsed.selectedSlot !== null) {
+        mainHand = parsed.slots.get(parsed.selectedSlot) ?? null;
+      }
+    } catch {
+      mainHand = null;
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: {
+        playerUuid: player.uuid ?? "unknown",
+        playerName: player.name ?? "unknown",
+        dimension: player.dim ?? live.status.world ?? "minecraft:overworld",
+        position: {
+          x: player.x ?? 0,
+          y: player.y ?? 0,
+          z: player.z ?? 0,
+        },
+        mainHand,
+        lookingAt: null,
+        gamePaused: live.status.client?.screen === "PauseScreen",
+      },
+    };
+  }
+
+  async getInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
+    const live = await this.getLiveContext(sessionId);
+    const player = live.status.players?.[0];
+    const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+      ...(player?.name ? { player: player.name } : {}),
+    });
+    const parsed = parseAimInventoryText(invText);
+    for (const stack of parsed.items) {
+      if (stack.displayName) {
+        this.displayNameToItemId.set(stack.displayName.toLowerCase(), stack.itemId);
+      }
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: {
+        scope: scope ?? "player_inventory",
+        items: parsed.items,
+        omittedScopes: ["containers", "ae2_network", "backpacks"],
+        complete: false,
+      },
+    };
+  }
+
+  async queryRecipes(input: RecipeQueryInput): Promise<DataEnvelope<RecipeQueryResult>> {
+    const live = await this.getLiveContext(input.sessionId, input.dataRevision);
+    const limit = Math.min(Math.max(input.limit ?? 20, 1), 200);
+    const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
+    if (Number.isNaN(offset) || offset < 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", `Invalid cursor "${input.cursor}".`);
+    }
+
+    const rawKey = input.itemKey?.trim();
+    if (!rawKey) {
+      // Return recipes cached in the current (worldId, sessionId, dataRevision).
+      const cachedAll: RecipeRecord[] = [];
+      const seen = new Set<string>();
+      for (const list of this.recipeCache.values()) {
+        for (const r of list) {
+          if (!seen.has(r.recipeId)) {
+            seen.add(r.recipeId);
+            cachedAll.push(r);
+          }
+        }
+      }
+      const page = cachedAll.slice(offset, offset + limit);
+      const nextCursor = offset + limit < cachedAll.length ? String(offset + limit) : null;
+      return {
+        worldId: live.worldId,
+        sessionId: live.sessionId,
+        dataRevision: live.dataRevision,
+        source: this.kind,
+        sampledAt: live.sampledAt,
+        data: {
+          items: page,
+          nextCursor,
+          coverage: "partial_modded",
+          unparsedCount: page.filter((r) => r.incomplete).length,
+        },
+      };
+    }
+
+    let resolvedItemId = rawKey;
+    if (!rawKey.includes(":")) {
+      const lower = rawKey.toLowerCase();
+      const mapped =
+        this.displayNameToItemId.get(lower) ??
+        [...this.displayNameToItemId.entries()].find(([name]) => name.includes(lower))?.[1];
+      if (!mapped) {
+        return {
+          worldId: live.worldId,
+          sessionId: live.sessionId,
+          dataRevision: live.dataRevision,
+          source: this.kind,
+          sampledAt: live.sampledAt,
+          data: {
+            items: [],
+            nextCursor: null,
+            coverage: "partial_modded",
+            unparsedCount: 0,
+          },
+        };
+      }
+      resolvedItemId = mapped;
+    }
+
+    let recipes = this.recipeCache.get(resolvedItemId);
+    let unparsedCount = 0;
+    if (!recipes) {
+      const text = await this.callReadOnlyTool(live.endpoint, "mc_recipe", {
+        item: resolvedItemId,
+        usage: false,
+        limit: Math.max(limit, 50),
+      });
+      const parsed = parseAimRecipeText(text);
+      recipes = parsed.recipes;
+      unparsedCount = parsed.unparsedCount;
+      this.recipeCache.set(resolvedItemId, recipes);
+    } else {
+      unparsedCount = recipes.filter((r) => r.incomplete).length;
+    }
+
+    const page = recipes.slice(offset, offset + limit);
+    const nextCursor = offset + limit < recipes.length ? String(offset + limit) : null;
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: {
+        items: page,
+        nextCursor,
+        coverage: "partial_modded",
+        unparsedCount,
+      },
+    };
+  }
+
+  async getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>> {
+    const live = await this.getLiveContext(sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_quests")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "FTB Quests (mc_quests) is not available in the active Minecraft instance."
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const text = await this.callReadOnlyTool(live.endpoint, "mc_quests", {
+      ...(player?.name ? { player: player.name } : {}),
+      limit: 500,
+      locale: "zh_cn",
+    });
+
+    const snbtMeta = this.loadSnbtQuestMetaCached(live.endpoint.instancePath);
+    const progress = parseAimQuestsText(text, snbtMeta);
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: progress,
+    };
+  }
+}

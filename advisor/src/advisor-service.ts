@@ -338,6 +338,7 @@ export class AdvisorService {
 
     // Fetch all recipe pages bound to the same worldId, sessionId, and dataRevision.
     const allRecipes = [];
+    const seenRecipeIds = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.dataSource.queryRecipes({
@@ -347,9 +348,53 @@ export class AdvisorService {
         limit: 200,
       });
       this.assertEnvelopeMatches(page, profile, "while querying recipes for BOM calculation");
-      allRecipes.push(...page.data.items);
+      for (const r of page.data.items) {
+        if (!seenRecipeIds.has(r.recipeId)) {
+          seenRecipeIds.add(r.recipeId);
+          allRecipes.push(r);
+        }
+      }
       cursor = page.data.nextCursor ?? undefined;
     } while (cursor);
+
+    // For live data sources that only query recipes on demand by itemKey (e.g. AIM),
+    // perform a bounded BFS fetch starting from targetItemId if not yet present.
+    const targetTrimmed = input.targetItemId.trim();
+    const hasTargetRecipe = allRecipes.some((r) => r.outputs.some((o) => o.itemId === targetTrimmed));
+    if (!hasTargetRecipe && this.dataSource.kind !== "mock") {
+      const stopSet = new Set(input.stopAtItems ?? []);
+      const visitedItems = new Set<string>();
+      const queue: string[] = [targetTrimmed];
+      const maxOnDemandItems = 25;
+
+      while (queue.length > 0 && visitedItems.size < maxOnDemandItems) {
+        const nextItem = queue.shift()!;
+        if (visitedItems.has(nextItem) || stopSet.has(nextItem)) continue;
+        visitedItems.add(nextItem);
+
+        const itemPage = await this.dataSource.queryRecipes({
+          sessionId: profile.sessionId,
+          dataRevision: profile.dataRevision,
+          itemKey: nextItem,
+          limit: 50,
+        });
+        this.assertEnvelopeMatches(itemPage, profile, "while querying on-demand recipes for BOM calculation");
+        for (const r of itemPage.data.items) {
+          if (!seenRecipeIds.has(r.recipeId)) {
+            seenRecipeIds.add(r.recipeId);
+            allRecipes.push(r);
+          }
+          if (!r.incomplete) {
+            for (const ing of r.inputs) {
+              const childId = ing.itemId ?? ing.candidates[0];
+              if (childId && !visitedItems.has(childId) && !stopSet.has(childId)) {
+                queue.push(childId);
+              }
+            }
+          }
+        }
+      }
+    }
 
     const useInventory = input.useVisibleInventory ?? true;
     let inventory: InventorySnapshot | null = null;

@@ -37,12 +37,14 @@ export interface WorldIdentity {
   instancePath: string;
   savePath: string;
   displayName: string;
+  /** Optional stable fingerprint (e.g. world seed + dir creation time) to detect same-path world recreation. */
+  saveFingerprint?: string;
   /** Distinguish per-load session from persistent save identity. */
   isSingleplayer: boolean;
   openToLan: boolean;
 }
 
-export type WorldPathKey = Pick<WorldIdentity, "instancePath" | "savePath">;
+export type WorldPathKey = Pick<WorldIdentity, "instancePath" | "savePath" | "saveFingerprint">;
 
 export interface PackProfile {
   world: WorldIdentity;

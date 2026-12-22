@@ -3,87 +3,212 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AdvisorService } from "./advisor-service.js";
+import { AimMcpDataSource } from "./aim-mcp-data-source.js";
+import type { GameDataSource } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { MockDataSource } from "./mock-data-source.js";
+import { MockDataSource, type MockScenario } from "./mock-data-source.js";
+
+const VALID_MOCK_SCENARIOS: readonly MockScenario[] = [
+  "default",
+  "same-name-alt",
+  "same-name-alt-save",
+  "no-quests",
+  "lan-open",
+];
+
+const VALID_MOCK_SCENARIO_SET = new Set<string>(VALID_MOCK_SCENARIOS);
+
+export function resolveMockScenario(raw?: string): MockScenario {
+  if (raw === undefined) {
+    return "default";
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return "default";
+  }
+  if (VALID_MOCK_SCENARIO_SET.has(trimmed)) {
+    return trimmed as MockScenario;
+  }
+  throw new AdvisorError(
+    "INVALID_ARGUMENT",
+    `Invalid MINEAGENT_MOCK_SCENARIO "${raw}". Expected one of: ${VALID_MOCK_SCENARIOS.join(", ")}.`,
+    { provided: raw, allowed: [...VALID_MOCK_SCENARIOS] }
+  );
+}
 
 const TOOL_DEFINITIONS = [
   {
     name: "pack_get_profile",
     description:
-      "Get active singleplayer world identity (worldId, sessionId, dataRevision), MC/loader versions, mod list, recipe coverage notes, and capabilities within the top-level DataEnvelope. Singleplayer only; fails with NOT_SINGLEPLAYER when open to LAN, or SESSION_EXPIRED if sessionId is stale.",
+      "Get the active singleplayer world identity (worldId, sessionId, dataRevision), MC/loader versions, mod list, recipe coverage notes, and available capabilities inside the top-level DataEnvelope. Call this first on new sessions, after context compaction, or when recovering from SESSION_EXPIRED to refresh worldId, sessionId, and dataRevision; worldId is computed from normalized instance+save paths and sessionId is valid only for the current private singleplayer world load (invalidated on world switch, restart, or opening to LAN). Fails with NOT_SINGLEPLAYER (stop and ask player to close LAN), SESSION_EXPIRED (re-call without stale sessionId), INVALID_ARGUMENT, BRIDGE_OFFLINE (report bridge disconnection without guessing state), or TIMEOUT (report timeout and retry conservatively).",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" } },
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Optional active sessionId to verify against the current singleplayer world load. Omit on initial discovery or after SESSION_EXPIRED to retrieve the latest worldId, sessionId, and dataRevision.",
+        },
+      },
     },
   },
   {
     name: "world_get_player_context",
     description:
-      "Get player dimension, coordinates, main hand item, and block under crosshair within the DataEnvelope (worldId, sessionId, dataRevision). Singleplayer only; fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, or CAPABILITY_UNAVAILABLE.",
+      "Get the player's current dimension, coordinates, main-hand item, block under crosshair (lookingAt), and gamePaused flag inside the top-level DataEnvelope (worldId, sessionId, dataRevision). Coordinates and crosshair target are transient and valid only for the active singleplayer world and session; never reuse them after switching worlds. Fails with NOT_SINGLEPLAYER (stop and ask player to close LAN), SESSION_EXPIRED (re-call pack_get_profile to refresh sessionId and verify worldId), CAPABILITY_UNAVAILABLE (player.state missing; do not fabricate coordinates), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" } },
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world was switched, restarted, or opened to LAN.",
+        },
+      },
     },
   },
   {
     name: "recipe_lookup",
     description:
-      "Query active recipes by item ID or localized name, bound to worldId, sessionId, and dataRevision, returning recipe coverage and unparsedCount. Singleplayer only; fails with SESSION_EXPIRED on stale sessionId or dataRevision, INVALID_ARGUMENT on invalid parameters, NOT_SINGLEPLAYER, or CAPABILITY_UNAVAILABLE.",
+      "Query active recipes by item ID or localized name, bound to worldId, sessionId, and dataRevision, returning coverage, unparsedCount, and per-recipe incomplete flags. dataRevision is bound to the current datapack/recipe state and becomes invalid after /reload; keep sessionId and dataRevision consistent across cursor pagination. Fails with SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight reload/world switch; re-call pack_get_profile), NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE (recipes.query missing), INVALID_ARGUMENT (invalid limit, cursor, or dataRevision), BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
-        sessionId: { type: "string" },
-        dataRevision: { type: "number" },
-        itemKey: { type: "string" },
-        cursor: { type: "string" },
-        limit: { type: "number" },
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the session is no longer active.",
+        },
+        dataRevision: {
+          type: "number",
+          description:
+            "Optional non-negative integer datapack revision from pack_get_profile to bind queries and pagination against /reload; stale values fail with SESSION_EXPIRED.",
+        },
+        itemKey: {
+          type: "string",
+          description:
+            "Optional item ID (e.g. pack:iron_plate) or localized item name filter (e.g. 铁板).",
+        },
+        cursor: {
+          type: "string",
+          description:
+            "Optional pagination cursor returned as nextCursor by a prior recipe_lookup call under the same sessionId and dataRevision.",
+        },
+        limit: {
+          type: "number",
+          description:
+            "Optional positive integer page size within valid range 1..200 (default 20).",
+        },
       },
     },
   },
   {
     name: "storage_get_inventory",
     description:
-      "Get visible inventory snapshot for a scope along with omittedScopes and completeness flag within the DataEnvelope (worldId, sessionId, dataRevision). Singleplayer only; fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, INVALID_ARGUMENT, or CAPABILITY_UNAVAILABLE.",
+      "Get a transient single-turn inventory snapshot for a visibility scope along with complete and omittedScopes inside DataEnvelope (worldId, sessionId, dataRevision). Represents only the queried visible scope at sample time—always check complete and omittedScopes (such as ae2_network) before concluding items are absent. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), CAPABILITY_UNAVAILABLE (storage.snapshot missing), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
-        scope: { type: "string" },
-        sessionId: { type: "string" },
+        scope: {
+          type: "string",
+          description:
+            "Optional inventory visibility scope identifier (e.g. player_inventory, base_chests); defaults to the data source's default visible scope.",
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the session is no longer active.",
+        },
       },
     },
   },
   {
     name: "bom_calculate",
     description:
-      "Calculate recursive bill of materials, batch surplus, catalysts, probabilistic byproducts, net deficits, and recipeSelections bound to worldId, sessionId, and dataRevision, with optional one-shot preferredRecipes keyed by makeItemKey(itemId, componentsKey) and omittedScopes visibility metadata. Singleplayer only; fails with INVALID_ARGUMENT, SESSION_EXPIRED on stale sessionId/dataRevision or mid-flight world change, NOT_SINGLEPLAYER, or CAPABILITY_UNAVAILABLE.",
+      "Calculate recursive read-only bill of materials (steps, batch surplus, non-consumed catalysts, probabilistic byproducts, leaf materials, pendingConfirmation, and recipeSelections with usedPreferred/fallbackReason) bound to worldId, sessionId, and dataRevision. When useVisibleInventory is true, inspect inventoryComplete and omittedScopes; when useVisibleInventory is false, netDeficit is null (theoretical gross requirements only). Fails with INVALID_ARGUMENT, SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight world/reload change; re-call pack_get_profile and re-verify recipes with recipe_lookup), NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       required: ["targetItemId", "quantity"],
       properties: {
-        targetItemId: { type: "string" },
-        targetComponentsKey: { type: "string" },
-        quantity: { type: "number" },
-        sessionId: { type: "string" },
-        dataRevision: { type: "number" },
-        useVisibleInventory: { type: "boolean" },
-        inventoryScope: { type: "string" },
-        preferredRecipes: { type: "object", additionalProperties: { type: "string" } },
-        stopAtItems: { type: "array", items: { type: "string" } },
-        maxSteps: { type: "number" },
+        targetItemId: {
+          type: "string",
+          description: "Required non-empty target item ID (e.g. pack:iron_plate).",
+        },
+        targetComponentsKey: {
+          type: "string",
+          description:
+            "Optional data-component/NBT key differentiating item variants of targetItemId (forming itemId#componentsKey).",
+        },
+        quantity: {
+          type: "number",
+          description: "Required finite non-negative target output quantity to calculate.",
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; verified across recipe and inventory reads (SESSION_EXPIRED on mismatch).",
+        },
+        dataRevision: {
+          type: "number",
+          description:
+            "Optional non-negative integer datapack revision from pack_get_profile; fails with SESSION_EXPIRED after /reload.",
+        },
+        useVisibleInventory: {
+          type: "boolean",
+          description:
+            "Whether to deduct visible inventory once across branches (default true). Set false for theoretical calculation when inventory is unknown (returns netDeficit: null).",
+        },
+        inventoryScope: {
+          type: "string",
+          description:
+            "Optional inventory visibility scope used when useVisibleInventory is true.",
+        },
+        preferredRecipes: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description:
+            "Optional one-shot map keyed by makeItemKey(itemId, componentsKey) (itemId or itemId#componentsKey) -> non-empty recipeId. Adopted vs fallback outcomes (recipe_not_found, output_mismatch, incomplete_recipe, cycle_conflict, satisfied_by_inventory, automated_stop, budget_limit, not_needed) are returned in recipeSelections.",
+        },
+        stopAtItems: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of item keys (makeItemKey format) where recursive expansion stops (e.g. already automated intermediates).",
+        },
+        maxSteps: {
+          type: "number",
+          description:
+            "Optional non-negative integer cap on recipe expansions (default 200; exceeding sets truncated: true and budget_exceeded:*).",
+        },
       },
     },
   },
   {
     name: "quest_plan_path",
     description:
-      "Read and optionally filter team quest progress (Java long IDs preserved as strings) by targetQuestId (prerequisite closure), chapter, or frontierOnly within the DataEnvelope (worldId, sessionId, dataRevision). Singleplayer only; fails with NOT_FOUND if quest data is absent or targetQuestId is unknown, CAPABILITY_UNAVAILABLE if quest mod is missing, INVALID_ARGUMENT, NOT_SINGLEPLAYER, or SESSION_EXPIRED.",
+      "Read-only query and optional filtering of team quest progress within DataEnvelope (worldId, sessionId, dataRevision), preserving Java long quest IDs strictly as strings and returning dependencyMode (\"all\" | \"any\"), totalNodeCount, and appliedFilters. Fails with NOT_FOUND (quest data absent or targetQuestId unknown; verify available quests or fall back to world archive/BOM), CAPABILITY_UNAVAILABLE (quest mod absent; fall back to recipe_lookup and bom_calculate), INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
-        sessionId: { type: "string" },
-        targetQuestId: { type: "string" },
-        chapter: { type: "string" },
-        frontierOnly: { type: "boolean" },
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the session is no longer active.",
+        },
+        targetQuestId: {
+          type: "string",
+          description:
+            "Optional non-empty Java long quest ID string (must stay a string, never JS Number) to return its transitive prerequisite closure; unknown ID fails with NOT_FOUND.",
+        },
+        chapter: {
+          type: "string",
+          description: "Optional non-empty quest chapter name filter.",
+        },
+        frontierOnly: {
+          type: "boolean",
+          description:
+            "Optional boolean; when true, includes only unlocked and uncompleted quest nodes (unlocked && !completed).",
+        },
       },
     },
   },
@@ -281,7 +406,37 @@ export function createMcpServer(service: AdvisorService): Server {
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
-  const source = new MockDataSource("default");
+  const mode = (process.env.MINEAGENT_DATA_SOURCE ?? "mock").trim().toLowerCase();
+  let source: GameDataSource;
+
+  if (mode === "aim") {
+    const rawTimeout = process.env.MINEAGENT_AIM_TIMEOUT_MS;
+    const timeoutMs = rawTimeout ? Number.parseInt(rawTimeout, 10) : undefined;
+    source = new AimMcpDataSource({
+      url: process.env.MINEAGENT_AIM_URL,
+      token: process.env.MINEAGENT_AIM_TOKEN,
+      configPath: process.env.MINEAGENT_AIM_CONFIG,
+      activeJsonPath: process.env.MINEAGENT_AIM_ACTIVE_JSON,
+      instancePath: process.env.MINEAGENT_INSTANCE_PATH,
+      ...(timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
+    });
+  } else if (mode === "mock") {
+    let scenario: MockScenario;
+    try {
+      scenario = resolveMockScenario(process.env.MINEAGENT_MOCK_SCENARIO);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[mineagent-advisor] Startup failed: ${message}\n`);
+      process.exit(1);
+    }
+    source = new MockDataSource(scenario);
+  } else {
+    process.stderr.write(
+      `[mineagent-advisor] Startup failed: Invalid MINEAGENT_DATA_SOURCE "${mode}". Expected "mock" or "aim".\n`
+    );
+    process.exit(1);
+  }
+
   const service = new AdvisorService(source);
   const server = createMcpServer(service);
   const transport = new StdioServerTransport();

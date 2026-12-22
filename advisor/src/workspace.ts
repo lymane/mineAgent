@@ -37,7 +37,9 @@ export function normalizeWorkspacePath(value: string): string {
  * worlds sharing the same display name never share state.
  */
 export function computeWorkspaceId(world: WorldPathKey): string {
-  const normalized = `${normalizeWorkspacePath(world.instancePath)}::${normalizeWorkspacePath(world.savePath)}`;
+  const base = `${normalizeWorkspacePath(world.instancePath)}::${normalizeWorkspacePath(world.savePath)}`;
+  const fingerprint = world.saveFingerprint?.trim();
+  const normalized = fingerprint ? `${base}::${fingerprint}` : base;
   return `ws_${createHash("sha256").update(normalized).digest("hex").slice(0, 12)}`;
 }
 
