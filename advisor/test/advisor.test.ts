@@ -546,4 +546,82 @@ describe("AdvisorService", () => {
       (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
     );
   });
+
+  it("rejects stale dataRevision on reload and falls back with recipe_not_found when stored preferred recipe is removed", async () => {
+    const base = new MockDataSource("default");
+    let removePressRecipe = false;
+    const reloadableSource: GameDataSource = {
+      kind: base.kind,
+      getProfile: (sessionId) => base.getProfile(sessionId),
+      getPlayerContext: (sessionId) => base.getPlayerContext(sessionId),
+      async queryRecipes(input) {
+        const res = await base.queryRecipes(input);
+        if (!removePressRecipe) {
+          return res;
+        }
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            items: res.data.items.filter((r) => r.recipeId !== "pack:iron_gear_press"),
+          },
+        };
+      },
+      getInventory: (scope, sessionId) => base.getInventory(scope, sessionId),
+      getQuestProgress: (sessionId) => base.getQuestProgress(sessionId),
+    };
+
+    const store = new RecipePreferenceStore();
+    const initialProfile = await reloadableSource.getProfile();
+    store.set(initialProfile.data.world, {
+      itemKey: "pack:iron_gear",
+      recipeId: "pack:iron_gear_press",
+      boundDataRevision: initialProfile.dataRevision,
+    });
+
+    const service = new AdvisorService(reloadableSource, store);
+
+    const beforeReload = await service.bomCalculate({
+      targetItemId: "pack:iron_gear",
+      quantity: 2,
+      dataRevision: initialProfile.dataRevision,
+    });
+    const beforeSel = beforeReload.data.bom.recipeSelections.find((s) => s.itemKey === "pack:iron_gear");
+    assert.equal(beforeSel?.adoptedRecipeId, "pack:iron_gear_press");
+    assert.equal(beforeSel?.usedPreferred, true);
+
+    // Simulate /reload: bump dataRevision while removing pack:iron_gear_press.
+    removePressRecipe = true;
+    const nextRevision = base.bumpDataRevision();
+
+    await assert.rejects(
+      () =>
+        service.bomCalculate({
+          targetItemId: "pack:iron_gear",
+          quantity: 2,
+          dataRevision: initialProfile.dataRevision,
+        }),
+      (err: unknown) =>
+        err instanceof AdvisorError &&
+        err.code === "SESSION_EXPIRED" &&
+        err.details?.currentDataRevision === nextRevision
+    );
+
+    // After refreshing profile/dataRevision, stale store preference reports recipe_not_found and safely falls back.
+    const refreshedProfile = await service.packGetProfile();
+    assert.equal(refreshedProfile.dataRevision, nextRevision);
+
+    const afterReload = await service.bomCalculate({
+      targetItemId: "pack:iron_gear",
+      quantity: 2,
+      dataRevision: refreshedProfile.dataRevision,
+    });
+    const afterSel = afterReload.data.bom.recipeSelections.find((s) => s.itemKey === "pack:iron_gear");
+    assert.equal(afterSel?.preferredRecipeId, "pack:iron_gear_press");
+    assert.equal(afterSel?.usedPreferred, false);
+    assert.equal(afterSel?.fallbackReason, "recipe_not_found");
+    assert.equal(afterSel?.adoptedRecipeId, "pack:iron_gear_basic");
+    assert.equal(afterReload.data.bom.steps[0]?.recipeId, "pack:iron_gear_basic");
+    assert.equal(afterReload.data.bom.steps[0]?.batches, 2);
+  });
 });

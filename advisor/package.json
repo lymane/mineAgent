@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && node -e \"import('node:fs').then(async fs => { const { spawnSync } = await import('node:child_process'); const files = fs.readdirSync('dist/test').filter(f => f.endsWith('.test.js')).sort().map(f => 'dist/test/' + f); if (files.length === 0) process.exit(1); const res = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' }); process.exit(res.status ?? 1); })\"",
     "start": "node dist/src/mcp-server.js"
   },
   "dependencies": {

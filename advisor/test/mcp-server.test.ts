@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -6,13 +7,15 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AdvisorService } from "../src/advisor-service.js";
 import { READ_ONLY_TOOL_NAMES, type GameDataSource } from "../src/contracts.js";
-import { createMcpServer } from "../src/mcp-server.js";
-import { MockDataSource } from "../src/mock-data-source.js";
+import { AdvisorError, type AdvisorErrorCode } from "../src/errors.js";
+import { createMcpServer, resolveMockScenario } from "../src/mcp-server.js";
+import { MockDataSource, type MockScenario } from "../src/mock-data-source.js";
 
 async function withMcpClient(
-  fn: (ctx: { source: MockDataSource; client: Client }) => Promise<void>
+  fn: (ctx: { source: MockDataSource; client: Client }) => Promise<void>,
+  scenario: MockScenario = "default"
 ): Promise<void> {
-  const source = new MockDataSource("default");
+  const source = new MockDataSource(scenario);
   const service = new AdvisorService(source);
   const server = createMcpServer(service);
   const client = new Client({ name: "mineagent-test-client", version: "0.1.0" });
@@ -21,6 +24,22 @@ async function withMcpClient(
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   try {
     await fn({ source, client });
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+}
+
+async function withCustomDataSourceMcpClient(
+  dataSource: GameDataSource,
+  fn: (client: Client) => Promise<void>
+): Promise<void> {
+  const server = createMcpServer(new AdvisorService(dataSource));
+  const client = new Client({ name: "mineagent-custom-source-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    await fn(client);
   } finally {
     await Promise.all([client.close(), server.close()]);
   }
@@ -382,5 +401,387 @@ describe("createMcpServer (MCP integration)", () => {
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
+  });
+
+  it("verifies tool/parameter descriptions, compatible inputSchemas, and error code coverage", async () => {
+    await withMcpClient(async ({ client }) => {
+      const { tools } = await client.listTools();
+      assert.deepEqual(
+        tools.map((t) => t.name),
+        [...READ_ONLY_TOOL_NAMES]
+      );
+
+      const expectedSchema: Record<
+        string,
+        { required?: string[]; properties: Record<string, string> }
+      > = {
+        pack_get_profile: { properties: { sessionId: "string" } },
+        world_get_player_context: { properties: { sessionId: "string" } },
+        recipe_lookup: {
+          properties: {
+            sessionId: "string",
+            dataRevision: "number",
+            itemKey: "string",
+            cursor: "string",
+            limit: "number",
+          },
+        },
+        storage_get_inventory: { properties: { scope: "string", sessionId: "string" } },
+        bom_calculate: {
+          required: ["targetItemId", "quantity"],
+          properties: {
+            targetItemId: "string",
+            targetComponentsKey: "string",
+            quantity: "number",
+            sessionId: "string",
+            dataRevision: "number",
+            useVisibleInventory: "boolean",
+            inventoryScope: "string",
+            preferredRecipes: "object",
+            stopAtItems: "array",
+            maxSteps: "number",
+          },
+        },
+        quest_plan_path: {
+          properties: {
+            sessionId: "string",
+            targetQuestId: "string",
+            chapter: "string",
+            frontierOnly: "boolean",
+          },
+        },
+      };
+
+      const expectedErrorKeywords: Record<string, AdvisorErrorCode[]> = {
+        pack_get_profile: ["NOT_SINGLEPLAYER", "SESSION_EXPIRED", "INVALID_ARGUMENT", "BRIDGE_OFFLINE", "TIMEOUT"],
+        world_get_player_context: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        recipe_lookup: [
+          "SESSION_EXPIRED",
+          "NOT_SINGLEPLAYER",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        storage_get_inventory: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        bom_calculate: [
+          "INVALID_ARGUMENT",
+          "SESSION_EXPIRED",
+          "NOT_SINGLEPLAYER",
+          "CAPABILITY_UNAVAILABLE",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        quest_plan_path: [
+          "NOT_FOUND",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+      };
+
+      for (const tool of tools) {
+        const spec = expectedSchema[tool.name];
+        assert.ok(spec, `Unexpected tool ${tool.name}`);
+        assert.equal(tool.inputSchema.type, "object");
+        assert.deepEqual(tool.inputSchema.required ?? undefined, spec.required);
+
+        const desc = tool.description ?? "";
+        assert.ok(desc.trim().length > 0, `Tool ${tool.name} description must be non-empty`);
+        for (const identityField of ["worldId", "sessionId", "dataRevision"]) {
+          assert.ok(desc.includes(identityField), `Tool ${tool.name} description must mention ${identityField}`);
+        }
+        for (const errCode of expectedErrorKeywords[tool.name] ?? []) {
+          assert.ok(desc.includes(errCode), `Tool ${tool.name} description must mention ${errCode}`);
+        }
+
+        const props = (tool.inputSchema.properties ?? {}) as Record<
+          string,
+          { type?: string; description?: string }
+        >;
+        assert.deepEqual(Object.keys(props).sort(), Object.keys(spec.properties).sort());
+        for (const [propName, expectedType] of Object.entries(spec.properties)) {
+          const propDef = props[propName];
+          assert.ok(propDef, `Missing property ${tool.name}.${propName}`);
+          assert.equal(propDef.type, expectedType, `Type mismatch on ${tool.name}.${propName}`);
+          assert.ok(
+            typeof propDef.description === "string" && propDef.description.trim().length > 0,
+            `Property ${tool.name}.${propName} must have a non-empty description`
+          );
+        }
+      }
+
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      assert.ok(byName.get("recipe_lookup")?.description?.includes("incomplete"));
+      assert.ok(
+        (byName.get("recipe_lookup")?.inputSchema.properties?.limit as { description?: string })?.description?.includes(
+          "1..200"
+        )
+      );
+      assert.ok(byName.get("storage_get_inventory")?.description?.includes("omittedScopes"));
+      assert.ok(byName.get("bom_calculate")?.description?.includes("netDeficit"));
+      assert.ok(byName.get("bom_calculate")?.description?.includes("recipeSelections"));
+      assert.ok(
+        (
+          byName.get("bom_calculate")?.inputSchema.properties?.preferredRecipes as { description?: string }
+        )?.description?.includes("makeItemKey")
+      );
+      assert.ok(
+        (
+          byName.get("bom_calculate")?.inputSchema.properties?.maxSteps as { description?: string }
+        )?.description?.includes("200")
+      );
+      assert.ok(byName.get("quest_plan_path")?.description?.includes("dependencyMode"));
+      assert.ok(
+        (
+          byName.get("quest_plan_path")?.inputSchema.properties?.targetQuestId as { description?: string }
+        )?.description?.includes("string")
+      );
+    });
+  });
+
+  it("resolveMockScenario handles defaults, all valid scenarios, and invalid values", () => {
+    assert.equal(resolveMockScenario(undefined), "default");
+    assert.equal(resolveMockScenario(""), "default");
+    assert.equal(resolveMockScenario("   \t\n "), "default");
+
+    const valid: MockScenario[] = ["default", "same-name-alt", "same-name-alt-save", "no-quests", "lan-open"];
+    for (const scenario of valid) {
+      assert.equal(resolveMockScenario(scenario), scenario);
+      assert.equal(resolveMockScenario(`  ${scenario}  `), scenario);
+    }
+
+    for (const invalid of ["unknown", "DEFAULT", "same_name_alt", "null"]) {
+      assert.throws(
+        () => resolveMockScenario(invalid),
+        (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+      );
+    }
+  });
+
+  it("supports MINEAGENT_MOCK_SCENARIO over real stdio subprocess and fails fast on invalid values", async () => {
+    const serverEntry = fileURLToPath(new URL("../src/mcp-server.js", import.meta.url));
+    const baseEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && k !== "MINEAGENT_MOCK_SCENARIO") {
+        baseEnv[k] = v;
+      }
+    }
+
+    const runScenarioStdio = async (scenario: string): Promise<{ profile: Record<string, unknown>; quests: Record<string, unknown> }> => {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [serverEntry],
+        env: { ...baseEnv, MINEAGENT_MOCK_SCENARIO: scenario },
+        stderr: "pipe",
+      });
+      const client = new Client({ name: `mineagent-scenario-${scenario}`, version: "0.1.0" });
+      await client.connect(transport);
+      try {
+        const profileRes = await client.callTool({ name: "pack_get_profile", arguments: {} });
+        assert.equal(isToolError(profileRes), false);
+        const questRes = await client.callTool({ name: "quest_plan_path", arguments: {} });
+        assert.equal(isToolError(questRes), false);
+        return {
+          profile: parseJsonResult(profileRes),
+          quests: parseJsonResult(questRes),
+        };
+      } finally {
+        await client.close();
+      }
+    };
+
+    const defaultRun = await runScenarioStdio("default");
+    const altRun = await runScenarioStdio("same-name-alt");
+
+    const defaultWorld = (defaultRun.profile.data as { world: { displayName: string } }).world;
+    const altWorld = (altRun.profile.data as { world: { displayName: string } }).world;
+    assert.equal(defaultWorld.displayName, "My Tech World");
+    assert.equal(altWorld.displayName, "My Tech World");
+    assert.notEqual(defaultRun.profile.worldId, altRun.profile.worldId);
+
+    assert.equal((defaultRun.quests.data as { nodes: unknown[] }).nodes.length, 5);
+    assert.equal((altRun.quests.data as { nodes: unknown[] }).nodes.length, 0);
+
+    // Invalid MINEAGENT_MOCK_SCENARIO must exit non-zero before serving, not fall back to "default".
+    const badProc = spawnSync(process.execPath, [serverEntry], {
+      env: { ...baseEnv, MINEAGENT_MOCK_SCENARIO: "invalid-scenario" },
+      input: "",
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.notEqual(badProc.status, 0);
+    assert.match(badProc.stderr, /MINEAGENT_MOCK_SCENARIO/);
+  });
+
+  it("propagates NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, TIMEOUT, and same-name-alt switch over MCP", async () => {
+    // 1. lan-open -> NOT_SINGLEPLAYER
+    await withMcpClient(async ({ client }) => {
+      for (const toolName of ["pack_get_profile", "world_get_player_context", "storage_get_inventory"]) {
+        const res = await client.callTool({ name: toolName, arguments: {} });
+        assert.equal(isToolError(res), true);
+        assert.equal((parseJsonResult(res).error as { code?: string })?.code, "NOT_SINGLEPLAYER");
+      }
+    }, "lan-open");
+
+    // 2. no-quests -> CAPABILITY_UNAVAILABLE on quest_plan_path
+    await withMcpClient(async ({ client }) => {
+      const res = await client.callTool({ name: "quest_plan_path", arguments: {} });
+      assert.equal(isToolError(res), true);
+      assert.equal((parseJsonResult(res).error as { code?: string })?.code, "CAPABILITY_UNAVAILABLE");
+    }, "no-quests");
+
+    // 3. BRIDGE_OFFLINE and TIMEOUT via custom GameDataSource
+    for (const injectedCode of ["BRIDGE_OFFLINE", "TIMEOUT"] as const) {
+      const base = new MockDataSource("default");
+      const failingSource: GameDataSource = {
+        kind: "native_bridge",
+        getProfile: (sessionId) => base.getProfile(sessionId),
+        getPlayerContext: async () => {
+          throw new AdvisorError(injectedCode, `Simulated ${injectedCode}`);
+        },
+        queryRecipes: (input) => base.queryRecipes(input),
+        getInventory: (scope, sessionId) => base.getInventory(scope, sessionId),
+        getQuestProgress: async () => {
+          throw new AdvisorError(injectedCode, `Simulated ${injectedCode}`);
+        },
+      };
+
+      await withCustomDataSourceMcpClient(failingSource, async (client) => {
+        for (const toolName of ["world_get_player_context", "quest_plan_path"]) {
+          const res = await client.callTool({ name: toolName, arguments: {} });
+          assert.equal(isToolError(res), true, `Expected isError=true for ${injectedCode} on ${toolName}`);
+          assert.equal((parseJsonResult(res).error as { code?: string })?.code, injectedCode);
+        }
+      });
+    }
+
+    // 4. In-flight switch to same-name-alt -> SESSION_EXPIRED over MCP
+    const base = new MockDataSource("default");
+    let switched = false;
+    const altSwitchSource: GameDataSource = {
+      kind: base.kind,
+      getProfile: (sessionId) => base.getProfile(sessionId),
+      getPlayerContext: (sessionId) => base.getPlayerContext(sessionId),
+      queryRecipes: (input) => base.queryRecipes(input),
+      async getInventory(scope, sessionId) {
+        const res = await base.getInventory(scope, sessionId);
+        if (!switched) {
+          switched = true;
+          base.switchScenario("same-name-alt");
+        }
+        return res;
+      },
+      getQuestProgress: (sessionId) => base.getQuestProgress(sessionId),
+    };
+
+    await withCustomDataSourceMcpClient(altSwitchSource, async (client) => {
+      const res = await client.callTool({
+        name: "bom_calculate",
+        arguments: { targetItemId: "pack:iron_plate", quantity: 4 },
+      });
+      assert.equal(isToolError(res), true);
+      assert.equal((parseJsonResult(res).error as { code?: string })?.code, "SESSION_EXPIRED");
+    });
+  });
+
+  it("handles post-reload recipe removal over MCP (stale revision -> SESSION_EXPIRED, refreshed -> recipe_not_found fallback)", async () => {
+    const base = new MockDataSource("default");
+    let removePressRecipe = false;
+    const reloadSource: GameDataSource = {
+      kind: base.kind,
+      getProfile: (sessionId) => base.getProfile(sessionId),
+      getPlayerContext: (sessionId) => base.getPlayerContext(sessionId),
+      async queryRecipes(input) {
+        const res = await base.queryRecipes(input);
+        if (!removePressRecipe) {
+          return res;
+        }
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            items: res.data.items.filter((r) => r.recipeId !== "pack:iron_gear_press"),
+          },
+        };
+      },
+      getInventory: (scope, sessionId) => base.getInventory(scope, sessionId),
+      getQuestProgress: (sessionId) => base.getQuestProgress(sessionId),
+    };
+
+    await withCustomDataSourceMcpClient(reloadSource, async (client) => {
+      const initialProfile = parseJsonResult(await client.callTool({ name: "pack_get_profile", arguments: {} }));
+      const initialRev = initialProfile.dataRevision as number;
+
+      // Simulate /reload bumping revision and removing pack:iron_gear_press.
+      removePressRecipe = true;
+      const newRev = base.bumpDataRevision();
+
+      const staleRes = await client.callTool({
+        name: "bom_calculate",
+        arguments: {
+          targetItemId: "pack:iron_gear",
+          quantity: 2,
+          dataRevision: initialRev,
+          preferredRecipes: { "pack:iron_gear": "pack:iron_gear_press" },
+        },
+      });
+      assert.equal(isToolError(staleRes), true);
+      const staleErr = parseJsonResult(staleRes).error as {
+        code?: string;
+        details?: { currentDataRevision?: number };
+      };
+      assert.equal(staleErr.code, "SESSION_EXPIRED");
+      assert.equal(staleErr.details?.currentDataRevision, newRev);
+
+      const refreshedProfile = parseJsonResult(await client.callTool({ name: "pack_get_profile", arguments: {} }));
+      assert.equal(refreshedProfile.dataRevision, newRev);
+
+      const fallbackRes = await client.callTool({
+        name: "bom_calculate",
+        arguments: {
+          targetItemId: "pack:iron_gear",
+          quantity: 2,
+          dataRevision: refreshedProfile.dataRevision,
+          preferredRecipes: { "pack:iron_gear": "pack:iron_gear_press" },
+        },
+      });
+      assert.equal(isToolError(fallbackRes), false);
+      const fallbackData = parseJsonResult(fallbackRes).data as {
+        bom: {
+          steps: Array<{ recipeId: string; batches: number }>;
+          recipeSelections: Array<{
+            itemKey: string;
+            preferredRecipeId?: string;
+            adoptedRecipeId: string | null;
+            usedPreferred?: boolean;
+            fallbackReason?: string;
+          }>;
+        };
+      };
+      const gearSel = fallbackData.bom.recipeSelections.find((s) => s.itemKey === "pack:iron_gear");
+      assert.equal(gearSel?.preferredRecipeId, "pack:iron_gear_press");
+      assert.equal(gearSel?.usedPreferred, false);
+      assert.equal(gearSel?.fallbackReason, "recipe_not_found");
+      assert.equal(gearSel?.adoptedRecipeId, "pack:iron_gear_basic");
+      assert.equal(fallbackData.bom.steps[0]?.recipeId, "pack:iron_gear_basic");
+    });
   });
 });

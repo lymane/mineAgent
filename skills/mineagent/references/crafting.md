@@ -1,0 +1,66 @@
+# 配方查询、库存覆盖与 BOM 算料参考
+
+## 1. 配方查询（`recipe_lookup`）
+
+- **参数**：`sessionId`、`dataRevision`、`itemKey`（支持精确 `itemId` 或本地化名称，如「铁板」）、`cursor`、`limit`（正整数 1..200，默认 20）。
+- **版本与分页绑定**：连续分页拉取 `nextCursor` 时，保持同一 `sessionId` 与 `dataRevision`；若游戏内执行 `/reload` 或切档导致 `SESSION_EXPIRED`，先重调 `pack_get_profile` 刷新后再查。
+- **可信度与覆盖检查**：
+  - 核对返回的 `coverage`（`standard_only` | `partial_modded` | `full_snapshot`）与 `unparsedCount`。
+  - 留意每条 `RecipeRecord` 的 `source`、`sourceNotes`（例如 KubeJS 魔改覆盖说明）以及 `incomplete?: boolean`。若 `incomplete: true` 或 `unparsedCount > 0`，明确提示存在未完全解析配方，需要玩家游戏内核对。
+
+## 2. 库存快照（`storage_get_inventory`）与覆盖范围
+
+- **参数**：可选 `scope`（如 `player_inventory`、`base_chests`）与 `sessionId`。
+- **可见范围声明**：每次引用库存或净缺口结论时，必须核对返回中的 `complete` 与 `omittedScopes`（例如 `["ae2_network"]`）。
+  - 当 `complete: false` 或 `omittedScopes` 非空时，明确说明未覆盖容器（如 AE2 网络或未扫描箱子）可能存有原料，净缺口仅基于当前可见 `scope` 计算。
+- **临时性约束**：库存快照仅作本轮计算，不主动写入持久记忆。
+
+## 3. BOM 算料（`bom_calculate`）
+
+- **核心入参**：`targetItemId`、`quantity`（必填）；可选 `targetComponentsKey`、`sessionId`、`dataRevision`、`useVisibleInventory`（默认 `true`）、`inventoryScope`、`preferredRecipes`、`stopAtItems`、`maxSteps`（默认 200）。
+- **理论算料模式**：当库存完全未知或玩家只问理论总用料时，传入 `useVisibleInventory: false`。此时返回 `inventoryKnown: false`，所有材料 `fromInventory: 0`、`netDeficit: null`，仍完整输出 `steps` 与 `grossRequired`。
+- **结果字段解读（`data.bom`）**：
+  - `steps`：每个合成步骤的 `recipeId`、`process`、`outputKey`、`batches`（按产出量向上取整）、`produced` 与 `source`。
+  - `surplus`：批次向上取整或副产物产生的余量；同一轮算料内会在后续步骤优先复用，共享可见库存也只扣减一次，不重复计入。
+  - `catalysts`：配方中标注 `catalyst: true` 的催化剂，必须持有但不消耗。
+  - `byproducts`：概率副产物（`chance < 1`），给出期望数量 `expectedAmount`、`chance` 与来源 `fromRecipeId`。
+  - `materials`：叶子需求明细，包含 `grossRequired`、`fromInventory`、`netDeficit` 及 `reason`（`raw_material` | `cycle_external` | `unparsed_recipe` | `automated_stop` | `budget_limit`）。
+  - `pendingConfirmation`：需人工确认的阻断或歧义项，常见前缀为 `tag:<tagOrKey>`（多候选 Tag，引擎优先选择有库存的候选否则取首项，须提示玩家确认）、`unparsed:<recipeId>`、`invalid_output:<recipeId>`、`cycle:<itemKey>`、`budget_exceeded:<itemKey>`（同时 `truncated: true`）。
+
+## 4. `makeItemKey` 规则与固定配方
+
+### `makeItemKey` 键格式
+
+`preferredRecipes`、`stopAtItems` 以及返回中的 `recipeSelections` / `surplus` 均以 `makeItemKey(itemId, componentsKey)` 区分物品与数据组件：
+
+- 无 `componentsKey`（未设或为空）→ `itemId`（例如 `pack:iron_gear`）
+- 有 `componentsKey` → `${itemId}#${componentsKey}`（例如 `pack:custom_plate#comp_v2`）
+
+### 单次指定路线（「这次用压片机算」）
+
+1. 先调用 `recipe_lookup` 确认目标工艺对应的精确 `recipeId`（例如 `pack:iron_gear_press`）。
+2. 调用 `bom_calculate` 时传入 `preferredRecipes: { "<makeItemKey>": "<recipeId>" }`，并绑定当前 `sessionId` 与 `dataRevision`。
+3. 返回后必须核对 `bom.recipeSelections` 中的 `usedPreferred`、`adoptedRecipeId`、`adoptedProcess`、`fallbackReason` 与 `fallbackMessage`：
+
+| `fallbackReason` | 含义与提示方式 |
+| --- | --- |
+| `recipe_not_found` | 当前生效配方中找不到指定 `recipeId`（可能受 `/reload` 或魔改移除影响），已采用回退配方。 |
+| `output_mismatch` | 指定配方无法保证正产出该 `itemKey`，已回退并提示核对产物与组件键。 |
+| `incomplete_recipe` | 指定配方结构未完全解析（`incomplete: true`），提示玩家游戏内核对。 |
+| `cycle_conflict` | 选用该配方会触发合成循环冲突，已避开或挂起确认。 |
+| `satisfied_by_inventory` | 已有可见库存或本轮余量已满足需求，无需执行该步合成。 |
+| `automated_stop` | 该物品命中 `stopAtItems`（已自动化截断），未继续展开。 |
+| `budget_limit` | 展开步数达到 `maxSteps` 上限，未继续使用该偏好。 |
+| `not_needed` | 本次算料展开未经过该物品。 |
+
+### 跨会话持久偏好（「以后都用压片机」）与重载失效
+
+- **6 工具当前阶段（无第 7 写入工具）**：
+  1. 在支持持久化的主记忆入口（例如 `WORLD.md` 的 `- **建设偏好**`）记录 `itemKey`、`recipeId`、`process` 与绑定的 `dataRevision`。
+  2. 后续新会话每次调用 `bom_calculate` 前，从当前世界档案读取 `- **建设偏好**` 并自动组装进 `preferredRecipes`。
+  3. 在仅当前会话模式下无法跨会话保存，须直接告知玩家该偏好仅本轮有效。
+- **可选第 7 工具阶段**：若宿主暴露了 `recipe_preference`（`set / remove / list`），优先使用该工具持久化并校验 `sessionId` 与 `dataRevision`。
+- **资源重载失效处理**：当收到 `SESSION_EXPIRED`（`dataRevision` 变更）或 `recipeSelections` 返回 `recipe_not_found` / `output_mismatch` / `incomplete_recipe` 时：
+  1. 立即调用 `pack_get_profile` 刷新 `dataRevision`；
+  2. 调用 `recipe_lookup` 核验原偏好 `recipeId` 是否仍存在且产出匹配；
+  3. 如实向玩家说明原偏好失效原因及当前采用的回退配方，征得确认后更新或移除档案中的 `- **建设偏好**`。
