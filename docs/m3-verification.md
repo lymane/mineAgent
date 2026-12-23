@@ -65,3 +65,12 @@
 1. **客户端准星目标（`lookingAt`）**：AIM `0.5.0-rc.3` 的 `mc_status` 未暴露客户端准星方块坐标，当前 `AimMcpDataSource` 诚实返回 `lookingAt: null`；如需准星定位，后续可在自有桥接 Mod 或上游扩展中补充。
 2. **专属机器配方输入解析**：AIM `mc_recipe` 基于通用 `RecipeManager` 反射，部分 Mod 专属机器（如 `extendedae:slicing/*`）无法列出输入，目前已正确标注 `incomplete: true` 与 `unparsedCount` 提示玩家核对 JEI。
 3. **AIM 上游 `allowCommands` 配置**：本次实机测试时用户实例 `config/agentinminecraft.json` 保留 `allowCommands: true`，由 MineAgent 侧白名单强制限制只读；建议日常使用时在游戏配置中将 `allowCommands` 设为 `false` 形成双保险。
+4. **M4/后续高价值需求（实战记录）**：
+   - **JEI 书签直推**：玩家在宿主打听某个魔改配方后，支持通过轻量客户端伴生 Mod 直接将目标物品/配方加入游戏内当前内存中的 JEI 收藏单（比修改磁盘 `bookmarks.ini` 实时生效且不破坏只读游戏状态原则）。
+   - **渐进式库存视野（无实体扳手）**：优先做服务端准星点查 + 附近已加载容器发现（带预算与双箱去重）+ 按存档保存的命名书签（支持前期散箱子 → 抽屉/精妙控制器 → AE2 `IStorageService` 缓存库存），跨来源默认分列不强行求和。
+
+### 待修复的代码缺口与风险（后续改代码跟踪）
+
+- [ ] **日志尾部 256 KB 滑窗风险（`advisor/src/aim-mcp-data-source.ts`）**：`inspectLatestLogTail` 仅读取 `logs/latest.log` 末尾 256 KB 检测 Open-to-LAN 与 `/reload`。在大型整合包长时运行后，关键日志可能被新日志挤出 256 KB 窗口，导致开放局域网漏检或 `reloadCount` 回落；同时文本关键词匹配存在被 Mod 日志误触发的风险。短期需改为增量偏移/会话级状态锁存，长期由伴生 Mod 服务端事件替代。
+- [ ] **`saveFingerprint` 备份还原同路径导致 `worldId` 漂移（`advisor/src/aim-mcp-data-source.ts`、`advisor/src/workspace.ts`）**：当前通过 `datapacks/` 的 `birthtimeMs` 识别同路径重建；在 Windows 上若删除存档后将原备份拷回同一路径，目录创建时间会刷新，导致被识别为新世界、旧世界档案脱钩。后续需补充显式世界档案迁移/重绑入口或更稳定的世界标识策略。
+- [ ] **补齐 `bom_calculate` 与 `/reload` 实机链路核对**：当前实机报告仅覆盖单测与基础查询，尚未记录真实宿主调用 `bom_calculate` 按需拉取，以及游戏内执行 `/reload` 后 `dataRevision` 递增且旧版本触发 `SESSION_EXPIRED` 的实机观测。

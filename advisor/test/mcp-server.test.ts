@@ -784,4 +784,80 @@ describe("createMcpServer (MCP integration)", () => {
       assert.equal(fallbackData.bom.steps[0]?.recipeId, "pack:iron_gear_basic");
     });
   });
+
+  it("exposes ui_jei_bookmark only when enableClientUiTools is true and validates arguments", async () => {
+    const base = new MockDataSource("default");
+    const uiSource: GameDataSource = {
+      kind: "aim_mcp",
+      getProfile: (sessionId) => base.getProfile(sessionId),
+      getPlayerContext: (sessionId) => base.getPlayerContext(sessionId),
+      queryRecipes: (input) => base.queryRecipes(input),
+      getInventory: (scope, sessionId) => base.getInventory(scope, sessionId),
+      getQuestProgress: (sessionId) => base.getQuestProgress(sessionId),
+      async pushJeiBookmark(input) {
+        const profile = await base.getProfile(input.sessionId);
+        return {
+          worldId: profile.worldId,
+          sessionId: profile.sessionId,
+          dataRevision: profile.dataRevision,
+          source: "aim_mcp",
+          sampledAt: profile.sampledAt,
+          data: {
+            ok: true,
+            action: input.action,
+            applied: true,
+            alreadyPresent: false,
+            targetKind: input.recipeId ? "recipe" : "item",
+            resolvedId: input.recipeId ?? input.itemId ?? "unknown",
+            fallbackToItem: false,
+          },
+        };
+      },
+    };
+
+    // Default mode rejects ui_jei_bookmark and exposes only 6 read-only tools.
+    await withCustomDataSourceMcpClient(uiSource, async (client) => {
+      const { tools } = await client.listTools();
+      assert.deepEqual(
+        tools.map((t) => t.name),
+        [...READ_ONLY_TOOL_NAMES]
+      );
+      const denied = await client.callTool({
+        name: "ui_jei_bookmark",
+        arguments: { action: "add", itemId: "minecraft:iron_ingot" },
+      });
+      assert.equal(isToolError(denied), true);
+      assert.equal((parseJsonResult(denied).error as { code?: string })?.code, "CAPABILITY_UNAVAILABLE");
+    });
+
+    // Opt-in UI mode exposes ui_jei_bookmark and validates inputs.
+    const service = new AdvisorService(uiSource, undefined, { enableClientUiTools: true });
+    const server = createMcpServer(service, { enableClientUiTools: true });
+    const client = new Client({ name: "mineagent-ui-test-client", version: "0.2.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      assert.equal(tools.length, 7);
+      assert.equal(tools.some((t) => t.name === "ui_jei_bookmark"), true);
+
+      const missingTarget = await client.callTool({
+        name: "ui_jei_bookmark",
+        arguments: { action: "add" },
+      });
+      assert.equal(isToolError(missingTarget), true);
+      assert.equal((parseJsonResult(missingTarget).error as { code?: string })?.code, "INVALID_ARGUMENT");
+
+      const okRes = await client.callTool({
+        name: "ui_jei_bookmark",
+        arguments: { action: "add", recipeId: "allthemods:universal_press" },
+      });
+      assert.equal(isToolError(okRes), false);
+      const data = parseJsonResult(okRes).data as { resolvedId?: string; targetKind?: string };
+      assert.equal(data.resolvedId, "allthemods:universal_press");
+      assert.equal(data.targetKind, "recipe");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

@@ -1,0 +1,43 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="mineagent"
+version="0.2.0"
+displayName="MineAgent Bridge"
+authors="MineAgent Contributors"
+description='''
+Lightweight read-only data bridge and optional client JEI bookmark integration
+for MineAgent. Adapted from the read-only data bridge portions of Agent In
+Minecraft (MIT License, Copyright (c) 2026 TomUWU). No world edits, commands,
+fake players, or mixins.
+'''
+
+[[dependencies.mineagent]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.0,21.2)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.mineagent]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.mineagent]]
+modId="ftbquests"
+type="optional"
+versionRange="[2101,)"
+ordering="AFTER"
+side="BOTH"
+
+[[dependencies.mineagent]]
+modId="jei"
+type="optional"
+versionRange="[19,)"
+ordering="AFTER"
+side="CLIENT"

@@ -8,6 +8,8 @@ import type {
   GameDataSource,
   InventorySnapshot,
   ItemStack,
+  JeiBookmarkInput,
+  JeiBookmarkResult,
   ModInfo,
   PackProfile,
   PlayerContext,
@@ -22,13 +24,18 @@ import type {
 import { AdvisorError } from "./errors.js";
 import { computeWorkspaceId } from "./workspace.js";
 
-/** Strict read-only allow-list of upstream AIM MCP tool names. */
+/** Strict read-only allow-list of upstream AIM/bridge MCP tool names. */
 export const AIM_READ_ONLY_TOOLS = new Set<string>([
   "mc_status",
   "mc_inventory",
   "mc_recipe",
   "mc_quests",
   "mc_knowledge",
+]);
+
+/** Optional local client UI tool names (never modify world/save state). */
+export const AIM_CLIENT_UI_TOOLS = new Set<string>([
+  "mc_jei_bookmark",
 ]);
 
 export interface AimMcpOptions {
@@ -60,6 +67,8 @@ interface AimStatusPayload {
   version?: string;
   tick?: number;
   playerCount?: number;
+  openToLan?: boolean;
+  dataRevision?: number;
   world?: string;
   worldSessionId?: string;
   saveFolder?: string;
@@ -77,6 +86,7 @@ interface AimStatusPayload {
   client?: {
     worldLoaded?: boolean;
     screen?: string;
+    lookingAt?: { blockId: string; x: number; y: number; z: number } | null;
   };
   bridge?: {
     mod?: string;
@@ -84,6 +94,7 @@ interface AimStatusPayload {
     dist?: string;
     allowCommands?: boolean;
     allowWrite?: boolean;
+    allowJeiBookmarks?: boolean;
   };
 }
 
@@ -707,12 +718,18 @@ export class AimMcpDataSource implements GameDataSource {
 
     let configPath = this.options.configPath;
     if (!configPath) {
-      const activePath =
-        this.options.activeJsonPath ?? join(homedir(), ".mcagent", "active.json");
+      let activePath: string;
+      if (this.options.activeJsonPath) {
+        activePath = this.options.activeJsonPath;
+      } else {
+        const mineAgentActive = join(homedir(), ".mineagent", "active.json");
+        const legacyAimActive = join(homedir(), ".mcagent", "active.json");
+        activePath = existsSync(mineAgentActive) ? mineAgentActive : legacyAimActive;
+      }
       if (!existsSync(activePath)) {
         throw new AdvisorError(
           "BRIDGE_OFFLINE",
-          `AIM active bridge file not found at "${activePath}". Start Minecraft with AIM loaded and enter a singleplayer world.`
+          `Bridge active discovery file not found at "${activePath}". Start Minecraft with MineAgent Bridge or AIM loaded and enter a singleplayer world.`
         );
       }
       try {
@@ -855,7 +872,28 @@ export class AimMcpDataSource implements GameDataSource {
         `Upstream AIM tool "${toolName}" is blocked by MineAgent read-only policy.`
       );
     }
+    return this.callAllowedUpstreamTool(endpoint, toolName, args);
+  }
 
+  private async callClientUiTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
+    if (!AIM_CLIENT_UI_TOOLS.has(toolName)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Upstream tool "${toolName}" is not in the client UI allow-list.`
+      );
+    }
+    return this.callAllowedUpstreamTool(endpoint, toolName, args);
+  }
+
+  private async callAllowedUpstreamTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
     await this.ensureMcpSession(endpoint);
     let res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
     if (res.status === 404 || res.status === 400) {
@@ -920,11 +958,21 @@ export class AimMcpDataSource implements GameDataSource {
       );
     }
 
-    const logTail = readTailUtf8(join(endpoint.instancePath, "logs", "latest.log"));
-    const logInfo = logTail ? inspectLatestLogTail(logTail) : { openToLan: false, reloadCount: 0 };
+    const hasDirectLan = typeof status.openToLan === "boolean";
+    const hasDirectRevision =
+      typeof status.dataRevision === "number" &&
+      Number.isInteger(status.dataRevision) &&
+      status.dataRevision >= 1;
+    let logInfo: LogTailInspection = { openToLan: false, reloadCount: 0 };
+    if (!hasDirectLan || !hasDirectRevision) {
+      const logTail = readTailUtf8(join(endpoint.instancePath, "logs", "latest.log"));
+      if (logTail) {
+        logInfo = inspectLatestLogTail(logTail);
+      }
+    }
     const isClient = status.dist === "client";
     const multiPlayers = (status.playerCount ?? 0) > 1;
-    const openToLan = logInfo.openToLan || multiPlayers;
+    const openToLan = (hasDirectLan ? status.openToLan! : logInfo.openToLan) || multiPlayers;
 
     if (!isClient || openToLan) {
       throw new AdvisorError(
@@ -948,7 +996,7 @@ export class AimMcpDataSource implements GameDataSource {
 
     const worldId = computeWorkspaceId(world);
     const sessionId = status.worldSessionId;
-    const dataRevision = 1 + logInfo.reloadCount;
+    const dataRevision = hasDirectRevision ? status.dataRevision! : 1 + logInfo.reloadCount;
 
     if (expectedSessionId !== undefined && expectedSessionId !== sessionId) {
       throw new AdvisorError(
@@ -1065,6 +1113,9 @@ export class AimMcpDataSource implements GameDataSource {
     if (hasFtbQuests) {
       capabilities.push("quests.progress");
     }
+    if (toolNames.has("mc_jei_bookmark")) {
+      capabilities.push("ui.jei_bookmark");
+    }
 
     const notes: string[] = [
       `Connected to live AIM bridge v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
@@ -1136,7 +1187,7 @@ export class AimMcpDataSource implements GameDataSource {
           z: player.z ?? 0,
         },
         mainHand,
-        lookingAt: null,
+        lookingAt: live.status.client?.lookingAt ?? null,
         gamePaused: live.status.client?.screen === "PauseScreen",
       },
     };
@@ -1292,6 +1343,42 @@ export class AimMcpDataSource implements GameDataSource {
       source: this.kind,
       sampledAt: live.sampledAt,
       data: progress,
+    };
+  }
+
+  async pushJeiBookmark(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_jei_bookmark")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "Upstream bridge does not expose mc_jei_bookmark. Install MineAgent Bridge with JEI enabled to push live bookmarks."
+      );
+    }
+
+    const args: Record<string, unknown> = { action: input.action };
+    if (input.itemId) args.itemId = input.itemId;
+    if (input.recipeId) args.recipeId = input.recipeId;
+    if (input.recipeType) args.recipeType = input.recipeType;
+
+    const rawText = await this.callClientUiTool(live.endpoint, "mc_jei_bookmark", args);
+    let parsed: JeiBookmarkResult;
+    try {
+      parsed = JSON.parse(rawText) as JeiBookmarkResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_jei_bookmark response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: this.kind,
+      sampledAt: live.sampledAt,
+      data: parsed,
     };
   }
 }

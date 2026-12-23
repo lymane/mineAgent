@@ -1,0 +1,331 @@
+// Adapted from AgentInMinecraft v0.5.0-rc.3 (MIT License, Copyright (c) 2026 TomUWU)
+package dev.mineagent.bridge;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import dev.mineagent.bridge.client.ClientApi;
+import dev.mineagent.bridge.jei.JeiApi;
+import dev.mineagent.bridge.quests.QuestApi;
+import dev.mineagent.bridge.util.Dist2;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.neoforged.fml.ModList;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** Registers the read-only query tools plus the optional client JEI bookmark tool. */
+public final class ReadOnlyTools {
+    private ReadOnlyTools() {}
+
+    @FunctionalInterface
+    private interface Handler {
+        McpResult run(JsonObject args) throws Exception;
+    }
+
+    private static void reg(ToolRegistry registry, String name, String description, JsonObject schema, Handler handler) {
+        registry.add(new McpTool() {
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public String description() {
+                return description;
+            }
+
+            @Override
+            public JsonObject inputSchema() {
+                return schema;
+            }
+
+            @Override
+            public McpResult call(JsonObject args) throws Exception {
+                return handler.run(args);
+            }
+        });
+    }
+
+    public static void registerAll(ToolRegistry registry) {
+        registerStatus(registry);
+        registerInventory(registry);
+        registerRecipes(registry);
+        registerKnowledge(registry);
+        registerQuests(registry);
+        registerJeiBookmark(registry);
+    }
+
+    private static void registerStatus(ToolRegistry registry) {
+        reg(registry, "mc_status",
+                "Live state of the game: running flag, tick, openToLan, dataRevision, world identity, "
+                        + "online players, and client window/screen/lookingAt info when available.",
+                ToolRegistry.schema(),
+                args -> {
+                    JsonObject snap = GameBridge.snapshot();
+                    ClientApi client = ClientSupport.get();
+                    if (client != null) {
+                        try {
+                            snap.add("client", client.clientInfo());
+                        } catch (Throwable t) {
+                            snap.addProperty("clientError", t.toString());
+                        }
+                    }
+                    JsonObject bridge = Json.obj();
+                    bridge.addProperty("mod", MineAgentBridge.VERSION);
+                    bridge.addProperty("port", MineAgentBridge.port());
+                    bridge.addProperty("dist", Dist2.string());
+                    bridge.addProperty("allowCommands", false);
+                    bridge.addProperty("allowWrite", false);
+                    bridge.addProperty("allowJeiBookmarks", BridgeConfig.get().allowJeiBookmarks);
+                    snap.add("bridge", bridge);
+                    return McpResult.text(Json.GSON.toJson(snap));
+                });
+    }
+
+    private static void registerInventory(ToolRegistry registry) {
+        JsonObject inv = ToolRegistry.schema();
+        ToolRegistry.strProp(inv, "player", "Player name; defaults to the first online player.");
+        reg(registry, "mc_inventory",
+                "List a player's inventory (hotbar, main, armor, offhand) plus the selected hotbar slot.",
+                inv,
+                args -> GameBridge.onServer(() -> {
+                    ServerPlayer player = GameBridge.player(Json.str(args, "player", null));
+                    Inventory inventory = player.getInventory();
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("player=").append(player.getGameProfile().getName())
+                            .append(" selected=").append(inventory.selected).append('\n');
+                    for (int i = 0; i < inventory.items.size(); i++) {
+                        appendStack(sb, "slot" + i, inventory.items.get(i));
+                    }
+                    for (int i = 0; i < inventory.armor.size(); i++) {
+                        appendStack(sb, "armor" + i, inventory.armor.get(i));
+                    }
+                    for (int i = 0; i < inventory.offhand.size(); i++) {
+                        appendStack(sb, "offhand" + i, inventory.offhand.get(i));
+                    }
+                    return McpResult.text(sb.toString());
+                }, 15000));
+    }
+
+    private static void registerRecipes(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema("item");
+        ToolRegistry.strProp(schema, "item", "Item id, e.g. kubejs:universal_press or minecraft:iron_ingot");
+        ToolRegistry.intProp(schema, "limit", "Max recipes per section (default 20, cap 200).");
+        ToolRegistry.boolProp(schema, "usage", "Also list recipes that consume this item (default true).");
+
+        reg(registry, "mc_recipe",
+                "Find recipes that produce or consume an item from the live server RecipeManager.",
+                schema,
+                args -> {
+                    String id = Json.str(args, "item", "").trim();
+                    if (id.isEmpty()) return McpResult.error("item is required");
+                    int limit = Math.max(1, Math.min(200, Json.i(args, "limit", 20)));
+                    boolean usage = Json.b(args, "usage", true);
+                    return GameBridge.onServer(() -> {
+                        MinecraftServer server = GameBridge.server();
+                        Item item = resolveItem(id);
+                        ItemStack probe = new ItemStack(item);
+                        HolderLookup.Provider registries = server.registryAccess();
+
+                        List<String> producers = new ArrayList<>();
+                        List<String> consumers = new ArrayList<>();
+                        Map<String, Integer> typeCounts = new TreeMap<>();
+                        int uninspectable = 0;
+
+                        for (RecipeHolder<?> holder : server.getRecipeManager().getRecipes()) {
+                            String type = String.valueOf(BuiltInRegistries.RECIPE_TYPE.getKey(holder.value().getType()));
+                            typeCounts.merge(type, 1, Integer::sum);
+                            try {
+                                ItemStack out = holder.value().getResultItem(registries);
+                                if (!out.isEmpty() && out.getItem() == item) {
+                                    producers.add(describeRecipe(holder, out));
+                                }
+                                if (usage) {
+                                    for (Ingredient ingredient : holder.value().getIngredients()) {
+                                        if (ingredient.test(probe)) {
+                                            consumers.add(holder.id() + "  [" + type + "]  -> "
+                                                    + out.getCount() + "x " + itemId(out));
+                                            break;
+                                        }
+                                    }
+                                }
+                            } catch (RuntimeException e) {
+                                uninspectable++;
+                            }
+                        }
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.append("item: ").append(id).append('\n');
+                        sb.append("== produced by (").append(producers.size()).append(") ==\n");
+                        appendCapped(sb, producers, limit);
+                        if (usage) {
+                            sb.append("== used as ingredient by (").append(consumers.size()).append(") ==\n");
+                            appendCapped(sb, consumers, limit);
+                        }
+                        if (uninspectable > 0) {
+                            sb.append("note: ").append(uninspectable)
+                                    .append(" recipes could not be inspected generically (custom recipe types)\n");
+                        }
+                        sb.append("== recipe types loaded (top 12) ==\n");
+                        typeCounts.entrySet().stream()
+                                .sorted((l, r) -> Integer.compare(r.getValue(), l.getValue()))
+                                .limit(12)
+                                .forEach(e -> sb.append("  ").append(e.getKey()).append(": ").append(e.getValue()).append('\n'));
+                        return McpResult.text(sb.toString());
+                    }, 45000);
+                });
+    }
+
+    private static void registerKnowledge(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "filter", "Optional case-insensitive substring of mod id or name.");
+        reg(registry, "mc_knowledge",
+                "Discover the actual Minecraft version, installed mods/versions and enabled data packs.",
+                schema,
+                args -> GameBridge.onServer(() -> {
+                    MinecraftServer server = GameBridge.server();
+                    JsonObject out = Json.obj();
+                    out.addProperty("minecraft", server.getServerVersion());
+                    out.addProperty("bridgeVersion", MineAgentBridge.VERSION);
+                    out.addProperty("allowCommands", false);
+                    out.addProperty("allowWrite", false);
+                    out.addProperty("allowJeiBookmarks", BridgeConfig.get().allowJeiBookmarks);
+                    String filter = Json.str(args, "filter", "").toLowerCase(Locale.ROOT);
+                    JsonArray mods = Json.arr();
+                    for (var mod : ModList.get().getMods()) {
+                        if (!(mod.getModId() + " " + mod.getDisplayName()).toLowerCase(Locale.ROOT).contains(filter)) continue;
+                        JsonObject item = Json.obj();
+                        item.addProperty("id", mod.getModId());
+                        item.addProperty("name", mod.getDisplayName());
+                        item.addProperty("version", mod.getVersion().toString());
+                        mods.add(item);
+                    }
+                    out.add("mods", mods);
+                    JsonArray packs = Json.arr();
+                    for (String pack : server.getPackRepository().getSelectedIds()) packs.add(pack);
+                    out.add("enabledDataPacks", packs);
+                    return McpResult.text(Json.GSON.toJson(out));
+                }, 10000));
+    }
+
+    private static void registerQuests(ToolRegistry registry) {
+        if (!QuestSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] FTB Quests not detected; mc_quests not registered");
+            return;
+        }
+        JsonObject summary = ToolRegistry.schema();
+        ToolRegistry.strProp(summary, "player", "Player whose team progress to read; defaults to the first online player.");
+        ToolRegistry.strProp(summary, "chapter", "Only chapters matching this title substring or exact chapter id.");
+        ToolRegistry.intProp(summary, "limit", "Max quests to list (default 200, cap 500).");
+        ToolRegistry.strProp(summary, "locale", "Quest lang file locale under config/ftbquests/quests/lang/<locale>.snbt (default zh_cn).");
+
+        reg(registry, "mc_quests",
+                "Read the FTB Quests tree with completion state for the player's team.",
+                summary,
+                args -> GameBridge.onServer(() -> {
+                    QuestApi api = QuestSupport.get();
+                    if (api == null || !api.available()) {
+                        return McpResult.error("quest file not loaded (no world yet, or FTB Quests unavailable)");
+                    }
+                    return McpResult.text(api.summary(
+                            Json.str(args, "player", null),
+                            Json.str(args, "chapter", null),
+                            Math.max(1, Math.min(500, Json.i(args, "limit", 200))),
+                            Json.str(args, "locale", "zh_cn")));
+                }, 20000));
+    }
+
+    private static void registerJeiBookmark(ToolRegistry registry) {
+        if (!JeiSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] JEI bookmark bridge not active; mc_jei_bookmark not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema("action");
+        ToolRegistry.strProp(schema, "action", "Either 'add' or 'remove'.");
+        ToolRegistry.strProp(schema, "itemId", "Optional item id (e.g. minecraft:iron_ingot). Also used as fallback if recipeId is not found.");
+        ToolRegistry.strProp(schema, "recipeId", "Optional recipe registry id (e.g. allthemods:universal_press).");
+        ToolRegistry.strProp(schema, "recipeType", "Optional JEI recipe type UID to narrow recipe lookup.");
+
+        reg(registry, "mc_jei_bookmark",
+                "Add or remove a live item or recipe bookmark in the local client JEI overlay (UI only; does not modify world state).",
+                schema,
+                args -> {
+                    JeiApi api = JeiSupport.get();
+                    if (api == null || !api.available()) {
+                        return McpResult.error("JEI bookmark bridge is unavailable (disabled by config or JEI runtime not ready)");
+                    }
+                    JsonObject result = api.bookmark(
+                            Json.str(args, "action", ""),
+                            Json.str(args, "itemId", null),
+                            Json.str(args, "recipeId", null),
+                            Json.str(args, "recipeType", null));
+                    return McpResult.text(Json.GSON.toJson(result));
+                });
+    }
+
+    private static void appendStack(StringBuilder sb, String slot, ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return;
+        String id = String.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()));
+        sb.append(slot).append(": ").append(id).append(" x").append(stack.getCount());
+        String name = stack.getHoverName().getString();
+        if (!name.isEmpty() && !name.equals(id)) sb.append(" (\"").append(name).append("\")");
+        if (stack.isDamageableItem()) sb.append(" dmg=").append(stack.getDamageValue());
+        sb.append('\n');
+    }
+
+    private static void appendCapped(StringBuilder sb, List<String> lines, int limit) {
+        if (lines.isEmpty()) {
+            sb.append("  (none)\n");
+            return;
+        }
+        for (int i = 0; i < Math.min(lines.size(), limit); i++) {
+            sb.append("  ").append(lines.get(i)).append('\n');
+        }
+        if (lines.size() > limit) {
+            sb.append("  … ").append(lines.size() - limit).append(" more\n");
+        }
+    }
+
+    private static String describeRecipe(RecipeHolder<?> holder, ItemStack out) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(holder.id()).append("  -> ").append(out.getCount()).append("x ").append(itemId(out));
+        List<String> parts = new ArrayList<>();
+        for (Ingredient ingredient : holder.value().getIngredients()) {
+            parts.add(describeIngredient(ingredient));
+        }
+        if (!parts.isEmpty()) sb.append("  <- ").append(String.join(" + ", parts));
+        return sb.toString();
+    }
+
+    private static String describeIngredient(Ingredient ingredient) {
+        ItemStack[] items = ingredient.getItems();
+        if (items.length == 0) return "(empty)";
+        ItemStack first = items[0];
+        String name = first.getCount() + "x " + itemId(first);
+        return items.length == 1 ? name : name + " (1 of " + items.length + ")";
+    }
+
+    private static String itemId(ItemStack stack) {
+        return String.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()));
+    }
+
+    private static Item resolveItem(String id) {
+        String full = id.contains(":") ? id : "minecraft:" + id;
+        ResourceLocation rl = ResourceLocation.tryParse(full);
+        if (rl == null) throw new IllegalArgumentException("not a valid item id: " + id);
+        if (!BuiltInRegistries.ITEM.containsKey(rl)) throw new IllegalArgumentException("unknown item: " + id);
+        return BuiltInRegistries.ITEM.get(rl);
+    }
+}

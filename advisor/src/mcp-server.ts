@@ -214,6 +214,45 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
+const UI_TOOL_DEFINITIONS = [
+  {
+    name: "ui_jei_bookmark",
+    description:
+      "Add or remove a live item or recipe bookmark in the local Minecraft client JEI bookmark overlay (UI-only side effect; never modifies world/save state, entities, or inventories). Requires MineAgent Bridge with JEI enabled in a private singleplayer world. If recipeId is not found in JEI runtime categories and itemId is provided, falls back to bookmarking itemId and sets fallbackToItem: true. Fails with CAPABILITY_UNAVAILABLE, NOT_SINGLEPLAYER, SESSION_EXPIRED, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["add", "remove"],
+          description: 'Bookmark action: "add" or "remove".',
+        },
+        itemId: {
+          type: "string",
+          description:
+            "Optional item ID (e.g. minecraft:iron_ingot). Required when recipeId is omitted; also used as fallback if recipeId is missing from JEI.",
+        },
+        recipeId: {
+          type: "string",
+          description:
+            "Optional recipe registry ID (e.g. allthemods:universal_press) to bookmark the exact recipe.",
+        },
+        recipeType: {
+          type: "string",
+          description:
+            "Optional JEI recipe type UID to narrow recipe lookup.",
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Optional active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+      },
+    },
+  },
+];
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -322,14 +361,19 @@ function asJsonResult(payload: unknown, isError = false) {
   };
 }
 
-export function createMcpServer(service: AdvisorService): Server {
+export interface CreateMcpServerOptions {
+  enableClientUiTools?: boolean;
+}
+
+export function createMcpServer(service: AdvisorService, options?: CreateMcpServerOptions): Server {
+  const enableClientUiTools = options?.enableClientUiTools ?? false;
   const server = new Server(
-    { name: "mineagent-advisor", version: "0.1.0" },
+    { name: "mineagent-advisor", version: "0.2.0" },
     { capabilities: { tools: {} } }
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: TOOL_DEFINITIONS,
+    tools: enableClientUiTools ? [...TOOL_DEFINITIONS, ...UI_TOOL_DEFINITIONS] : TOOL_DEFINITIONS,
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -389,6 +433,21 @@ export function createMcpServer(service: AdvisorService): Server {
               frontierOnly: optionalBoolean(args, "frontierOnly"),
             })
           );
+        case "ui_jei_bookmark": {
+          const action = requiredNonEmptyString(args, "action");
+          if (action !== "add" && action !== "remove") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"action" must be "add" or "remove".');
+          }
+          return asJsonResult(
+            await service.uiJeiBookmark({
+              action,
+              itemId: optionalNonEmptyString(args, "itemId"),
+              recipeId: optionalNonEmptyString(args, "recipeId"),
+              recipeType: optionalNonEmptyString(args, "recipeType"),
+              sessionId: optionalString(args, "sessionId"),
+            })
+          );
+        }
       }
     } catch (error) {
       if (error instanceof AdvisorError) {
@@ -437,8 +496,16 @@ if (isMain) {
     process.exit(1);
   }
 
-  const service = new AdvisorService(source);
-  const server = createMcpServer(service);
+  const rawEnableUi = process.env.MINEAGENT_ENABLE_UI_TOOLS?.trim().toLowerCase();
+  const enableClientUiTools =
+    rawEnableUi === "1" || rawEnableUi === "true"
+      ? true
+      : rawEnableUi === "0" || rawEnableUi === "false"
+        ? false
+        : mode === "aim";
+
+  const service = new AdvisorService(source, undefined, { enableClientUiTools });
+  const server = createMcpServer(service, { enableClientUiTools });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

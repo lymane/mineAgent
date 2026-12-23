@@ -1,0 +1,45 @@
+// Adapted from AgentInMinecraft v0.5.0-rc.3 (MIT License, Copyright (c) 2026 TomUWU)
+package dev.mineagent.bridge;
+
+import dev.mineagent.bridge.util.Dist2;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModContainer;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.OnDatapackSyncEvent;
+import net.neoforged.neoforge.event.server.ServerStartedEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+
+/** NeoForge entry point for the lightweight MineAgent read-only bridge mod. */
+@Mod(MineAgentBridge.MOD_ID)
+public final class MineAgentMod {
+    public MineAgentMod(IEventBus modEventBus, ModContainer container) {
+        try {
+            BridgeConfig.load(Dist2.configDir());
+            MineAgentBridge.LOG.info("[mineagent] v{} starting on {}", MineAgentBridge.VERSION, Dist2.string());
+            MineAgentBridge.startHttp();
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.error("[mineagent] failed to start HTTP bridge; game will still load", t);
+        }
+
+        IEventBus bus = NeoForge.EVENT_BUS;
+        bus.addListener((ServerStartedEvent event) -> {
+            GameBridge.attach(event.getServer());
+            MineAgentBridge.LOG.info("[mineagent] world loaded: {}", event.getServer().overworld().dimension().location());
+            MineAgentBridge.reloadConfig();
+        });
+
+        bus.addListener((ServerStoppingEvent event) -> {
+            BridgeDiscovery.withdraw();
+            GameBridge.detach();
+        });
+
+        bus.addListener((OnDatapackSyncEvent event) -> {
+            // event.getPlayer() == null indicates a broadcast /reload sync to all players.
+            if (event.getPlayer() == null && GameBridge.running()) {
+                int rev = GameBridge.bumpDataRevision();
+                MineAgentBridge.LOG.info("[mineagent] datapack reload detected; dataRevision={}", rev);
+            }
+        });
+    }
+}

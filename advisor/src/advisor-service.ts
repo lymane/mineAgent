@@ -1,17 +1,20 @@
 import { calculateBom, type BomResult } from "./bom.js";
 import {
+  CLIENT_UI_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
   type DataEnvelope,
   type EnvelopeMeta,
+  type ExposedToolName,
   type GameDataSource,
   type InventorySnapshot,
+  type JeiBookmarkInput,
+  type JeiBookmarkResult,
   type PackProfile,
   type PlayerContext,
   type QuestNode,
   type QuestPlanFilters,
   type QuestPlanInput,
   type QuestPlanResult,
-  type ReadOnlyToolName,
   type RecipeQueryInput,
   type RecipeQueryResult,
 } from "./contracts.js";
@@ -39,6 +42,11 @@ export interface BomToolOutput {
 }
 
 const TOOL_ALLOW_LIST = new Set<string>(READ_ONLY_TOOL_NAMES);
+const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
+
+export interface AdvisorServiceOptions {
+  enableClientUiTools?: boolean;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -79,19 +87,29 @@ function validatePreferredRecipes(raw: unknown): Record<string, string> {
 export class AdvisorService {
   private readonly dataSource: GameDataSource;
   private readonly preferenceStore?: RecipePreferenceStore;
+  private readonly enableClientUiTools: boolean;
 
-  constructor(dataSource: GameDataSource, preferenceStore?: RecipePreferenceStore) {
+  constructor(
+    dataSource: GameDataSource,
+    preferenceStore?: RecipePreferenceStore,
+    options?: AdvisorServiceOptions
+  ) {
     this.dataSource = dataSource;
     this.preferenceStore = preferenceStore;
+    this.enableClientUiTools = options?.enableClientUiTools ?? false;
   }
 
-  isToolAllowed(name: string): name is ReadOnlyToolName {
-    return TOOL_ALLOW_LIST.has(name);
+  isToolAllowed(name: string): name is ExposedToolName {
+    if (TOOL_ALLOW_LIST.has(name)) return true;
+    return this.enableClientUiTools && UI_TOOL_ALLOW_LIST.has(name);
   }
 
-  assertToolAllowed(name: string): asserts name is ReadOnlyToolName {
+  assertToolAllowed(name: string): asserts name is ExposedToolName {
     if (!this.isToolAllowed(name)) {
-      throw new AdvisorError("CAPABILITY_UNAVAILABLE", `Tool "${name}" is not in the read-only allow-list.`);
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Tool "${name}" is not in the enabled tool allow-list.`
+      );
     }
   }
 
@@ -430,5 +448,44 @@ export class AdvisorService {
         omittedScopes: inventory?.omittedScopes ?? [],
       },
     };
+  }
+
+  async uiJeiBookmark(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "ui_jei_bookmark input must be a plain object.");
+    }
+    if (input.action !== "add" && input.action !== "remove") {
+      throw new AdvisorError("INVALID_ARGUMENT", 'action must be "add" or "remove".');
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.itemId !== undefined && (typeof input.itemId !== "string" || input.itemId.trim().length === 0)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "itemId must be a non-empty string.");
+    }
+    if (input.recipeId !== undefined && (typeof input.recipeId !== "string" || input.recipeId.trim().length === 0)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "recipeId must be a non-empty string.");
+    }
+    if (input.recipeType !== undefined && (typeof input.recipeType !== "string" || input.recipeType.trim().length === 0)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "recipeType must be a non-empty string.");
+    }
+    if (!input.itemId && !input.recipeId) {
+      throw new AdvisorError("INVALID_ARGUMENT", "At least one of itemId or recipeId is required.");
+    }
+    if (!this.dataSource.pushJeiBookmark) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "The active data source does not support live JEI bookmarks."
+      );
+    }
+
+    const result = await this.dataSource.pushJeiBookmark({
+      action: input.action,
+      ...(input.itemId ? { itemId: input.itemId.trim() } : {}),
+      ...(input.recipeId ? { recipeId: input.recipeId.trim() } : {}),
+      ...(input.recipeType ? { recipeType: input.recipeType.trim() } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    });
+    return this.verifyActiveEnvelope(result, "before returning JEI bookmark result");
   }
 }

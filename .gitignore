@@ -1,0 +1,5 @@
+# MineAgent per-world local archives (L3 memory)
+.mineagent/
+
+# Bridge mod build output
+bridge-mod/build/

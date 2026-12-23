@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AIM_CLIENT_UI_TOOLS,
   AIM_READ_ONLY_TOOLS,
   AimMcpDataSource,
   hexQuestIdToSignedLongString,
@@ -262,5 +263,200 @@ describe("AimMcpDataSource parsers and helpers", () => {
     // Simulate LAN / multiplayer -> NOT_SINGLEPLAYER
     multiPlayer = true;
     await assert.rejects(() => service.packGetProfile(), /LAN|singleplayer/);
+  });
+
+  it("reads direct openToLan, dataRevision, and lookingAt from MineAgent Bridge status and pushes JEI bookmarks", async () => {
+    assert.equal(AIM_CLIENT_UI_TOOLS.has("mc_jei_bookmark"), true);
+    assert.equal(AIM_CLIENT_UI_TOOLS.has("mc_command"), false);
+
+    let openToLan = false;
+    let dataRevision = 3;
+    let exposeJeiTool = true;
+    let lastBookmarkArgs: Record<string, unknown> | null = null;
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method?: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+
+      if (body.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+          status: 200,
+          headers: { "mcp-session-id": "bridge-sid-1" },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response("", { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        const tools = [
+          { name: "mc_status" },
+          { name: "mc_inventory" },
+          { name: "mc_recipe" },
+          { name: "mc_knowledge" },
+          ...(exposeJeiTool ? [{ name: "mc_jei_bookmark" }] : []),
+        ];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools } }), { status: 200 });
+      }
+      if (body.method === "tools/call") {
+        const name = body.params?.name;
+        if (name === "mc_status") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      dist: "client",
+                      running: true,
+                      version: "1.21.1",
+                      playerCount: 1,
+                      openToLan,
+                      dataRevision,
+                      world: "minecraft:overworld",
+                      worldSessionId: "bridge-session-1",
+                      saveFolder: "BridgeWorld",
+                      players: [{ name: "half", uuid: "u-1", dim: "minecraft:overworld", x: 1, y: 2, z: 3 }],
+                      client: {
+                        worldLoaded: true,
+                        screen: null,
+                        lookingAt: { blockId: "minecraft:furnace", x: 1, y: 2, z: 4 },
+                      },
+                      bridge: { mod: "0.2.0", port: 38122, dist: "client", allowCommands: false, allowWrite: false, allowJeiBookmarks: true },
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === "mc_knowledge") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      minecraft: "1.21.1",
+                      bridgeVersion: "0.2.0",
+                      mods: [{ id: "neoforge", version: "21.1.265" }, { id: "jei", version: "19.64.0.455" }],
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === "mc_inventory") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { content: [{ type: "text", text: "player=half selected=0\n" }] },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === "mc_jei_bookmark") {
+          lastBookmarkArgs = body.params?.arguments ?? {};
+          const fallback = lastBookmarkArgs.recipeId === "missing:recipe" && Boolean(lastBookmarkArgs.itemId);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: true,
+                      action: lastBookmarkArgs.action,
+                      applied: true,
+                      alreadyPresent: false,
+                      targetKind: fallback ? "item" : "recipe",
+                      resolvedId: fallback ? lastBookmarkArgs.itemId : lastBookmarkArgs.recipeId,
+                      recipeType: fallback ? undefined : "minecraft:crafting",
+                      fallbackToItem: fallback,
+                      ...(fallback ? { note: "fallback to item" } : {}),
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const source = new AimMcpDataSource({
+      url: "http://127.0.0.1:38122/mcp",
+      token: "test-token",
+      instancePath: "C:\\nonexistent-instance-for-unit-test",
+      fetchFn: fakeFetch,
+    });
+    const service = new AdvisorService(source, undefined, { enableClientUiTools: true });
+
+    const profile = await service.packGetProfile();
+    assert.equal(profile.dataRevision, 3);
+    assert.equal(profile.data.capabilities.includes("ui.jei_bookmark"), true);
+
+    const player = await service.worldGetPlayerContext(profile.sessionId);
+    assert.deepEqual(player.data.lookingAt, { blockId: "minecraft:furnace", x: 1, y: 2, z: 4 });
+
+    const pushed = await service.uiJeiBookmark({
+      action: "add",
+      recipeId: "allthemods:universal_press",
+      itemId: "kubejs:universal_press",
+      sessionId: profile.sessionId,
+    });
+    assert.equal(pushed.data.ok, true);
+    assert.equal(pushed.data.targetKind, "recipe");
+    assert.equal(pushed.data.resolvedId, "allthemods:universal_press");
+    const recordedArgs = lastBookmarkArgs as Record<string, unknown> | null;
+    assert.equal(recordedArgs?.action, "add");
+
+    const fallback = await service.uiJeiBookmark({
+      action: "add",
+      recipeId: "missing:recipe",
+      itemId: "kubejs:universal_press",
+      sessionId: profile.sessionId,
+    });
+    assert.equal(fallback.data.fallbackToItem, true);
+    assert.equal(fallback.data.targetKind, "item");
+
+    // Simulate direct openToLan=true -> NOT_SINGLEPLAYER
+    openToLan = true;
+    await assert.rejects(
+      () => service.uiJeiBookmark({ action: "add", itemId: "minecraft:iron_ingot" }),
+      /LAN|singleplayer/
+    );
+    openToLan = false;
+    dataRevision = 4;
+
+    // Simulate upstream without mc_jei_bookmark (e.g. legacy AIM or pack without JEI)
+    exposeJeiTool = false;
+    const legacySource = new AimMcpDataSource({
+      url: "http://127.0.0.1:38122/mcp",
+      token: "test-token",
+      instancePath: "C:\\nonexistent-instance-for-unit-test",
+      fetchFn: fakeFetch,
+    });
+    const legacyService = new AdvisorService(legacySource, undefined, { enableClientUiTools: true });
+    await assert.rejects(
+      () => legacyService.uiJeiBookmark({ action: "add", itemId: "minecraft:iron_ingot" }),
+      /CAPABILITY_UNAVAILABLE|does not expose mc_jei_bookmark/
+    );
   });
 });

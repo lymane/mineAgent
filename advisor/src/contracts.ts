@@ -10,7 +10,8 @@ export type Capability =
   | "storage.snapshot"
   | "quests.progress"
   | "world.inspect_area"
-  | "world.observe_diff";
+  | "world.observe_diff"
+  | "ui.jei_bookmark";
 
 export type DataSourceKind = "mock" | "aim_mcp" | "native_bridge";
 
@@ -166,6 +167,26 @@ export interface QuestPlanResult extends QuestProgress {
   appliedFilters: QuestPlanFilters;
 }
 
+export interface JeiBookmarkInput {
+  action: "add" | "remove";
+  itemId?: string;
+  recipeId?: string;
+  recipeType?: string;
+  sessionId?: string;
+}
+
+export interface JeiBookmarkResult {
+  ok: boolean;
+  action: "add" | "remove";
+  applied: boolean;
+  alreadyPresent: boolean;
+  targetKind: "item" | "recipe";
+  resolvedId: string;
+  recipeType?: string;
+  fallbackToItem: boolean;
+  note?: string;
+}
+
 export interface GameDataSource {
   readonly kind: DataSourceKind;
 
@@ -174,6 +195,7 @@ export interface GameDataSource {
   queryRecipes(input: RecipeQueryInput): Promise<DataEnvelope<RecipeQueryResult>>;
   getInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>>;
   getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>>;
+  pushJeiBookmark?(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>>;
 }
 
 /** Strict allow-list of read-only MCP tool names exposed by MineAgent. */
@@ -187,3 +209,10 @@ export const READ_ONLY_TOOL_NAMES = [
 ] as const;
 
 export type ReadOnlyToolName = (typeof READ_ONLY_TOOL_NAMES)[number];
+
+/** Optional local client UI tool names (never modify world/save state). */
+export const CLIENT_UI_TOOL_NAMES = ["ui_jei_bookmark"] as const;
+
+export type ClientUiToolName = (typeof CLIENT_UI_TOOL_NAMES)[number];
+
+export type ExposedToolName = ReadOnlyToolName | ClientUiToolName;
