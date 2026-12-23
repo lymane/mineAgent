@@ -14,7 +14,8 @@ import java.util.Set;
 /** Ordered registry of MCP tools exposed by MineAgent Bridge. */
 public final class ToolRegistry {
     private static final Set<String> READ_ONLY = Set.of(
-            "mc_status", "mc_inventory", "mc_recipe", "mc_quests", "mc_knowledge");
+            "mc_status", "mc_inventory", "mc_recipe", "mc_quests", "mc_knowledge",
+            "mc_inspect_block", "mc_equipment", "mc_scan_nearby");
 
     static boolean readsOnly(String name) {
         return READ_ONLY.contains(name);
@@ -75,6 +76,10 @@ public final class ToolRegistry {
                 String expectedType = Json.str(propSchema, "type", null);
                 JsonElement val = entry.getValue();
                 if (expectedType == null || val.isJsonNull()) continue;
+                if ("array".equals(expectedType)) {
+                    if (!val.isJsonArray()) return "property '" + key + "' must be array";
+                    continue;
+                }
                 if (!val.isJsonPrimitive()) {
                     return "property '" + key + "' must be " + expectedType;
                 }
@@ -156,6 +161,15 @@ public final class ToolRegistry {
         JsonObject props = schema.getAsJsonObject("properties");
         JsonObject p = Json.obj();
         p.addProperty("type", "boolean");
+        p.addProperty("description", description);
+        props.add(name, p);
+        return schema;
+    }
+
+    public static JsonObject arrProp(JsonObject schema, String name, String description) {
+        JsonObject props = schema.getAsJsonObject("properties");
+        JsonObject p = Json.obj();
+        p.addProperty("type", "array");
         p.addProperty("description", description);
         props.add(name, p);
         return schema;

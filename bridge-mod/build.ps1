@@ -80,7 +80,8 @@ $classpathJars = @(
     (Find-LatestJar (Join-Path $Libraries 'com\mojang\brigadier') 'brigadier-1.3.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'com\mojang\datafixerupper') 'datafixerupper-8.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'org\apache\maven\maven-artifact') 'maven-artifact-3.8.*.jar'),
-    (Find-LatestJar (Join-Path $Libraries 'org\slf4j\slf4j-api') 'slf4j-api-2.0.*.jar')
+    (Find-LatestJar (Join-Path $Libraries 'org\slf4j\slf4j-api') 'slf4j-api-2.0.*.jar'),
+    (Find-LatestJar (Join-Path $Libraries 'org\joml\joml') 'joml-*.jar')
 )
 
 foreach ($pattern in @('ftb-quests-*.jar', 'ftb-library-*.jar', 'ftb-teams-*.jar', 'jei-1.21.1-neoforge-*.jar')) {

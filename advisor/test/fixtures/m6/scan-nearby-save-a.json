@@ -1,0 +1,127 @@
+{
+  "items": [
+    { "itemId": "minecraft:iron_ingot", "count": 34, "displayName": "铁锭" }
+  ],
+  "bounds": {
+    "dimension": "minecraft:overworld",
+    "origin": { "x": 100, "y": 64, "z": -18 },
+    "minX": 84,
+    "maxX": 116,
+    "minY": 56,
+    "maxY": 72,
+    "minZ": -34,
+    "maxZ": -2
+  },
+  "coverage": {
+    "requestedChunks": 9,
+    "loadedChunks": 8,
+    "unloadedChunks": 1,
+    "unloadedDirections": ["east"],
+    "scannedCandidates": 6,
+    "skippedCandidates": 1,
+    "skippedSources": [
+      {
+        "position": { "x": 108, "y": 64, "z": -18 },
+        "blockId": "minecraft:chest",
+        "skipReason": "locked_container"
+      }
+    ],
+    "truncated": false,
+    "completeWithinScope": false,
+    "samplingWindow": {
+      "startedAt": "2026-12-23T06:00:00.000Z",
+      "completedAt": "2026-12-23T06:00:00.055Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 1.12,
+      "totalMs": 55.2
+    }
+  },
+  "sources": [
+    {
+      "sourceId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "positions": [
+        { "x": 101, "y": 64, "z": -18 },
+        { "x": 102, "y": 64, "z": -18 }
+      ],
+      "distance": 1.5,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 16, "displayName": "铁锭" }],
+      "totalSlots": 54,
+      "occupiedSlots": 2,
+      "partial": false,
+      "crossesBoundary": false
+    },
+    {
+      "sourceId": "barrel:minecraft:overworld:104,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:barrel",
+      "blockName": "Barrel",
+      "kind": "barrel",
+      "positions": [{ "x": 104, "y": 64, "z": -18 }],
+      "distance": 4.5,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 7, "displayName": "铁锭" }],
+      "totalSlots": 27,
+      "occupiedSlots": 1
+    },
+    {
+      "sourceId": "chest:minecraft:overworld:102,67,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "chest",
+      "positions": [{ "x": 102, "y": 67, "z": -18 }],
+      "distance": 3.8,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 11, "displayName": "铁锭" }],
+      "totalSlots": 27,
+      "occupiedSlots": 1
+    }
+  ],
+  "machineSources": [
+    {
+      "sourceId": "furnace:minecraft:overworld:104,67,-18",
+      "category": "machine",
+      "blockId": "minecraft:furnace",
+      "blockName": "Furnace",
+      "kind": "furnace",
+      "positions": [{ "x": 104, "y": 67, "z": -18 }],
+      "distance": 5.3,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 3, "displayName": "铁锭" }],
+      "totalSlots": 3,
+      "occupiedSlots": 1
+    }
+  ],
+  "proxySources": [
+    {
+      "sourceId": "proxy_controller:minecraft:overworld:106,64,-18",
+      "category": "proxy_controller",
+      "blockId": "functionalstorage:storage_controller",
+      "blockName": "Storage Controller",
+      "kind": "proxy_controller",
+      "positions": [{ "x": 106, "y": 64, "z": -18 }],
+      "distance": 6.5,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 34, "displayName": "铁锭" }],
+      "totalSlots": 300,
+      "occupiedSlots": 3,
+      "exclusionReason": "suspected_proxy_controller"
+    }
+  ],
+  "pagination": {
+    "page": 0,
+    "pageSize": 20,
+    "totalSources": 3,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": []
+}

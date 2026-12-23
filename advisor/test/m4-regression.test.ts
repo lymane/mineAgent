@@ -558,7 +558,8 @@ describe("M4.2 inventory scope validation and capability dispatch", () => {
     const defaultSvc = new AdvisorService(defaultMock);
     assert.equal((await defaultSvc.storageGetInventory()).data.scope, "player_inventory");
     assert.equal((await defaultSvc.storageGetInventory("player_inventory")).data.scope, "player_inventory");
-    for (const unsupported of ["base_chests", "nearby"]) {
+    assert.equal((await defaultSvc.storageGetInventory("nearby")).data.scope, "nearby");
+    for (const unsupported of ["base_chests", "regions", "ae2_network"]) {
       await assert.rejects(
         () => defaultSvc.storageGetInventory(unsupported),
         (err: unknown) => err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE"

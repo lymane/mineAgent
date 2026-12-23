@@ -2,10 +2,17 @@ import { calculateBom, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
+  type BlockInspectInput,
+  type BlockInspectResult,
+  type BlockPos3,
   type DataEnvelope,
   type EnvelopeMeta,
   type ExposedToolName,
   type GameDataSource,
+  type HighlightInput,
+  type HighlightResult,
+  type InventoryQueryInput,
+  type InventoryQueryOptions,
   type InventorySnapshot,
   type JeiBookmarkInput,
   type JeiBookmarkResult,
@@ -157,6 +164,63 @@ export class AdvisorService {
     return this.verifyActiveEnvelope(context, "before returning player context");
   }
 
+  async worldInspectBlock(input?: BlockInspectInput): Promise<DataEnvelope<BlockInspectResult>> {
+    if (input !== undefined && !isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "world_inspect_block input must be a plain object.");
+    }
+    const raw = input ?? {};
+    if (raw.sessionId !== undefined && typeof raw.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (
+      raw.dimension !== undefined &&
+      (typeof raw.dimension !== "string" || raw.dimension.trim().length === 0)
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "dimension must be a non-empty string.");
+    }
+    if (
+      raw.expectedBlockId !== undefined &&
+      (typeof raw.expectedBlockId !== "string" || raw.expectedBlockId.trim().length === 0)
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "expectedBlockId must be a non-empty string.");
+    }
+    const hasX = raw.x !== undefined;
+    const hasY = raw.y !== undefined;
+    const hasZ = raw.z !== undefined;
+    if (hasX || hasY || hasZ) {
+      if (!hasX || !hasY || !hasZ) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "x, y, and z must all be provided together, or all omitted for crosshair inspection."
+        );
+      }
+      for (const [axis, value] of [
+        ["x", raw.x],
+        ["y", raw.y],
+        ["z", raw.z],
+      ] as const) {
+        if (typeof value !== "number" || !Number.isInteger(value)) {
+          throw new AdvisorError("INVALID_ARGUMENT", `${axis} must be an integer.`);
+        }
+      }
+    }
+    if (!this.dataSource.inspectBlock) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "The active data source does not support block inspection (world.inspect_block)."
+      );
+    }
+
+    const normalized: BlockInspectInput = {
+      ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+      ...(hasX ? { x: raw.x as number, y: raw.y as number, z: raw.z as number } : {}),
+      ...(raw.dimension !== undefined ? { dimension: raw.dimension.trim() } : {}),
+      ...(raw.expectedBlockId !== undefined ? { expectedBlockId: raw.expectedBlockId.trim() } : {}),
+    };
+    const result = await this.dataSource.inspectBlock(normalized);
+    return this.verifyActiveEnvelope(result, "before returning block inspection");
+  }
+
   async recipeLookup(input: RecipeQueryInput): Promise<DataEnvelope<RecipeQueryResult>> {
     if (!isPlainObject(input)) {
       throw new AdvisorError("INVALID_ARGUMENT", "recipe_lookup input must be a plain object.");
@@ -186,12 +250,107 @@ export class AdvisorService {
     return this.verifyActiveEnvelope(result, "before returning recipes");
   }
 
-  async storageGetInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
-    const normalizedScope = normalizeInventoryScope(scope, "scope");
-    if (sessionId !== undefined && typeof sessionId !== "string") {
+  async storageGetInventory(
+    scopeOrInput?: string | InventoryQueryInput,
+    sessionId?: string
+  ): Promise<DataEnvelope<InventorySnapshot>> {
+    let rawScope: string | undefined;
+    let rawSessionId: string | undefined;
+    let rawOptions: InventoryQueryOptions = {};
+
+    if (scopeOrInput !== undefined && typeof scopeOrInput !== "string") {
+      if (!isPlainObject(scopeOrInput)) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "storage_get_inventory input must be a scope string or plain object."
+        );
+      }
+      rawScope = scopeOrInput.scope as string | undefined;
+      rawSessionId = scopeOrInput.sessionId as string | undefined;
+      rawOptions = scopeOrInput;
+    } else {
+      rawScope = scopeOrInput;
+      rawSessionId = sessionId;
+    }
+
+    const normalizedScope = normalizeInventoryScope(rawScope, "scope");
+    if (rawSessionId !== undefined && typeof rawSessionId !== "string") {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
     }
-    const snapshot = await this.dataSource.getInventory(normalizedScope, sessionId);
+
+    const options: InventoryQueryOptions = {};
+    if (rawOptions.itemId !== undefined) {
+      if (typeof rawOptions.itemId !== "string" || rawOptions.itemId.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "itemId must be a non-empty string.");
+      }
+      options.itemId = rawOptions.itemId.trim();
+    }
+    if (rawOptions.componentsKey !== undefined) {
+      if (typeof rawOptions.componentsKey !== "string" || rawOptions.componentsKey.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "componentsKey must be a non-empty string.");
+      }
+      options.componentsKey = rawOptions.componentsKey.trim();
+    }
+    if (rawOptions.radiusXZ !== undefined) {
+      if (
+        typeof rawOptions.radiusXZ !== "number" ||
+        !Number.isInteger(rawOptions.radiusXZ) ||
+        rawOptions.radiusXZ < 1 ||
+        rawOptions.radiusXZ > 32
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "radiusXZ must be an integer between 1 and 32.");
+      }
+      options.radiusXZ = rawOptions.radiusXZ;
+    }
+    if (rawOptions.radiusY !== undefined) {
+      if (
+        typeof rawOptions.radiusY !== "number" ||
+        !Number.isInteger(rawOptions.radiusY) ||
+        rawOptions.radiusY < 1 ||
+        rawOptions.radiusY > 16
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "radiusY must be an integer between 1 and 16.");
+      }
+      options.radiusY = rawOptions.radiusY;
+    }
+    if (rawOptions.cursor !== undefined) {
+      if (typeof rawOptions.cursor !== "string" || rawOptions.cursor.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "cursor must be a non-empty string.");
+      }
+      options.cursor = rawOptions.cursor.trim();
+    }
+    if (rawOptions.page !== undefined) {
+      if (
+        typeof rawOptions.page !== "number" ||
+        !Number.isInteger(rawOptions.page) ||
+        rawOptions.page < 0
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "page must be a non-negative integer.");
+      }
+      options.page = rawOptions.page;
+    }
+    if (rawOptions.limit !== undefined) {
+      if (
+        typeof rawOptions.limit !== "number" ||
+        !Number.isInteger(rawOptions.limit) ||
+        rawOptions.limit < 1 ||
+        rawOptions.limit > 100
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "limit must be an integer between 1 and 100.");
+      }
+      options.limit = rawOptions.limit;
+    }
+    if (rawOptions.includePlayer !== undefined) {
+      if (typeof rawOptions.includePlayer !== "boolean") {
+        throw new AdvisorError("INVALID_ARGUMENT", "includePlayer must be a boolean.");
+      }
+      options.includePlayer = rawOptions.includePlayer;
+    }
+
+    const hasOptions = Object.keys(options).length > 0;
+    const snapshot = hasOptions
+      ? await this.dataSource.getInventory(normalizedScope, rawSessionId, options)
+      : await this.dataSource.getInventory(normalizedScope, rawSessionId);
     return this.verifyActiveEnvelope(snapshot, "before returning inventory snapshot");
   }
 
@@ -484,5 +643,105 @@ export class AdvisorService {
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
     });
     return this.verifyActiveEnvelope(result, "before returning JEI bookmark result");
+  }
+
+  async uiHighlight(input: HighlightInput): Promise<DataEnvelope<HighlightResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "ui_highlight input must be a plain object.");
+    }
+    if (input.action !== "highlight" && input.action !== "clear") {
+      throw new AdvisorError("INVALID_ARGUMENT", 'action must be "highlight" or "clear".');
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (!this.dataSource.highlightBlocks) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "The active data source does not support block highlight outlines (ui.highlight)."
+      );
+    }
+
+    if (input.action === "clear") {
+      const cleared = await this.dataSource.highlightBlocks({
+        action: "clear",
+        ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      });
+      return this.verifyActiveEnvelope(cleared, "before returning highlight clear result");
+    }
+
+    if (typeof input.dimension !== "string" || input.dimension.trim().length === 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", 'dimension must be a non-empty string for action "highlight".');
+    }
+    if (!Array.isArray(input.positions) || input.positions.length === 0 || input.positions.length > 64) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'positions must be a non-empty array of 1..64 block coordinates for action "highlight".'
+      );
+    }
+    const normalizedPositions: BlockPos3[] = [];
+    for (let i = 0; i < input.positions.length; i += 1) {
+      const p = input.positions[i];
+      if (!isPlainObject(p)) {
+        throw new AdvisorError("INVALID_ARGUMENT", `positions[${i}] must be a plain object with integer x, y, z.`);
+      }
+      if (
+        typeof p.x !== "number" || !Number.isInteger(p.x) ||
+        typeof p.y !== "number" || !Number.isInteger(p.y) ||
+        typeof p.z !== "number" || !Number.isInteger(p.z)
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", `positions[${i}] must have integer x, y, and z coordinates.`);
+      }
+      normalizedPositions.push({ x: p.x, y: p.y, z: p.z });
+    }
+
+    let durationSeconds = 15;
+    if (input.durationSeconds !== undefined) {
+      if (
+        typeof input.durationSeconds !== "number" ||
+        !Number.isInteger(input.durationSeconds) ||
+        input.durationSeconds < 1 ||
+        input.durationSeconds > 120
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "durationSeconds must be an integer between 1 and 120.");
+      }
+      durationSeconds = input.durationSeconds;
+    }
+
+    let label: string | undefined;
+    if (input.label !== undefined) {
+      if (typeof input.label !== "string" || input.label.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "label must be a non-empty string.");
+      }
+      label = input.label.trim();
+    }
+
+    let color: string | undefined;
+    if (input.color !== undefined) {
+      if (typeof input.color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(input.color.trim())) {
+        throw new AdvisorError("INVALID_ARGUMENT", "color must be a #RRGGBB hex string.");
+      }
+      color = input.color.trim().toUpperCase();
+    }
+
+    let expectedBlockId: string | undefined;
+    if (input.expectedBlockId !== undefined) {
+      if (typeof input.expectedBlockId !== "string" || input.expectedBlockId.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "expectedBlockId must be a non-empty string.");
+      }
+      expectedBlockId = input.expectedBlockId.trim();
+    }
+
+    const result = await this.dataSource.highlightBlocks({
+      action: "highlight",
+      dimension: input.dimension.trim(),
+      positions: normalizedPositions,
+      durationSeconds,
+      ...(label !== undefined ? { label } : {}),
+      ...(color !== undefined ? { color } : {}),
+      ...(expectedBlockId !== undefined ? { expectedBlockId } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    });
+    return this.verifyActiveEnvelope(result, "before returning highlight result");
   }
 }

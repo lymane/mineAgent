@@ -1,0 +1,78 @@
+{
+  "available": true,
+  "selectedHotbarSlot": 0,
+  "slots": [
+    {
+      "slot": "mainhand",
+      "hotbarSlot": 0,
+      "referencesHotbarSlot": true,
+      "status": "occupied",
+      "item": {
+        "itemId": "minecraft:iron_ingot",
+        "count": 5,
+        "displayName": "铁锭",
+        "damageable": false,
+        "damage": null,
+        "maxDamage": null,
+        "remainingDurability": null,
+        "enchantments": []
+      }
+    },
+    {
+      "slot": "offhand",
+      "status": "empty",
+      "item": null
+    },
+    {
+      "slot": "head",
+      "status": "occupied",
+      "item": {
+        "itemId": "minecraft:diamond_helmet",
+        "count": 1,
+        "damageable": true,
+        "damage": 40,
+        "maxDamage": 363,
+        "remainingDurability": 323,
+        "enchantments": [
+          { "id": "minecraft:protection", "level": 4 }
+        ]
+      }
+    },
+    {
+      "slot": "chest",
+      "status": "occupied",
+      "item": {
+        "itemId": "minecraft:iron_chestplate",
+        "count": 1,
+        "damageable": true,
+        "damage": 215,
+        "maxDamage": 240,
+        "remainingDurability": 25,
+        "enchantments": [
+          { "id": "minecraft:unbreaking", "level": 2 }
+        ]
+      }
+    },
+    {
+      "slot": "legs",
+      "status": "occupied",
+      "item": {
+        "itemId": "minecraft:netherite_leggings",
+        "count": 1,
+        "damageable": false,
+        "unbreakable": true,
+        "damage": null,
+        "maxDamage": 555,
+        "remainingDurability": null,
+        "enchantments": [
+          { "id": "minecraft:swift_sneak", "level": 3 }
+        ]
+      }
+    },
+    {
+      "slot": "feet",
+      "status": "empty",
+      "item": null
+    }
+  ]
+}

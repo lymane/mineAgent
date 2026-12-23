@@ -11,6 +11,10 @@ import com.google.gson.JsonParser;
 /** Thin, null-tolerant helpers over Gson so call sites stay readable. */
 public final class Json {
     public static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    public static final Gson GSON_WITH_NULLS = new GsonBuilder()
+            .disableHtmlEscaping()
+            .serializeNulls()
+            .create();
 
     private Json() {}
 

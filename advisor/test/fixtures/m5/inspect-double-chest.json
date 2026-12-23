@@ -1,0 +1,50 @@
+{
+  "targetSource": "coordinates",
+  "targetFound": true,
+  "reason": null,
+  "message": null,
+  "dimension": "minecraft:overworld",
+  "position": { "x": 101, "y": 64, "z": -18 },
+  "face": null,
+  "sameDimension": true,
+  "distance": 2.45,
+  "loaded": true,
+  "blockId": "minecraft:chest",
+  "blockName": "Chest",
+  "hasBlockEntity": true,
+  "resampled": false,
+  "skipped": false,
+  "capabilities": ["items"],
+  "itemViews": [
+    {
+      "source": "double_chest",
+      "relation": "primary",
+      "canonicalId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "sides": ["unsided"],
+      "totalSlots": 54,
+      "occupiedSlots": 2,
+      "partial": false,
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 16 }],
+      "slots": [
+        { "slot": 0, "itemId": "minecraft:iron_ingot", "count": 7 },
+        { "slot": 27, "itemId": "minecraft:iron_ingot", "count": 9 }
+      ]
+    }
+  ],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": {
+    "kind": "double_chest",
+    "facing": "north",
+    "chestType": "left",
+    "doubleChest": {
+      "canonicalId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "halves": [
+        { "x": 101, "y": 64, "z": -18 },
+        { "x": 102, "y": 64, "z": -18 }
+      ],
+      "partnerLoaded": true,
+      "partial": false
+    }
+  }
+}

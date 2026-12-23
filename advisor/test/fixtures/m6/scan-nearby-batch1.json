@@ -1,0 +1,61 @@
+{
+  "items": [
+    { "itemId": "minecraft:iron_ingot", "count": 16 }
+  ],
+  "bounds": {
+    "dimension": "minecraft:overworld",
+    "origin": { "x": 100, "y": 64, "z": -18 },
+    "minX": 84,
+    "maxX": 116,
+    "minY": 56,
+    "maxY": 72,
+    "minZ": -34,
+    "maxZ": -2
+  },
+  "coverage": {
+    "requestedChunks": 64,
+    "loadedChunks": 64,
+    "unloadedChunks": 0,
+    "unloadedDirections": [],
+    "scannedCandidates": 256,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "truncated": true,
+    "completeWithinScope": false,
+    "samplingWindow": {
+      "startedAt": "2026-12-23T06:01:00.000Z",
+      "completedAt": "2026-12-23T06:01:00.400Z"
+    },
+    "stats": {
+      "slices": 16,
+      "maxSliceMs": 1.85,
+      "totalMs": 400.0
+    }
+  },
+  "sources": [
+    {
+      "sourceId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "kind": "double_chest",
+      "positions": [
+        { "x": 101, "y": 64, "z": -18 },
+        { "x": 102, "y": 64, "z": -18 }
+      ],
+      "distance": 1.5,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 16 }]
+    }
+  ],
+  "machineSources": [],
+  "proxySources": [],
+  "pagination": {
+    "page": 0,
+    "pageSize": 100,
+    "totalSources": 1,
+    "hasMorePages": false
+  },
+  "scanCursor": "scan_batch2_token",
+  "hasMoreBatches": true,
+  "warnings": []
+}

@@ -11,7 +11,7 @@ describe("AdvisorService", () => {
     const source = new MockDataSource("default");
     const service = new AdvisorService(source);
 
-    assert.equal(READ_ONLY_TOOL_NAMES.length, 6);
+    assert.equal(READ_ONLY_TOOL_NAMES.length, 7);
     for (const tool of READ_ONLY_TOOL_NAMES) {
       assert.equal(service.isToolAllowed(tool), true);
       assert.doesNotThrow(() => service.assertToolAllowed(tool));
@@ -138,6 +138,7 @@ describe("AdvisorService", () => {
     const envelopes = [
       await service.packGetProfile(),
       await service.worldGetPlayerContext(),
+      await service.worldInspectBlock(),
       await service.recipeLookup({ itemKey: "铁板" }),
       await service.storageGetInventory(),
       await service.bomCalculate({ targetItemId: "pack:iron_plate", quantity: 10 }),

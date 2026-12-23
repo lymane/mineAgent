@@ -66,7 +66,7 @@ describe("createMcpServer (MCP integration)", () => {
 
       const nameSet = new Set<string>(names);
       assert.deepEqual(names, [...READ_ONLY_TOOL_NAMES]);
-      assert.equal(nameSet.size, 6);
+      assert.equal(nameSet.size, 7);
       assert.equal(nameSet.has("ledger_read"), false);
       assert.equal(nameSet.has("ledger_update"), false);
       assert.equal(nameSet.has("recipe_preference"), false);
@@ -109,6 +109,7 @@ describe("createMcpServer (MCP integration)", () => {
       const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [
         { name: "pack_get_profile", arguments: {} },
         { name: "world_get_player_context", arguments: {} },
+        { name: "world_inspect_block", arguments: {} },
         { name: "recipe_lookup", arguments: { itemKey: "铁板", dataRevision: expectedRevision } },
         { name: "storage_get_inventory", arguments: {} },
         { name: "bom_calculate", arguments: { targetItemId: "pack:iron_plate", quantity: 10 } },
@@ -417,6 +418,16 @@ describe("createMcpServer (MCP integration)", () => {
       > = {
         pack_get_profile: { properties: { sessionId: "string" } },
         world_get_player_context: { properties: { sessionId: "string" } },
+        world_inspect_block: {
+          properties: {
+            sessionId: "string",
+            x: "number",
+            y: "number",
+            z: "number",
+            dimension: "string",
+            expectedBlockId: "string",
+          },
+        },
         recipe_lookup: {
           properties: {
             sessionId: "string",
@@ -426,7 +437,20 @@ describe("createMcpServer (MCP integration)", () => {
             limit: "number",
           },
         },
-        storage_get_inventory: { properties: { scope: "string", sessionId: "string" } },
+        storage_get_inventory: {
+          properties: {
+            scope: "string",
+            sessionId: "string",
+            itemId: "string",
+            componentsKey: "string",
+            radiusXZ: "number",
+            radiusY: "number",
+            cursor: "string",
+            page: "number",
+            limit: "number",
+            includePlayer: "boolean",
+          },
+        },
         bom_calculate: {
           required: ["targetItemId", "quantity"],
           properties: {
@@ -455,6 +479,14 @@ describe("createMcpServer (MCP integration)", () => {
       const expectedErrorKeywords: Record<string, AdvisorErrorCode[]> = {
         pack_get_profile: ["NOT_SINGLEPLAYER", "SESSION_EXPIRED", "INVALID_ARGUMENT", "BRIDGE_OFFLINE", "TIMEOUT"],
         world_get_player_context: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        world_inspect_block: [
           "NOT_SINGLEPLAYER",
           "SESSION_EXPIRED",
           "CAPABILITY_UNAVAILABLE",
@@ -838,7 +870,7 @@ describe("createMcpServer (MCP integration)", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 7);
+      assert.equal(tools.length, 9);
       assert.equal(tools.some((t) => t.name === "ui_jei_bookmark"), true);
 
       const missingTarget = await client.callTool({

@@ -64,6 +64,10 @@ public final class ReadOnlyTools {
         registerRecipes(registry);
         registerKnowledge(registry);
         registerQuests(registry);
+        registerEquipment(registry);
+        registerInspectBlock(registry);
+        registerScanNearby(registry);
+        registerHighlight(registry);
         registerJeiBookmark(registry);
     }
 
@@ -247,6 +251,73 @@ public final class ReadOnlyTools {
                             Math.max(1, Math.min(500, Json.i(args, "limit", 200))),
                             Json.str(args, "locale", "zh_cn")));
                 }, 20000));
+    }
+
+    private static void registerEquipment(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Player name; defaults to the first online player.");
+        reg(registry, "mc_equipment",
+                "Read structured player equipment slots (mainhand referencing selected hotbar slot, offhand, head, chest, legs, feet) with durability and enchantments.",
+                schema,
+                args -> GameBridge.onServer(() -> {
+                    ServerPlayer player = GameBridge.player(Json.str(args, "player", null));
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(BlockInspector.readPlayerEquipment(player)));
+                }, 10000));
+    }
+
+    private static void registerInspectBlock(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.intProp(schema, "x", "Optional target block X coordinate (must be provided with y and z).");
+        ToolRegistry.intProp(schema, "y", "Optional target block Y coordinate (must be provided with x and z).");
+        ToolRegistry.intProp(schema, "z", "Optional target block Z coordinate (must be provided with x and y).");
+        ToolRegistry.strProp(schema, "dimension", "Optional target dimension id (e.g. minecraft:overworld).");
+        ToolRegistry.strProp(schema, "player", "Optional player name used for dimension/distance context.");
+        ToolRegistry.strProp(schema, "expectedBlockId", "Optional previously observed block id to detect removal or replacement.");
+        reg(registry, "mc_inspect_block",
+                "Inspect the crosshair target block or specified coordinates read-only, returning verification metadata, deduplicated item/fluid/energy capability snapshots, and vanilla machine details.",
+                schema,
+                args -> McpResult.text(Json.GSON_WITH_NULLS.toJson(BlockInspector.inspectBlock(args))));
+    }
+
+    private static void registerScanNearby(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Optional player name; defaults to the first online player.");
+        ToolRegistry.intProp(schema, "radiusXZ", "Horizontal search radius in blocks (default 16, range 1..32).");
+        ToolRegistry.intProp(schema, "radiusY", "Vertical search radius in blocks (default 8, range 1..16).");
+        ToolRegistry.strProp(schema, "itemId", "Optional exact item registry ID filter.");
+        ToolRegistry.strProp(schema, "componentsKey", "Optional component hash filter matching item variants.");
+        ToolRegistry.strProp(schema, "cursor", "Optional scan continuation cursor from a previous truncated scan.");
+        ToolRegistry.intProp(schema, "page", "Optional zero-based display page for storage sources (default 0).");
+        ToolRegistry.intProp(schema, "limit", "Optional storage source page size (default 20, range 1..256).");
+        reg(registry, "mc_scan_nearby",
+                "Scan loaded nearby containers within inclusive bounds using time-sliced read-only snapshots, deduplicating double chests and separating machines and suspected proxy controllers.",
+                schema,
+                args -> McpResult.text(Json.GSON_WITH_NULLS.toJson(NearbyScanner.scanNearby(args))));
+    }
+
+    private static void registerHighlight(ToolRegistry registry) {
+        if (!ClientSupport.available()) {
+            MineAgentBridge.LOG.info("[mineagent] client bridge unavailable; mc_highlight not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema("action");
+        ToolRegistry.strProp(schema, "action", "Either 'highlight' or 'clear'.");
+        ToolRegistry.strProp(schema, "dimension", "Target dimension ID (required for 'highlight').");
+        ToolRegistry.arrProp(schema, "positions", "Array of {x, y, z} block coordinates (1..64, required for 'highlight').");
+        ToolRegistry.intProp(schema, "durationSeconds", "Optional highlight duration in seconds (default 15, range 1..120).");
+        ToolRegistry.strProp(schema, "label", "Optional human-readable label for the highlight.");
+        ToolRegistry.strProp(schema, "color", "Optional #RRGGBB outline color (default #38BDF8).");
+        ToolRegistry.strProp(schema, "expectedBlockId", "Optional expected block registry ID to reject stale or replaced targets.");
+        reg(registry, "mc_highlight",
+                "Display or clear a timed client-side wireframe outline around target block positions (UI only; never modifies world state).",
+                schema,
+                args -> {
+                    ClientApi client = ClientSupport.get();
+                    if (client == null) {
+                        return McpResult.error("client highlight bridge is unavailable");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(client.highlight(args)));
+                });
     }
 
     private static void registerJeiBookmark(ToolRegistry registry) {

@@ -8,4 +8,8 @@ public interface ClientApi {
     boolean worldLoaded();
 
     JsonObject clientInfo();
+
+    JsonObject highlight(JsonObject args);
+
+    void clearHighlights();
 }

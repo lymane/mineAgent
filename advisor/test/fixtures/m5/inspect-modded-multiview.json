@@ -1,0 +1,63 @@
+{
+  "targetSource": "coordinates",
+  "targetFound": true,
+  "reason": null,
+  "message": null,
+  "dimension": "minecraft:overworld",
+  "position": { "x": 110, "y": 64, "z": -18 },
+  "face": null,
+  "sameDimension": true,
+  "distance": 9.8,
+  "loaded": true,
+  "blockId": "modpack:processing_unit",
+  "blockName": "Processing Unit",
+  "hasBlockEntity": true,
+  "resampled": false,
+  "skipped": false,
+  "capabilities": ["items", "fluids", "energy"],
+  "itemViews": [
+    {
+      "source": "item_handler",
+      "relation": "deduplicated",
+      "sides": ["unsided", "north", "south", "east", "west"],
+      "totalSlots": 2,
+      "occupiedSlots": 1,
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 8 }],
+      "slots": [{ "slot": 0, "itemId": "minecraft:iron_ingot", "count": 8 }]
+    },
+    {
+      "source": "item_handler",
+      "relation": "unverified_distinct",
+      "sides": ["down"],
+      "totalSlots": 1,
+      "occupiedSlots": 1,
+      "items": [{ "itemId": "pack:iron_plate", "count": 4 }],
+      "slots": [{ "slot": 0, "itemId": "pack:iron_plate", "count": 4 }]
+    }
+  ],
+  "fluidViews": [
+    {
+      "source": "fluid_handler",
+      "relation": "deduplicated",
+      "sides": ["unsided", "up"],
+      "tanks": [
+        { "tank": 0, "fluidId": "minecraft:water", "amount": 4000, "capacity": 8000 }
+      ]
+    }
+  ],
+  "energyViews": [
+    {
+      "source": "energy_storage",
+      "relation": "deduplicated",
+      "sides": ["unsided", "down"],
+      "stored": 25000,
+      "capacity": 100000,
+      "canExtract": false,
+      "canReceive": true
+    }
+  ],
+  "machine": {
+    "kind": "generic_container",
+    "notes": ["Generic capability snapshot; only capability-exposed slots, tanks, and energy buffers are shown."]
+  }
+}

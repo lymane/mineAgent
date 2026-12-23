@@ -1,0 +1,15 @@
+{
+  "targetSource": "crosshair",
+  "targetFound": false,
+  "reason": "no_block_targeted",
+  "message": "Crosshair is not pointing at a block; aim at a block and try again.",
+  "dimension": null,
+  "position": null,
+  "loaded": false,
+  "blockId": null,
+  "capabilities": [],
+  "itemViews": [],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": null
+}

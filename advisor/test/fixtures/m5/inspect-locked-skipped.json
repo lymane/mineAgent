@@ -1,0 +1,28 @@
+{
+  "targetSource": "coordinates",
+  "targetFound": true,
+  "reason": null,
+  "message": null,
+  "dimension": "minecraft:overworld",
+  "position": { "x": 106, "y": 64, "z": -18 },
+  "face": null,
+  "sameDimension": true,
+  "distance": 6.02,
+  "loaded": true,
+  "blockId": "minecraft:chest",
+  "blockName": "Locked Chest",
+  "hasBlockEntity": true,
+  "resampled": false,
+  "skipped": true,
+  "skipReason": "locked_container",
+  "capabilities": [],
+  "itemViews": [],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": {
+    "kind": "chest",
+    "facing": "north",
+    "chestType": "single"
+  },
+  "warnings": ["Skipped reading container contents: locked_container"]
+}

@@ -10,9 +10,17 @@
 
 ## 2. 库存快照（`storage_get_inventory`）与覆盖范围
 
-- **参数**：可选 `scope`（如 `player_inventory`、`base_chests`）与 `sessionId`。
-- **可见范围声明**：每次引用库存或净缺口结论时，必须核对返回中的 `complete` 与 `omittedScopes`（例如 `["ae2_network"]`）。
-  - 当 `complete: false` 或 `omittedScopes` 非空时，明确说明未覆盖容器（如 AE2 网络或未扫描箱子）可能存有原料，净缺口仅基于当前可见 `scope` 计算。
+- **参数**：可选 `scope`（`player_inventory`、`nearby`、`base_chests` 等）、`sessionId`，以及 `scope="nearby"` 专用选项：`itemId`、`componentsKey`、`radiusXZ`（1..32，默认 16）、`radiusY`（1..16，默认 8）、`cursor`、`page`、`limit`（1..100，默认 20）、`includePlayer`。
+- **附近容器去重与分列（v0.3）**：
+  - `items` 仅汇总 `category: "storage"` 的仓储容器（双箱按两半规范 ID 仅计一次）。
+  - `nearby.playerItems`（随身）、`nearby.machineSources`（机器内部槽位）与 `nearby.proxySources`（疑似控制器/抽屉代理库存，`exclusionReason: "suspected_proxy_controller"`）**必须分列**，不得直接累加。
+  - 若 `nearby.sources` 含 `hasUnverifiedDistinctViews: true`，明确说明多面视图关系未核实、仅计入主视图。
+  - 若 `nearby.coverage.unloadedChunks > 0`，明确向玩家说明未加载方向（如 `unloadedDirections: ["east"]` → 「东侧有未加载区块」）；若存在 `skippedSources`，说明跳过原因。
+- **目标定位（`ui_highlight`）**：
+  - 玩家说「标出来 / 高亮最近的箱子」时，调用 `ui_highlight({ action: "highlight", dimension, positions, expectedBlockId, durationSeconds: 15 })`；双箱须同时传入 `positions` 中的两半坐标，已知方块 ID 时传入 `expectedBlockId` 防止目标已拆除/替换/未加载仍返回成功。玩家说「取消高亮」时调用 `action: "clear"`。
+  - 若 `ui_highlight` 返回 `CAPABILITY_UNAVAILABLE`（如旧 AIM 或未启用 UI 工具），退回文本播报坐标、方向与距离。
+- **可见范围声明**：每次引用库存或净缺口结论时，必须核对返回中的 `complete` 与 `omittedScopes`（例如 `["ae2_network"]`、`["unloaded_chunks"]`）。
+  - 当 `complete: false` 或 `omittedScopes` 非空时，明确说明未覆盖容器可能存有原料，净缺口仅基于当前可见 `scope` 计算。
 - **临时性约束**：库存快照仅作本轮计算，不主动写入持久记忆。
 
 ## 3. BOM 算料（`bom_calculate`）

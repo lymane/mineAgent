@@ -1,0 +1,44 @@
+{
+  "targetSource": "crosshair",
+  "targetFound": true,
+  "reason": null,
+  "message": null,
+  "dimension": "minecraft:overworld",
+  "position": { "x": 102, "y": 64, "z": -18 },
+  "face": "north",
+  "sameDimension": true,
+  "distance": 3.21,
+  "loaded": true,
+  "blockId": "minecraft:furnace",
+  "blockName": "Furnace",
+  "hasBlockEntity": true,
+  "resampled": false,
+  "skipped": false,
+  "capabilities": ["items"],
+  "itemViews": [
+    {
+      "source": "vanilla_container",
+      "relation": "primary",
+      "sides": ["unsided"],
+      "totalSlots": 3,
+      "occupiedSlots": 1,
+      "items": [{ "itemId": "minecraft:iron_ore", "count": 4 }],
+      "slots": [{ "slot": 0, "itemId": "minecraft:iron_ore", "count": 4 }]
+    }
+  ],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": {
+    "kind": "furnace",
+    "facing": "north",
+    "lit": false,
+    "input": { "slot": 0, "itemId": "minecraft:iron_ore", "count": 4 },
+    "fuel": null,
+    "output": null,
+    "outputFull": false,
+    "burnTimeRemaining": 0,
+    "burnTimeTotal": null,
+    "cookProgress": 0,
+    "cookTimeTotal": 200
+  }
+}

@@ -33,6 +33,8 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | --- | --- |
 | 新会话、上下文压缩后身份不清、切档或 `SESSION_EXPIRED` | 立即重调 `pack_get_profile`；`worldId` 变化时立即放下旧世界的目标、坐标与待写内容。 |
 | 「铁板怎么做」「还缺多少铁」等临时询问 | 调用 `recipe_lookup` / `storage_get_inventory` / `bom_calculate`；临时需求与库存快照仅用于本轮，**零主动记忆写入**。 |
+| 「附近哪里有铁锭？帮我标一下最近的箱子」 | 先调 `storage_get_inventory(scope="nearby", itemId=..., includePlayer=true)`，严格将**玩家随身**、**仓储容器**、**机器槽位**、**疑似控制器代理**分列并说明未加载区块方向（`unloadedDirections`）；需定位时调 `ui_highlight`（双箱传两半坐标，默认 15 秒）；若 `ui_highlight` 不可用，改为播报坐标、方向和距离。 |
+| 「我对着的熔炉怎么停了？」「看看这个箱子」「身上装备耐久够吗？」 | 调用 `world_inspect_block`（准星点查或指定坐标）与 `world_get_player_context`（含 `equipment` 与 `lookingAt.face`/`dimension`）；**不得仅凭一次静止快照断定整条产线故障**，空目标/未加载/已拆除/已跳过需如实提示。 |
 | 「这里以后是主基地」 | 先调 `world_get_player_context` 取维度和坐标，连同用途、来源与确认时间写入档案；若坐标不可得则保留玩家原模糊描述，不编造坐标。 |
 | 明确建成、拆除、完成、取消、暂缓、改变计划或解决问题 | 更新对应条目并保留变更原因；同轮多项变更按宿主能力合并提交，保持每条事实可单独更正的粒度。 |
 | 「接着上次」「帮我设计产线」 | 先读当前目标、已有设施与建设偏好，再按需查询历史记录、`quest_plan_path` 与当前生效 `recipe_lookup`。 |
@@ -59,7 +61,7 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 - **记忆管理与世界档案**：选定 4 级记忆方式、读写 `.mineagent/worlds/<worldId>/WORLD.md`、Hindsight `mineagent-<worldId>` 分库、纠错/恢复与跨档复用边界 → 读取 [`references/memory.md`](references/memory.md)。
 - **配方与 BOM 算料**：配方分页与版本绑定、库存覆盖（`omittedScopes`）、`makeItemKey`、单次 `preferredRecipes`、8 种 `fallbackReason` 与持久偏好/`dataRevision` 重载失效处理 → 读取 [`references/crafting.md`](references/crafting.md)。
 - **任务与路线规划**：`quest_plan_path` 过滤、`all`/`any` 分支推荐、Java long 字符串 ID 保真、无任务 Mod 或 `nodes: []` 起步降级 → 读取 [`references/planning.md`](references/planning.md)。
-- **机器与产线排障**：核对当前能力边界、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
+- **机器与产线排障**：核对当前能力边界（含 `world.inspect_block`、`player.equipment`）、`world_inspect_block` 单方块与装备解读、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
 
 ## 统一错误码应对
 

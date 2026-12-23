@@ -4,9 +4,26 @@
 
 排障前先核查 `pack_get_profile().capabilities`：
 
-- 当前已保证的能力为 `player.state`、`recipes.query`、`storage.snapshot`、`quests.progress`；
-- 在未包含 `world.inspect_area` 或 `world.observe_diff` 时，Advisor 无法直接读取周边方块实体 NBT、线缆连接拓扑、能量缓存或机器面配置。
+- 当前基础能力为 `player.state`、`recipes.query`、`storage.snapshot`、`quests.progress`；
+- 连接 **MineAgent Bridge** 后额外提供 `world.inspect_block`（准星或坐标单方块读取）与 `player.equipment`（结构化装备槽位、耐久、附魔）；连接旧 AIM 时二者不可用。
+- 在未包含 `world.inspect_area` 或 `world.observe_diff` 时，Advisor 无法直接扫描大范围区域或做跨刻对比；只具备 `world.inspect_block` 时仅能依据单次单方块快照作答。
 - **能力缺失时的原则**：明确向玩家说明观察范围限制，依靠玩家现场描述或手动检查确认细节，绝不伪造未观测到的能量数值、管道状态或方块 NBT 读数。
+
+## 1.5 单方块点查（`world_inspect_block`）与装备解读（`equipment`）
+
+- **单方块点查与高亮定位**：不传 `x`/`y`/`z` 时读取客户端准星目标（含 `face` 与 `dimension`）；传坐标时三者须同时为整数（允许负坐标）。服务端校验维度、距离、区块加载状态（不强制加载）与当前方块 ID。如需在世界内标记目标位置，调用 `ui_highlight`（双箱标两半，默认 15 秒，可手动 `clear`）；高亮不可用时以文字说明坐标、方向和距离。
+  - `targetFound: false`：按 `reason` 如实提示——`no_block_targeted`（准星落空，请重新瞄准）、`block_removed`（目标已被拆除，请重采）、`chunk_unloaded`（区块未加载）、`unknown_dimension`（未知维度）。
+  - `skipped: true`：容器因 `ungenerated_loot_table`（未生成战利品）、`locked_container`（上锁）或不可安全读取实现被跳过，须明确告知 `skipReason`。
+  - **原版机器与双箱**：
+    - `double_chest`：以两半排序后的 `canonicalId` 与 `halves` 统一返回整箱内容，两侧查询一致；若另一半未加载（`partial: true`），注明不完整。
+    - `furnace` / `blast_furnace` / `smoker`：读取 `input`、`fuel`、`output`、`outputFull`、`burnTimeRemaining`、`burnTimeTotal`、`cookProgress`、`cookTimeTotal`；缺失字段为 `null`（未知）。**不能仅凭一次静止快照断定整条产线故障**，先给出基于可观察事实的下一步检查建议（例如补燃料、清理输出槽）。
+    - `hopper`：核对 `facing`、`enabled`、`redstoneLocked`、`transferCooldown`。
+    - `dispenser` / `dropper`：核对 `facing`、`triggered` 与内容物。
+    - 通用 Mod 容器：按 `itemViews` / `fluidViews` / `energyViews` 展示可见快照；`relation: "deduplicated"` 表示已去重共享视图，`unverified_distinct` 表示无法确认是否同一库存故分列展示。
+- **装备读取（`world_get_player_context().equipment`）**：
+  - 6 个固定槽位：`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`。
+  - `mainhand` 通过 `hotbarSlot` 与 `referencesHotbarSlot: true` 引用选中快捷栏槽位，**与 `storage_get_inventory` 汇总时不得重复计数**。
+  - 明确区分四种状态：`status: "empty"`（空槽）、`damageable: false`（无耐久属性，若 `unbreakable: true` 为不可破坏）、`status: "occupied"` 且 `damageable: true`（报告 `remainingDurability / maxDamage` 与 `enchantments`，指出最先需要维修的装备）、`status: "unreadable"`（读取失败或上游旧 AIM 不支持 `mc_equipment`）。
 
 ## 2. 证据分层与标注
 

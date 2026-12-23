@@ -1,6 +1,7 @@
 // Adapted from AgentInMinecraft v0.5.0-rc.3 (MIT License, Copyright (c) 2026 TomUWU)
 package dev.mineagent.bridge;
 
+import dev.mineagent.bridge.client.ClientApi;
 import dev.mineagent.bridge.util.Dist2;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -17,6 +18,9 @@ public final class MineAgentMod {
         try {
             BridgeConfig.load(Dist2.configDir());
             MineAgentBridge.LOG.info("[mineagent] v{} starting on {}", MineAgentBridge.VERSION, Dist2.string());
+            if (Dist2.isClient()) {
+                ClientSupport.get();
+            }
             MineAgentBridge.startHttp();
         } catch (Throwable t) {
             MineAgentBridge.LOG.error("[mineagent] failed to start HTTP bridge; game will still load", t);
@@ -30,6 +34,11 @@ public final class MineAgentMod {
         });
 
         bus.addListener((ServerStoppingEvent event) -> {
+            NearbyScanner.clearContinuations();
+            ClientApi client = ClientSupport.get();
+            if (client != null) {
+                client.clearHighlights();
+            }
             BridgeDiscovery.withdraw();
             GameBridge.detach();
         });

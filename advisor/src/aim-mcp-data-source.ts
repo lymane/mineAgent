@@ -3,18 +3,27 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type {
+  BlockInspectInput,
+  BlockInspectResult,
   Capability,
   DataEnvelope,
   DataSourceKind,
+  EquipmentSlotName,
   GameDataSource,
+  HighlightInput,
+  HighlightResult,
+  InventoryQueryOptions,
   InventorySnapshot,
   ItemStack,
   JeiBookmarkInput,
   JeiBookmarkResult,
   KnownInventoryScope,
   ModInfo,
+  NearbyContainerSource,
+  NearbyInventoryDetails,
   PackProfile,
   PlayerContext,
+  PlayerEquipmentSnapshot,
   QuestNode,
   QuestProgress,
   RecipeIngredient,
@@ -34,11 +43,44 @@ export const AIM_READ_ONLY_TOOLS = new Set<string>([
   "mc_recipe",
   "mc_quests",
   "mc_knowledge",
+  "mc_inspect_block",
+  "mc_equipment",
+  "mc_scan_nearby",
 ]);
+
+const EQUIPMENT_SLOTS: readonly EquipmentSlotName[] = [
+  "mainhand",
+  "offhand",
+  "head",
+  "chest",
+  "legs",
+  "feet",
+];
+
+function buildUnavailableEquipment(
+  selectedHotbarSlot: number | null,
+  reason: string
+): PlayerEquipmentSnapshot {
+  return {
+    available: false,
+    selectedHotbarSlot,
+    reason,
+    slots: EQUIPMENT_SLOTS.map((slot) => ({
+      slot,
+      status: "unreadable" as const,
+      item: null,
+      ...(slot === "mainhand" && selectedHotbarSlot !== null
+        ? { hotbarSlot: selectedHotbarSlot, referencesHotbarSlot: true }
+        : {}),
+      reason,
+    })),
+  };
+}
 
 /** Optional local client UI tool names (never modify world/save state). */
 export const AIM_CLIENT_UI_TOOLS = new Set<string>([
   "mc_jei_bookmark",
+  "mc_highlight",
 ]);
 
 export type BridgeMode = "auto" | "bridge" | "aim";
@@ -93,7 +135,14 @@ interface AimStatusPayload {
   client?: {
     worldLoaded?: boolean;
     screen?: string;
-    lookingAt?: { blockId: string; x: number; y: number; z: number } | null;
+    lookingAt?: {
+      blockId: string;
+      x: number;
+      y: number;
+      z: number;
+      face?: string;
+      dimension?: string;
+    } | null;
   };
   bridge?: {
     id?: string;
@@ -1171,11 +1220,20 @@ export class AimMcpDataSource implements GameDataSource {
     const loaderVersion = neoForgeMod?.version ?? fabricMod?.version ?? forgeMod?.version ?? "unknown";
 
     const capabilities: Capability[] = ["player.state"];
+    if (toolNames.has("mc_equipment")) {
+      capabilities.push("player.equipment");
+    }
+    if (toolNames.has("mc_inspect_block")) {
+      capabilities.push("world.inspect_block");
+    }
     if (toolNames.has("mc_recipe")) {
       capabilities.push("recipes.query");
     }
     if (toolNames.has("mc_inventory")) {
       capabilities.push("storage.snapshot");
+    }
+    if (toolNames.has("mc_scan_nearby")) {
+      capabilities.push("storage.nearby");
     }
     const hasFtbQuests = toolNames.has("mc_quests") && mods.some((m) => m.id === "ftbquests");
     if (hasFtbQuests) {
@@ -1183,6 +1241,9 @@ export class AimMcpDataSource implements GameDataSource {
     }
     if (toolNames.has("mc_jei_bookmark")) {
       capabilities.push("ui.jei_bookmark");
+    }
+    if (toolNames.has("mc_highlight")) {
+      capabilities.push("ui.highlight");
     }
 
     const bridgeLabel = live.source === "native_bridge" ? "MineAgent Bridge" : "AIM bridge";
@@ -1222,23 +1283,95 @@ export class AimMcpDataSource implements GameDataSource {
       throw new AdvisorError("BRIDGE_OFFLINE", "No active player found in singleplayer world.");
     }
 
-    let mainHand: ItemStack | null = null;
-    try {
-      const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
-        ...(player.name ? { player: player.name } : {}),
-      });
-      const parsed = parseAimInventoryText(invText);
-      for (const stack of parsed.items) {
-        if (stack.displayName) {
-          this.displayNameToItemId.set(stack.displayName.toLowerCase(), stack.itemId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    const readInventoryMainHand = async (): Promise<{
+      mainHand: ItemStack | null;
+      selectedSlot: number | null;
+    }> => {
+      try {
+        const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+          ...(player.name ? { player: player.name } : {}),
+        });
+        const parsed = parseAimInventoryText(invText);
+        for (const stack of parsed.items) {
+          if (stack.displayName) {
+            this.displayNameToItemId.set(stack.displayName.toLowerCase(), stack.itemId);
+          }
         }
+        return {
+          mainHand: parsed.selectedSlot !== null ? parsed.slots.get(parsed.selectedSlot) ?? null : null,
+          selectedSlot: parsed.selectedSlot,
+        };
+      } catch {
+        return { mainHand: null, selectedSlot: null };
       }
-      if (parsed.selectedSlot !== null) {
-        mainHand = parsed.slots.get(parsed.selectedSlot) ?? null;
+    };
+
+    let mainHand: ItemStack | null = null;
+    let equipment: PlayerEquipmentSnapshot;
+
+    if (toolNames.has("mc_equipment")) {
+      let eqReadError: string | null = null;
+      let parsedEq: PlayerEquipmentSnapshot | null = null;
+      try {
+        const rawEq = await this.callReadOnlyTool(live.endpoint, "mc_equipment", {
+          ...(player.name ? { player: player.name } : {}),
+        });
+        parsedEq = JSON.parse(rawEq) as PlayerEquipmentSnapshot;
+      } catch (err) {
+        eqReadError = `Failed to read mc_equipment: ${err instanceof Error ? err.message : String(err)}`;
       }
-    } catch {
-      mainHand = null;
+
+      if (parsedEq && parsedEq.available) {
+        equipment = parsedEq;
+        for (const slot of equipment.slots) {
+          if (slot.status === "occupied" && slot.item?.displayName) {
+            this.displayNameToItemId.set(slot.item.displayName.toLowerCase(), slot.item.itemId);
+          }
+        }
+        const mainSlot = equipment.slots.find((s) => s.slot === "mainhand");
+        if (mainSlot?.status === "occupied" && mainSlot.item) {
+          mainHand = {
+            itemId: mainSlot.item.itemId,
+            count: mainSlot.item.count,
+            ...(mainSlot.item.displayName ? { displayName: mainSlot.item.displayName } : {}),
+            ...(mainSlot.item.componentsKey ? { componentsKey: mainSlot.item.componentsKey } : {}),
+          };
+        } else if (mainSlot?.status === "empty") {
+          mainHand = null;
+        } else {
+          // Only fall back to mc_inventory when equipment mainhand is unreadable or missing.
+          const fallback = await readInventoryMainHand();
+          mainHand = fallback.mainHand;
+        }
+      } else {
+        const fallback = await readInventoryMainHand();
+        mainHand = fallback.mainHand;
+        equipment = buildUnavailableEquipment(
+          fallback.selectedSlot,
+          eqReadError ?? parsedEq?.reason ?? "Equipment snapshot reported available=false."
+        );
+      }
+    } else {
+      const fallback = await readInventoryMainHand();
+      mainHand = fallback.mainHand;
+      equipment = buildUnavailableEquipment(
+        fallback.selectedSlot,
+        'Upstream bridge does not expose "mc_equipment".'
+      );
     }
+
+    const rawLook = live.status.client?.lookingAt ?? null;
+    const lookingAt = rawLook
+      ? {
+          blockId: rawLook.blockId,
+          x: rawLook.x,
+          y: rawLook.y,
+          z: rawLook.z,
+          ...(rawLook.face !== undefined ? { face: rawLook.face } : {}),
+          ...(rawLook.dimension !== undefined ? { dimension: rawLook.dimension } : {}),
+        }
+      : null;
 
     return {
       worldId: live.worldId,
@@ -1256,19 +1389,292 @@ export class AimMcpDataSource implements GameDataSource {
           z: player.z ?? 0,
         },
         mainHand,
-        lookingAt: live.status.client?.lookingAt ?? null,
+        lookingAt,
         gamePaused: live.status.client?.screen === "PauseScreen",
+        equipment,
       },
     };
   }
 
-  async getInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
+  async inspectBlock(input: BlockInspectInput): Promise<DataEnvelope<BlockInspectResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_inspect_block")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_inspect_block". Install MineAgent Bridge to inspect blocks and machines.'
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const args: Record<string, unknown> = {};
+    if (player?.name) args.player = player.name;
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      args.x = input.x;
+      args.y = input.y;
+      args.z = input.z;
+    }
+    if (input.dimension) args.dimension = input.dimension;
+    if (input.expectedBlockId) args.expectedBlockId = input.expectedBlockId;
+
+    const rawText = await this.callReadOnlyTool(live.endpoint, "mc_inspect_block", args);
+    let parsed: BlockInspectResult;
+    try {
+      parsed = JSON.parse(rawText) as BlockInspectResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_inspect_block response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: live.source,
+      sampledAt: live.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async getInventory(
+    scope?: string,
+    sessionId?: string,
+    options?: InventoryQueryOptions
+  ): Promise<DataEnvelope<InventorySnapshot>> {
     const requestedScope = normalizeInventoryScope(scope, "scope") ?? "player_inventory";
     const live = await this.getLiveContext(sessionId);
     const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
-    const supportedScopes: KnownInventoryScope[] = toolNames.has("mc_inventory")
-      ? ["player_inventory"]
-      : [];
+    const supportedScopes: KnownInventoryScope[] = [];
+    if (toolNames.has("mc_inventory")) supportedScopes.push("player_inventory");
+    if (toolNames.has("mc_scan_nearby")) supportedScopes.push("nearby");
+
+    if (requestedScope === "nearby") {
+      if (!toolNames.has("mc_scan_nearby")) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          `Inventory scope "nearby" is not supported by the connected bridge (supported scopes: ${supportedScopes.length > 0 ? supportedScopes.join(", ") : "none"}).`,
+          { requestedScope, supportedScopes, bridgeKind: live.source }
+        );
+      }
+
+      const player = live.status.players?.[0];
+      const baseArgs: Record<string, unknown> = {};
+      if (player?.name) baseArgs.player = player.name;
+      if (options?.radiusXZ !== undefined) baseArgs.radiusXZ = options.radiusXZ;
+      if (options?.radiusY !== undefined) baseArgs.radiusY = options.radiusY;
+      if (options?.itemId) baseArgs.itemId = options.itemId;
+      if (options?.componentsKey) baseArgs.componentsKey = options.componentsKey;
+
+      const drainAll = options?.cursor === undefined;
+      const displayPage = options?.page ?? 0;
+      const displayLimit = options?.limit ?? 20;
+      const maxBatches = 16;
+      const maxPagesPerBatch = 16;
+      const batchFetchLimit = 256;
+
+      const seenStorage = new Map<string, NearbyContainerSource>();
+      const seenMachines = new Map<string, NearbyContainerSource>();
+      const seenProxies = new Map<string, NearbyContainerSource>();
+      const unloadedDirSet = new Set<string>();
+      const skippedSources: Array<{ position: { x: number; y: number; z: number }; blockId?: string; skipReason: string }> = [];
+      const warnings: string[] = [];
+
+      let firstPayload: ({ items: ItemStack[] } & NearbyInventoryDetails) | null = null;
+      let nextCursor: string | undefined = options?.cursor;
+      let requestedChunks = 0;
+      let loadedChunks = 0;
+      let unloadedChunks = 0;
+      let scannedCandidates = 0;
+      let skippedCandidates = 0;
+      let slices = 0;
+      let maxSliceMs = 0;
+      let totalMs = 0;
+      let lastCompletedAt = live.sampledAt;
+      let truncated = false;
+      let finalScanCursor: string | null = null;
+      let finalHasMoreBatches = false;
+
+      for (let batch = 0; batch < (drainAll ? maxBatches : 1); batch += 1) {
+        let batchCursor = nextCursor;
+        for (let batchPage = 0; batchPage < (drainAll ? maxPagesPerBatch : 1); batchPage += 1) {
+          const callArgs: Record<string, unknown> = {
+            ...baseArgs,
+            page: drainAll ? batchPage : displayPage,
+            limit: drainAll ? batchFetchLimit : displayLimit,
+            ...(batchCursor ? { cursor: batchCursor } : {}),
+          };
+          const rawText = await this.callReadOnlyTool(live.endpoint, "mc_scan_nearby", callArgs);
+          let payload: { items: ItemStack[] } & NearbyInventoryDetails;
+          try {
+            payload = JSON.parse(rawText) as { items: ItemStack[] } & NearbyInventoryDetails;
+          } catch (err) {
+            throw new AdvisorError(
+              "CAPABILITY_UNAVAILABLE",
+              `Failed to parse mc_scan_nearby response: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+
+          if (!firstPayload) firstPayload = payload;
+          for (const s of payload.sources ?? []) {
+            if (!seenStorage.has(s.sourceId)) seenStorage.set(s.sourceId, s);
+          }
+          for (const s of payload.machineSources ?? []) {
+            if (!seenMachines.has(s.sourceId)) seenMachines.set(s.sourceId, s);
+          }
+          for (const s of payload.proxySources ?? []) {
+            if (!seenProxies.has(s.sourceId)) seenProxies.set(s.sourceId, s);
+          }
+          for (const d of payload.coverage?.unloadedDirections ?? []) {
+            unloadedDirSet.add(d);
+          }
+          for (const w of payload.warnings ?? []) {
+            if (!warnings.includes(w)) warnings.push(w);
+          }
+
+          // Count coverage metrics once per batch so inner pagination never double-counts chunks/candidates.
+          if (batchPage === 0) {
+            for (const sk of payload.coverage?.skippedSources ?? []) {
+              skippedSources.push(sk);
+            }
+            requestedChunks += payload.coverage?.requestedChunks ?? 0;
+            loadedChunks += payload.coverage?.loadedChunks ?? 0;
+            unloadedChunks += payload.coverage?.unloadedChunks ?? 0;
+            scannedCandidates += payload.coverage?.scannedCandidates ?? 0;
+            skippedCandidates += payload.coverage?.skippedCandidates ?? 0;
+            slices += payload.coverage?.stats?.slices ?? 0;
+            if ((payload.coverage?.stats?.maxSliceMs ?? 0) > maxSliceMs) {
+              maxSliceMs = payload.coverage?.stats?.maxSliceMs ?? 0;
+            }
+            totalMs += payload.coverage?.stats?.totalMs ?? 0;
+            lastCompletedAt = payload.coverage?.samplingWindow?.completedAt ?? lastCompletedAt;
+            finalScanCursor = payload.scanCursor ?? null;
+            finalHasMoreBatches = Boolean(payload.hasMoreBatches);
+            truncated = Boolean(payload.coverage?.truncated || finalHasMoreBatches);
+          }
+
+          if (!drainAll || !payload.pagination?.hasMorePages) {
+            break;
+          }
+        }
+
+        if (!drainAll || !finalHasMoreBatches || !finalScanCursor) {
+          break;
+        }
+        nextCursor = finalScanCursor;
+      }
+
+      const sortSources = (arr: NearbyContainerSource[]) =>
+        arr.sort((a, b) => {
+          if (a.distance !== b.distance) return a.distance - b.distance;
+          const pa = a.positions[0] ?? { x: 0, y: 0, z: 0 };
+          const pb = b.positions[0] ?? { x: 0, y: 0, z: 0 };
+          return pa.x - pb.x || pa.y - pb.y || pa.z - pb.z;
+        });
+
+      const allStorage = sortSources([...seenStorage.values()]);
+      const allMachines = sortSources([...seenMachines.values()]);
+      const allProxies = sortSources([...seenProxies.values()]);
+
+      const useUpstreamItems = !drainAll && Boolean(firstPayload?.pagination?.hasMorePages);
+      const agg = new Map<string, ItemStack>();
+      if (useUpstreamItems) {
+        for (const it of firstPayload?.items ?? []) {
+          const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+          const prev = agg.get(key);
+          if (prev) prev.count += it.count;
+          else agg.set(key, { ...it });
+        }
+      } else {
+        for (const src of allStorage) {
+          for (const it of src.items ?? []) {
+            const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+            const prev = agg.get(key);
+            if (prev) prev.count += it.count;
+            else agg.set(key, { ...it });
+          }
+        }
+      }
+
+      let playerItems: ItemStack[] | undefined;
+      if (options?.includePlayer && toolNames.has("mc_inventory")) {
+        const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+          ...(player?.name ? { player: player.name } : {}),
+        });
+        const parsedInv = parseAimInventoryText(invText);
+        playerItems = parsedInv.items.filter((it) => {
+          if (options.itemId && it.itemId !== options.itemId) return false;
+          if (options.componentsKey && it.componentsKey !== options.componentsKey) return false;
+          return true;
+        });
+      }
+
+      const omittedScopes: string[] = ["ae2_network", "backpacks"];
+      if (unloadedChunks > 0) omittedScopes.push("unloaded_chunks");
+      if (allMachines.length > 0) omittedScopes.push("machine_slots");
+      if (allProxies.length > 0) omittedScopes.push("proxy_controllers");
+
+      const pageStart = Math.min(displayPage * displayLimit, allStorage.length);
+      const pageEnd = Math.min(pageStart + displayLimit, allStorage.length);
+      const displaySources = drainAll ? allStorage.slice(pageStart, pageEnd) : allStorage;
+      const totalSources = drainAll
+        ? allStorage.length
+        : (firstPayload?.pagination?.totalSources ?? allStorage.length);
+      const hasMorePages = drainAll
+        ? pageEnd < allStorage.length
+        : Boolean(firstPayload?.pagination?.hasMorePages);
+
+      return {
+        worldId: live.worldId,
+        sessionId: live.sessionId,
+        dataRevision: live.dataRevision,
+        source: live.source,
+        sampledAt: live.sampledAt,
+        data: {
+          scope: "nearby",
+          items: [...agg.values()],
+          omittedScopes,
+          complete: false,
+          nearby: {
+            bounds: firstPayload!.bounds,
+            coverage: {
+              requestedChunks,
+              loadedChunks,
+              unloadedChunks,
+              unloadedDirections: [...unloadedDirSet],
+              scannedCandidates,
+              skippedCandidates,
+              skippedSources,
+              truncated,
+              completeWithinScope: unloadedChunks === 0 && skippedCandidates === 0 && !finalHasMoreBatches,
+              samplingWindow: {
+                startedAt: firstPayload?.coverage?.samplingWindow?.startedAt ?? live.sampledAt,
+                completedAt: lastCompletedAt,
+              },
+              stats: {
+                slices,
+                maxSliceMs,
+                totalMs: Math.round(totalMs * 100) / 100,
+              },
+            },
+            sources: displaySources,
+            machineSources: allMachines,
+            proxySources: allProxies,
+            ...(playerItems !== undefined ? { playerItems } : {}),
+            pagination: {
+              page: displayPage,
+              pageSize: displayLimit,
+              totalSources,
+              hasMorePages,
+            },
+            scanCursor: finalScanCursor,
+            hasMoreBatches: finalHasMoreBatches,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          },
+        },
+      };
+    }
 
     if (requestedScope !== "player_inventory") {
       throw new AdvisorError(
@@ -1474,6 +1880,47 @@ export class AimMcpDataSource implements GameDataSource {
       throw new AdvisorError(
         "CAPABILITY_UNAVAILABLE",
         `Failed to parse mc_jei_bookmark response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: live.source,
+      sampledAt: live.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async highlightBlocks(input: HighlightInput): Promise<DataEnvelope<HighlightResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_highlight")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_highlight". Install MineAgent Bridge with client rendering enabled to outline blocks.'
+      );
+    }
+
+    const args: Record<string, unknown> = { action: input.action };
+    if (input.action === "highlight") {
+      args.dimension = input.dimension;
+      args.positions = input.positions;
+      if (input.durationSeconds !== undefined) args.durationSeconds = input.durationSeconds;
+      if (input.label !== undefined) args.label = input.label;
+      if (input.color !== undefined) args.color = input.color;
+      if (input.expectedBlockId !== undefined) args.expectedBlockId = input.expectedBlockId;
+    }
+
+    const rawText = await this.callClientUiTool(live.endpoint, "mc_highlight", args);
+    let parsed: HighlightResult;
+    try {
+      parsed = JSON.parse(rawText) as HighlightResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_highlight response: ${err instanceof Error ? err.message : String(err)}`
       );
     }
 

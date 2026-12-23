@@ -1,0 +1,36 @@
+{
+  "targetSource": "coordinates",
+  "targetFound": true,
+  "reason": null,
+  "message": null,
+  "dimension": "minecraft:overworld",
+  "position": { "x": 105, "y": 64, "z": -18 },
+  "face": null,
+  "sameDimension": true,
+  "distance": 5.05,
+  "loaded": true,
+  "blockId": "minecraft:dispenser",
+  "blockName": "Dispenser",
+  "hasBlockEntity": true,
+  "resampled": false,
+  "skipped": false,
+  "capabilities": ["items"],
+  "itemViews": [
+    {
+      "source": "item_handler",
+      "relation": "primary",
+      "sides": ["unsided"],
+      "totalSlots": 9,
+      "occupiedSlots": 1,
+      "items": [{ "itemId": "minecraft:arrow", "count": 16 }],
+      "slots": [{ "slot": 0, "itemId": "minecraft:arrow", "count": 16 }]
+    }
+  ],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": {
+    "kind": "dispenser",
+    "facing": "north",
+    "triggered": false
+  }
+}

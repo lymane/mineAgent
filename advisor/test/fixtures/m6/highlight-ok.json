@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "action": "highlight",
+  "active": true,
+  "dimension": "minecraft:overworld",
+  "positions": [
+    { "x": 101, "y": 64, "z": -18 },
+    { "x": 102, "y": 64, "z": -18 }
+  ],
+  "durationSeconds": 15,
+  "expiresAt": "2026-12-23T06:02:15.000Z",
+  "label": "最近的双箱",
+  "color": "#38BDF8",
+  "reason": null,
+  "note": null
+}

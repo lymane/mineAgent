@@ -1,0 +1,68 @@
+{
+  "items": [
+    { "itemId": "minecraft:iron_ingot", "count": 18 }
+  ],
+  "bounds": {
+    "dimension": "minecraft:overworld",
+    "origin": { "x": 100, "y": 64, "z": -18 },
+    "minX": 84,
+    "maxX": 116,
+    "minY": 56,
+    "maxY": 72,
+    "minZ": -34,
+    "maxZ": -2
+  },
+  "coverage": {
+    "requestedChunks": 2,
+    "loadedChunks": 1,
+    "unloadedChunks": 1,
+    "unloadedDirections": ["east"],
+    "scannedCandidates": 12,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "truncated": false,
+    "completeWithinScope": false,
+    "samplingWindow": {
+      "startedAt": "2026-12-23T06:01:00.410Z",
+      "completedAt": "2026-12-23T06:01:00.460Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 0.9,
+      "totalMs": 50.0
+    }
+  },
+  "sources": [
+    {
+      "sourceId": "barrel:minecraft:overworld:104,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:barrel",
+      "kind": "barrel",
+      "positions": [{ "x": 104, "y": 64, "z": -18 }],
+      "distance": 4.5,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 7 }]
+    },
+    {
+      "sourceId": "chest:minecraft:overworld:102,67,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "kind": "chest",
+      "positions": [{ "x": 102, "y": 67, "z": -18 }],
+      "distance": 3.8,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 11 }]
+    }
+  ],
+  "machineSources": [],
+  "proxySources": [],
+  "pagination": {
+    "page": 0,
+    "pageSize": 100,
+    "totalSources": 2,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": []
+}

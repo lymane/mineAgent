@@ -1,0 +1,22 @@
+{
+  "targetSource": "coordinates",
+  "targetFound": false,
+  "reason": "block_removed",
+  "message": "Target block was removed or is now air; re-aim or refresh coordinates.",
+  "dimension": "minecraft:overworld",
+  "position": { "x": 102, "y": 64, "z": -18 },
+  "face": null,
+  "sameDimension": true,
+  "distance": 3.21,
+  "loaded": true,
+  "blockId": "minecraft:air",
+  "blockName": "Air",
+  "hasBlockEntity": false,
+  "resampled": true,
+  "previousBlockId": "minecraft:furnace",
+  "capabilities": [],
+  "itemViews": [],
+  "fluidViews": [],
+  "energyViews": [],
+  "machine": null
+}

@@ -80,7 +80,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "world_get_player_context",
     description:
-      "Get the player's current dimension, coordinates, main-hand item, block under crosshair (lookingAt), and gamePaused flag inside the top-level DataEnvelope (worldId, sessionId, dataRevision). Coordinates and crosshair target are transient and valid only for the active singleplayer world and session; never reuse them after switching worlds. Fails with NOT_SINGLEPLAYER (stop and ask player to close LAN), SESSION_EXPIRED (re-call pack_get_profile to refresh sessionId and verify worldId), CAPABILITY_UNAVAILABLE (player.state missing; do not fabricate coordinates), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Get the player's current dimension, coordinates, main-hand item, block under crosshair (lookingAt, with optional face and dimension), gamePaused flag, and optional structured equipment slots (mainhand referencing selected hotbar slot, offhand, head, chest, legs, feet with durability and enchantments) inside the top-level DataEnvelope (worldId, sessionId, dataRevision). Coordinates and crosshair target are transient and valid only for the active singleplayer world and session; never reuse them after switching worlds. Fails with NOT_SINGLEPLAYER (stop and ask player to close LAN), SESSION_EXPIRED (re-call pack_get_profile to refresh sessionId and verify worldId), CAPABILITY_UNAVAILABLE (player.state missing; do not fabricate coordinates), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
@@ -88,6 +88,42 @@ const TOOL_DEFINITIONS = [
           type: "string",
           description:
             "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world was switched, restarted, or opened to LAN.",
+        },
+      },
+    },
+  },
+  {
+    name: "world_inspect_block",
+    description:
+      "Inspect the crosshair target block (when x/y/z are omitted) or explicit block coordinates read-only, returning server-verified dimension, distance, loaded state, deduplicated item/fluid/energy capability snapshots, skipReason for locked or ungenerated loot containers, and vanilla machine details (chest/double_chest, barrel, shulker_box, furnace/blast_furnace/smoker, hopper, dispenser/dropper) inside DataEnvelope (worldId, sessionId, dataRevision). Never force-loads chunks and never conclude whole-line failure from a single static snapshot. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE (world.inspect_block missing on legacy AIM), INVALID_ARGUMENT (partial or non-integer coordinates), BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+        x: {
+          type: "number",
+          description: "Optional target block X integer coordinate (must be provided with y and z).",
+        },
+        y: {
+          type: "number",
+          description: "Optional target block Y integer coordinate (must be provided with x and z).",
+        },
+        z: {
+          type: "number",
+          description: "Optional target block Z integer coordinate (must be provided with x and y).",
+        },
+        dimension: {
+          type: "string",
+          description: "Optional target dimension ID (e.g. minecraft:overworld).",
+        },
+        expectedBlockId: {
+          type: "string",
+          description:
+            "Optional previously observed block ID to detect block removal or replacement (sets resampled: true).",
         },
       },
     },
@@ -130,7 +166,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "storage_get_inventory",
     description:
-      "Get a transient single-turn inventory snapshot for a visibility scope along with complete and omittedScopes inside DataEnvelope (worldId, sessionId, dataRevision). Represents only the queried visible scope at sample time—always check complete and omittedScopes (such as ae2_network) before concluding items are absent. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), CAPABILITY_UNAVAILABLE (storage.snapshot missing), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Get a transient single-turn inventory snapshot for a visibility scope (player_inventory or nearby containers when supported) along with complete and omittedScopes inside DataEnvelope (worldId, sessionId, dataRevision). For scope=\"nearby\", returns deduplicated storage sources (double chests counted once), separate machineSources and proxySources, coverage/unloadedDirections, and optional playerItems (never double-counted). Always check complete and omittedScopes (such as ae2_network, unloaded_chunks) before concluding items are absent. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), CAPABILITY_UNAVAILABLE (storage.snapshot or nearby missing), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
@@ -143,6 +179,46 @@ const TOOL_DEFINITIONS = [
           type: "string",
           description:
             "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the session is no longer active.",
+        },
+        itemId: {
+          type: "string",
+          description:
+            "Optional exact item registry ID filter for scope=\"nearby\" (e.g. minecraft:iron_ingot).",
+        },
+        componentsKey: {
+          type: "string",
+          description:
+            "Optional component hash filter distinguishing item variants for scope=\"nearby\".",
+        },
+        radiusXZ: {
+          type: "number",
+          description:
+            "Optional horizontal search radius in blocks for scope=\"nearby\" (default 16, range 1..32).",
+        },
+        radiusY: {
+          type: "number",
+          description:
+            "Optional vertical search radius in blocks for scope=\"nearby\" (default 8, range 1..16).",
+        },
+        cursor: {
+          type: "string",
+          description:
+            "Optional scan continuation cursor from a previous truncated nearby scan batch.",
+        },
+        page: {
+          type: "number",
+          description:
+            "Optional zero-based display page for nearby storage sources (default 0).",
+        },
+        limit: {
+          type: "number",
+          description:
+            "Optional storage source display page size for scope=\"nearby\" (default 20, range 1..100).",
+        },
+        includePlayer: {
+          type: "boolean",
+          description:
+            "Optional boolean for scope=\"nearby\"; when true, also returns playerItems separately from storage items.",
         },
       },
     },
@@ -276,6 +352,53 @@ const UI_TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: "ui_highlight",
+    description:
+      "Display or clear a timed client-side wireframe outline around target block positions (e.g. both halves of a double chest) in the local Minecraft client (UI-only side effect; never modifies world/save state). Defaults to 15 seconds and auto-clears on expiry, dimension change, logout, LAN publish, or target block removal. Requires MineAgent Bridge with client rendering. Fails with CAPABILITY_UNAVAILABLE, NOT_SINGLEPLAYER, SESSION_EXPIRED, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["highlight", "clear"],
+          description: 'Outline action: "highlight" or "clear".',
+        },
+        dimension: {
+          type: "string",
+          description: 'Target dimension ID (required when action is "highlight").',
+        },
+        positions: {
+          type: "array",
+          description:
+            'Array of 1..64 {x, y, z} integer block coordinates to outline (required when action is "highlight"; pass both halves for double chests).',
+        },
+        durationSeconds: {
+          type: "number",
+          description: "Optional outline duration in seconds (default 15, range 1..120).",
+        },
+        label: {
+          type: "string",
+          description: "Optional human-readable label associated with the highlight.",
+        },
+        color: {
+          type: "string",
+          description: "Optional #RRGGBB hex outline color (default #38BDF8).",
+        },
+        expectedBlockId: {
+          type: "string",
+          description:
+            "Optional expected block registry ID to reject stale, removed, or replaced targets before highlighting.",
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Optional active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+      },
+    },
+  },
 ];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -325,6 +448,15 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
   if (val === undefined) return undefined;
   if (typeof val !== "boolean") {
     throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be a boolean.`);
+  }
+  return val;
+}
+
+function optionalInt(args: Record<string, unknown>, key: string): number | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be an integer.`);
   }
   return val;
 }
@@ -417,6 +549,17 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
           return asJsonResult(await service.packGetProfile(optionalString(args, "sessionId")));
         case "world_get_player_context":
           return asJsonResult(await service.worldGetPlayerContext(optionalString(args, "sessionId")));
+        case "world_inspect_block":
+          return asJsonResult(
+            await service.worldInspectBlock({
+              sessionId: optionalString(args, "sessionId"),
+              x: optionalInt(args, "x"),
+              y: optionalInt(args, "y"),
+              z: optionalInt(args, "z"),
+              dimension: optionalNonEmptyString(args, "dimension"),
+              expectedBlockId: optionalNonEmptyString(args, "expectedBlockId"),
+            })
+          );
         case "recipe_lookup":
           return asJsonResult(
             await service.recipeLookup({
@@ -429,10 +572,18 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
           );
         case "storage_get_inventory":
           return asJsonResult(
-            await service.storageGetInventory(
-              optionalString(args, "scope"),
-              optionalString(args, "sessionId")
-            )
+            await service.storageGetInventory({
+              scope: optionalString(args, "scope"),
+              sessionId: optionalString(args, "sessionId"),
+              itemId: optionalNonEmptyString(args, "itemId"),
+              componentsKey: optionalNonEmptyString(args, "componentsKey"),
+              radiusXZ: optionalInt(args, "radiusXZ"),
+              radiusY: optionalInt(args, "radiusY"),
+              cursor: optionalNonEmptyString(args, "cursor"),
+              page: optionalNonNegativeInt(args, "page"),
+              limit: optionalPositiveInt(args, "limit"),
+              includePlayer: optionalBoolean(args, "includePlayer"),
+            })
           );
         case "bom_calculate":
           return asJsonResult(
@@ -469,6 +620,28 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               itemId: optionalNonEmptyString(args, "itemId"),
               recipeId: optionalNonEmptyString(args, "recipeId"),
               recipeType: optionalNonEmptyString(args, "recipeType"),
+              sessionId: optionalString(args, "sessionId"),
+            })
+          );
+        }
+        case "ui_highlight": {
+          const action = requiredNonEmptyString(args, "action");
+          if (action !== "highlight" && action !== "clear") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"action" must be "highlight" or "clear".');
+          }
+          const rawPositions = args.positions;
+          if (rawPositions !== undefined && !Array.isArray(rawPositions)) {
+            throw new AdvisorError("INVALID_ARGUMENT", '"positions" must be an array of {x, y, z} objects.');
+          }
+          return asJsonResult(
+            await service.uiHighlight({
+              action,
+              dimension: optionalNonEmptyString(args, "dimension"),
+              positions: rawPositions as Array<{ x: number; y: number; z: number }> | undefined,
+              durationSeconds: optionalInt(args, "durationSeconds"),
+              label: optionalNonEmptyString(args, "label"),
+              color: optionalNonEmptyString(args, "color"),
+              expectedBlockId: optionalNonEmptyString(args, "expectedBlockId"),
               sessionId: optionalString(args, "sessionId"),
             })
           );

@@ -1,0 +1,14 @@
+{
+  "ok": true,
+  "action": "clear",
+  "active": false,
+  "clearedCount": 2,
+  "dimension": null,
+  "positions": [],
+  "durationSeconds": null,
+  "expiresAt": null,
+  "label": null,
+  "color": null,
+  "reason": null,
+  "note": null
+}
