@@ -1,0 +1,35 @@
+{
+  "dist": "client",
+  "running": true,
+  "version": "1.21.1",
+  "tick": 9800,
+  "playerCount": 1,
+  "world": "minecraft:overworld",
+  "worldSessionId": "aim-session-m4-a",
+  "saveFolder": "SaveA",
+  "players": [
+    {
+      "name": "PlayerA",
+      "uuid": "00000000-0000-0000-0000-0000000000a1",
+      "dim": "minecraft:overworld",
+      "x": 100.5,
+      "y": 64.0,
+      "z": -20.5,
+      "health": 20.0,
+      "food": 20,
+      "gameMode": "survival"
+    }
+  ],
+  "client": {
+    "worldLoaded": true,
+    "screen": "",
+    "lookingAt": null
+  },
+  "bridge": {
+    "mod": "0.5.0-rc.3",
+    "port": 38121,
+    "dist": "client",
+    "allowCommands": true,
+    "allowWrite": false
+  }
+}

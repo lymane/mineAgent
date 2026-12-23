@@ -4,7 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AdvisorService } from "./advisor-service.js";
 import { AimMcpDataSource } from "./aim-mcp-data-source.js";
-import type { GameDataSource } from "./contracts.js";
+import { KNOWN_INVENTORY_SCOPES, type GameDataSource } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
 import { MockDataSource, type MockScenario } from "./mock-data-source.js";
 
@@ -17,6 +17,31 @@ const VALID_MOCK_SCENARIOS: readonly MockScenario[] = [
 ];
 
 const VALID_MOCK_SCENARIO_SET = new Set<string>(VALID_MOCK_SCENARIOS);
+
+export type DataSourceMode = "mock" | "aim" | "bridge";
+
+const VALID_DATA_SOURCE_MODES: readonly DataSourceMode[] = ["mock", "aim", "bridge"];
+
+export function resolveDataSourceMode(raw?: string): DataSourceMode {
+  if (raw === undefined) {
+    return "mock";
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return "mock";
+  }
+  if (trimmed === "mock" || trimmed === "aim" || trimmed === "bridge") {
+    return trimmed;
+  }
+  if (trimmed === "native_bridge") {
+    return "bridge";
+  }
+  throw new AdvisorError(
+    "INVALID_ARGUMENT",
+    `Invalid MINEAGENT_DATA_SOURCE "${raw}". Expected one of: ${VALID_DATA_SOURCE_MODES.join(", ")}.`,
+    { provided: raw, allowed: [...VALID_DATA_SOURCE_MODES] }
+  );
+}
 
 export function resolveMockScenario(raw?: string): MockScenario {
   if (raw === undefined) {
@@ -112,7 +137,7 @@ const TOOL_DEFINITIONS = [
         scope: {
           type: "string",
           description:
-            "Optional inventory visibility scope identifier (e.g. player_inventory, base_chests); defaults to the data source's default visible scope.",
+            `Optional known inventory visibility scope (${KNOWN_INVENTORY_SCOPES.join(", ")}); defaults to the data source's default visible scope. Unknown scopes return INVALID_ARGUMENT; unsupported scopes return CAPABILITY_UNAVAILABLE.`,
         },
         sessionId: {
           type: "string",
@@ -161,7 +186,7 @@ const TOOL_DEFINITIONS = [
         inventoryScope: {
           type: "string",
           description:
-            "Optional inventory visibility scope used when useVisibleInventory is true.",
+            `Optional known inventory visibility scope used when useVisibleInventory is true (${KNOWN_INVENTORY_SCOPES.join(", ")}). Unknown scopes return INVALID_ARGUMENT; unsupported scopes return CAPABILITY_UNAVAILABLE.`,
         },
         preferredRecipes: {
           type: "object",
@@ -465,13 +490,33 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
-  const mode = (process.env.MINEAGENT_DATA_SOURCE ?? "mock").trim().toLowerCase();
+  let mode: DataSourceMode;
+  try {
+    mode = resolveDataSourceMode(process.env.MINEAGENT_DATA_SOURCE);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[mineagent-advisor] Startup failed: ${message}\n`);
+    process.exit(1);
+  }
   let source: GameDataSource;
 
-  if (mode === "aim") {
+  if (mode === "bridge") {
+    const rawTimeout = process.env.MINEAGENT_BRIDGE_TIMEOUT_MS ?? process.env.MINEAGENT_AIM_TIMEOUT_MS;
+    const timeoutMs = rawTimeout ? Number.parseInt(rawTimeout, 10) : undefined;
+    source = new AimMcpDataSource({
+      bridgeMode: "bridge",
+      url: process.env.MINEAGENT_BRIDGE_URL ?? process.env.MINEAGENT_AIM_URL,
+      token: process.env.MINEAGENT_BRIDGE_TOKEN ?? process.env.MINEAGENT_AIM_TOKEN,
+      configPath: process.env.MINEAGENT_BRIDGE_CONFIG ?? process.env.MINEAGENT_AIM_CONFIG,
+      activeJsonPath: process.env.MINEAGENT_BRIDGE_ACTIVE_JSON ?? process.env.MINEAGENT_AIM_ACTIVE_JSON,
+      instancePath: process.env.MINEAGENT_INSTANCE_PATH,
+      ...(timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
+    });
+  } else if (mode === "aim") {
     const rawTimeout = process.env.MINEAGENT_AIM_TIMEOUT_MS;
     const timeoutMs = rawTimeout ? Number.parseInt(rawTimeout, 10) : undefined;
     source = new AimMcpDataSource({
+      bridgeMode: "aim",
       url: process.env.MINEAGENT_AIM_URL,
       token: process.env.MINEAGENT_AIM_TOKEN,
       configPath: process.env.MINEAGENT_AIM_CONFIG,
@@ -479,7 +524,7 @@ if (isMain) {
       instancePath: process.env.MINEAGENT_INSTANCE_PATH,
       ...(timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
     });
-  } else if (mode === "mock") {
+  } else {
     let scenario: MockScenario;
     try {
       scenario = resolveMockScenario(process.env.MINEAGENT_MOCK_SCENARIO);
@@ -489,11 +534,6 @@ if (isMain) {
       process.exit(1);
     }
     source = new MockDataSource(scenario);
-  } else {
-    process.stderr.write(
-      `[mineagent-advisor] Startup failed: Invalid MINEAGENT_DATA_SOURCE "${mode}". Expected "mock" or "aim".\n`
-    );
-    process.exit(1);
   }
 
   const rawEnableUi = process.env.MINEAGENT_ENABLE_UI_TOOLS?.trim().toLowerCase();
@@ -502,7 +542,7 @@ if (isMain) {
       ? true
       : rawEnableUi === "0" || rawEnableUi === "false"
         ? false
-        : mode === "aim";
+        : mode === "bridge" || mode === "aim";
 
   const service = new AdvisorService(source, undefined, { enableClientUiTools });
   const server = createMcpServer(service, { enableClientUiTools });

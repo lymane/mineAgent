@@ -1,0 +1,2 @@
+player=PlayerA selected=0
+slot0: minecraft:iron_ingot x5 ("铁锭")

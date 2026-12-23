@@ -1,0 +1,1 @@
+player=PlayerA selected=0

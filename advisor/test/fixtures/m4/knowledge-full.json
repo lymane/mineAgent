@@ -1,0 +1,12 @@
+{
+  "minecraft": "1.21.1",
+  "bridgeVersion": "0.2.0",
+  "mods": [
+    { "id": "minecraft", "name": "Minecraft", "version": "1.21.1" },
+    { "id": "neoforge", "name": "NeoForge", "version": "21.1.265" },
+    { "id": "ftbquests", "name": "FTB Quests", "version": "2101.1.30" },
+    { "id": "jei", "name": "Just Enough Items", "version": "19.64.0.455" },
+    { "id": "journeymap", "name": "JourneyMap", "version": "6.0.0-beta" },
+    { "id": "findme", "name": "FindMe", "version": "3.3.1" }
+  ]
+}

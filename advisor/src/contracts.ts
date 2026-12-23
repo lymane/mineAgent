@@ -125,6 +125,19 @@ export interface RecipeQueryResult {
   unparsedCount: number;
 }
 
+export const KNOWN_INVENTORY_SCOPES = [
+  "player_inventory",
+  "nearby",
+  "regions",
+  "base_chests",
+  "containers",
+  "ae2_network",
+  "rs_network",
+  "backpacks",
+] as const;
+
+export type KnownInventoryScope = (typeof KNOWN_INVENTORY_SCOPES)[number];
+
 export interface InventorySnapshot {
   scope: string; // e.g. "player_inventory", "base_chests", "ae2_network"
   items: ItemStack[];

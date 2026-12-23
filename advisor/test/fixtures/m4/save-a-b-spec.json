@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "baseline": {
+    "minecraft": "1.21.1",
+    "neoforge": "21.1.265",
+    "modpack": "ATM10SKY",
+    "note": "Aligned with v0.3-v0.4开发计划.md Section 7 fixed fixture."
+  },
+  "saveA": {
+    "displayName": "MineAgentFixture",
+    "instancePath": "C:/MC/instances/ATM10SKY",
+    "savePath": "C:/MC/instances/ATM10SKY/saves/MineAgentFixture",
+    "saveFingerprint": "seed=1000000000000000001;birth=1798000001",
+    "dimension": "minecraft:overworld",
+    "playerInventory": [
+      { "itemId": "minecraft:iron_ingot", "count": 5 },
+      { "itemId": "minecraft:chest", "count": 8 }
+    ],
+    "regions": [
+      {
+        "id": "warehouse-1f",
+        "name": "仓储区",
+        "bounds": { "minX": 96, "maxX": 112, "minY": 56, "maxY": 65, "minZ": -24, "maxZ": -8 }
+      },
+      {
+        "id": "machine-2f",
+        "name": "机房",
+        "bounds": { "minX": 96, "maxX": 112, "minY": 66, "maxY": 75, "minZ": -24, "maxZ": -8 }
+      },
+      {
+        "id": "overlap-1f",
+        "name": "重叠测试区",
+        "bounds": { "minX": 100, "maxX": 106, "minY": 58, "maxY": 65, "minZ": -20, "maxZ": -14 }
+      }
+    ],
+    "containers": [
+      {
+        "id": "double-chest-1f",
+        "type": "minecraft:chest",
+        "halves": [
+          { "x": 101, "y": 64, "z": -18, "items": [{ "itemId": "minecraft:iron_ingot", "count": 7 }] },
+          { "x": 102, "y": 64, "z": -18, "items": [{ "itemId": "minecraft:iron_ingot", "count": 9 }] }
+        ],
+        "expectedTotalIron": 16
+      },
+      {
+        "id": "barrel-1f",
+        "type": "minecraft:barrel",
+        "pos": { "x": 104, "y": 64, "z": -18 },
+        "items": [{ "itemId": "minecraft:iron_ingot", "count": 7 }]
+      },
+      {
+        "id": "chest-2f",
+        "type": "minecraft:chest",
+        "pos": { "x": 102, "y": 67, "z": -18 },
+        "items": [{ "itemId": "minecraft:iron_ingot", "count": 11 }]
+      },
+      {
+        "id": "furnace-2f",
+        "type": "minecraft:furnace",
+        "pos": { "x": 104, "y": 67, "z": -18 },
+        "slots": {
+          "input": [],
+          "fuel": [],
+          "output": [{ "itemId": "minecraft:iron_ingot", "count": 3 }]
+        }
+      }
+    ],
+    "expectedTotals": {
+      "playerIron": 5,
+      "warehouse1fIron": 23,
+      "warehouse1fPlusOverlapIron": 23,
+      "bothFloorsIron": 34,
+      "furnaceOutputIron": 3,
+      "hopperBomTargetQty": 8,
+      "hopperRecipeIronEach": 5,
+      "hopperDeficit1fOnly": 17,
+      "hopperDeficit1fPlusPlayer": 12,
+      "hopperDeficitBothFloorsPlusPlayer": 1
+    }
+  },
+  "saveB": {
+    "displayName": "MineAgentFixture",
+    "instancePath": "C:/MC/instances/ATM10SKY",
+    "savePath": "C:/MC/instances/ATM10SKY/saves/MineAgentFixture (1)",
+    "saveFingerprint": "seed=2000000000000000002;birth=1798000102",
+    "dimension": "minecraft:overworld",
+    "playerInventory": [
+      { "itemId": "minecraft:copper_ingot", "count": 4 }
+    ],
+    "regions": [],
+    "note": "Same displayName as Save A with distinct savePath and fingerprint; must isolate worldId and have empty regions."
+  }
+}

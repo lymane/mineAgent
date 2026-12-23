@@ -13,6 +13,7 @@ import type {
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
+import { normalizeInventoryScope } from "./inventory-scope.js";
 import { computeWorkspaceId } from "./workspace.js";
 
 export type MockScenario =
@@ -420,12 +421,22 @@ export class MockDataSource implements GameDataSource {
   }
 
   async getInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
+    const requestedScope = normalizeInventoryScope(scope, "scope");
     this.assertSession(sessionId);
     this.assertCapability("storage.snapshot");
-    return this.wrap({
-      ...structuredClone(this.state.inventory),
-      scope: scope ?? this.state.inventory.scope,
-    });
+    const supportedScope = this.state.inventory.scope;
+    if (requestedScope !== undefined && requestedScope !== supportedScope) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Inventory scope "${requestedScope}" is not available in mock scenario "${this.currentScenario}" (supported scope: "${supportedScope}").`,
+        {
+          requestedScope,
+          supportedScopes: [supportedScope],
+          scenario: this.currentScenario,
+        }
+      );
+    }
+    return this.wrap(structuredClone(this.state.inventory));
   }
 
   async getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>> {

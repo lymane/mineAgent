@@ -19,6 +19,7 @@ import {
   type RecipeQueryResult,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
+import { normalizeInventoryScope } from "./inventory-scope.js";
 import type { RecipePreferenceStore } from "./workspace.js";
 
 export interface BomToolInput {
@@ -186,13 +187,11 @@ export class AdvisorService {
   }
 
   async storageGetInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
-    if (scope !== undefined && typeof scope !== "string") {
-      throw new AdvisorError("INVALID_ARGUMENT", "scope must be a string.");
-    }
+    const normalizedScope = normalizeInventoryScope(scope, "scope");
     if (sessionId !== undefined && typeof sessionId !== "string") {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
     }
-    const snapshot = await this.dataSource.getInventory(scope, sessionId);
+    const snapshot = await this.dataSource.getInventory(normalizedScope, sessionId);
     return this.verifyActiveEnvelope(snapshot, "before returning inventory snapshot");
   }
 
@@ -314,9 +313,7 @@ export class AdvisorService {
     if (input.useVisibleInventory !== undefined && typeof input.useVisibleInventory !== "boolean") {
       throw new AdvisorError("INVALID_ARGUMENT", "useVisibleInventory must be a boolean.");
     }
-    if (input.inventoryScope !== undefined && typeof input.inventoryScope !== "string") {
-      throw new AdvisorError("INVALID_ARGUMENT", "inventoryScope must be a string.");
-    }
+    const normalizedInventoryScope = normalizeInventoryScope(input.inventoryScope, "inventoryScope");
     if (
       input.stopAtItems !== undefined &&
       (!Array.isArray(input.stopAtItems) || !input.stopAtItems.every((item) => typeof item === "string"))
@@ -417,7 +414,7 @@ export class AdvisorService {
     const useInventory = input.useVisibleInventory ?? true;
     let inventory: InventorySnapshot | null = null;
     if (useInventory) {
-      const snap = await this.dataSource.getInventory(input.inventoryScope, profile.sessionId);
+      const snap = await this.dataSource.getInventory(normalizedInventoryScope, profile.sessionId);
       this.assertEnvelopeMatches(snap, profile, "while reading inventory for BOM calculation");
       inventory = snap.data;
     }

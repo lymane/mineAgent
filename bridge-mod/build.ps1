@@ -13,6 +13,10 @@ function Find-Jdk21 {
     $candidates = @()
     if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
     $candidates += (Join-Path $env:APPDATA '.minecraft\runtime\java-runtime-delta')
+    $pathJavac = (Get-Command javac.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if ($pathJavac) {
+        $candidates += (Split-Path (Split-Path $pathJavac -Parent) -Parent)
+    }
     foreach ($dir in $candidates) {
         if (-not $dir) { continue }
         $javac = Join-Path $dir 'bin\javac.exe'

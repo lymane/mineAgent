@@ -83,6 +83,8 @@ public final class ReadOnlyTools {
                         }
                     }
                     JsonObject bridge = Json.obj();
+                    bridge.addProperty("id", MineAgentBridge.MOD_ID);
+                    bridge.addProperty("name", "mineagent-bridge");
                     bridge.addProperty("mod", MineAgentBridge.VERSION);
                     bridge.addProperty("port", MineAgentBridge.port());
                     bridge.addProperty("dist", Dist2.string());

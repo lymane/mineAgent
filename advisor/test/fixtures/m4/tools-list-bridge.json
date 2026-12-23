@@ -1,0 +1,8 @@
+[
+  { "name": "mc_status" },
+  { "name": "mc_inventory" },
+  { "name": "mc_recipe" },
+  { "name": "mc_knowledge" },
+  { "name": "mc_quests" },
+  { "name": "mc_jei_bookmark" }
+]

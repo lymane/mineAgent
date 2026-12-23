@@ -5,11 +5,13 @@ import { gunzipSync } from "node:zlib";
 import type {
   Capability,
   DataEnvelope,
+  DataSourceKind,
   GameDataSource,
   InventorySnapshot,
   ItemStack,
   JeiBookmarkInput,
   JeiBookmarkResult,
+  KnownInventoryScope,
   ModInfo,
   PackProfile,
   PlayerContext,
@@ -22,6 +24,7 @@ import type {
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
+import { normalizeInventoryScope } from "./inventory-scope.js";
 import { computeWorkspaceId } from "./workspace.js";
 
 /** Strict read-only allow-list of upstream AIM/bridge MCP tool names. */
@@ -38,7 +41,11 @@ export const AIM_CLIENT_UI_TOOLS = new Set<string>([
   "mc_jei_bookmark",
 ]);
 
+export type BridgeMode = "auto" | "bridge" | "aim";
+
 export interface AimMcpOptions {
+  /** Endpoint identity mode to prevent misconnecting Bridge vs legacy AIM. Defaults to "auto". */
+  bridgeMode?: BridgeMode;
   /** Direct MCP endpoint URL, e.g. http://127.0.0.1:38121/mcp */
   url?: string;
   /** Bearer token from agentinminecraft.json */
@@ -89,6 +96,8 @@ interface AimStatusPayload {
     lookingAt?: { blockId: string; x: number; y: number; z: number } | null;
   };
   bridge?: {
+    id?: string;
+    name?: string;
     mod?: string;
     port?: number;
     dist?: string;
@@ -399,6 +408,7 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
       continue;
     }
     if (!inProducedBy) continue;
+    if (trimmed === "(none)") continue;
 
     // Example:
     // allthemods:universal_press  -> 1x kubejs:universal_press  <- 1x megacells:sky_steel_ingot + ...
@@ -686,13 +696,19 @@ export function parseAimQuestsText(
 }
 
 export class AimMcpDataSource implements GameDataSource {
-  readonly kind = "aim_mcp" as const;
+  private detectedKind: DataSourceKind;
+
+  get kind(): DataSourceKind {
+    return this.detectedKind;
+  }
 
   private readonly options: AimMcpOptions;
+  private readonly bridgeMode: BridgeMode;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
 
   private mcpSessionId: string | null = null;
+  private connectedServerName: string | null = null;
   private rpcId = 1;
   private cachedEndpoint: ResolvedAimEndpoint | null = null;
   private cachedKnowledge: { sessionId: string; payload: AimKnowledgePayload; toolNames: Set<string> } | null = null;
@@ -703,6 +719,8 @@ export class AimMcpDataSource implements GameDataSource {
 
   constructor(options: AimMcpOptions = {}) {
     this.options = options;
+    this.bridgeMode = options.bridgeMode ?? "auto";
+    this.detectedKind = this.bridgeMode === "bridge" ? "native_bridge" : "aim_mcp";
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 10000;
   }
@@ -721,15 +739,25 @@ export class AimMcpDataSource implements GameDataSource {
       let activePath: string;
       if (this.options.activeJsonPath) {
         activePath = this.options.activeJsonPath;
+      } else if (this.bridgeMode === "bridge") {
+        activePath = join(homedir(), ".mineagent", "active.json");
+      } else if (this.bridgeMode === "aim") {
+        activePath = join(homedir(), ".mcagent", "active.json");
       } else {
         const mineAgentActive = join(homedir(), ".mineagent", "active.json");
         const legacyAimActive = join(homedir(), ".mcagent", "active.json");
         activePath = existsSync(mineAgentActive) ? mineAgentActive : legacyAimActive;
       }
       if (!existsSync(activePath)) {
+        const missingLabel =
+          this.bridgeMode === "bridge"
+            ? "MineAgent Bridge discovery file ~/.mineagent/active.json"
+            : this.bridgeMode === "aim"
+              ? "Legacy AIM discovery file ~/.mcagent/active.json"
+              : "Bridge active discovery file";
         throw new AdvisorError(
           "BRIDGE_OFFLINE",
-          `Bridge active discovery file not found at "${activePath}". Start Minecraft with MineAgent Bridge or AIM loaded and enter a singleplayer world.`
+          `${missingLabel} not found at "${activePath}". Start Minecraft with the matching bridge loaded and enter a singleplayer world.`
         );
       }
       try {
@@ -738,7 +766,7 @@ export class AimMcpDataSource implements GameDataSource {
       } catch (err) {
         throw new AdvisorError(
           "BRIDGE_OFFLINE",
-          `Failed to read AIM active.json at "${activePath}": ${err instanceof Error ? err.message : String(err)}`
+          `Failed to read bridge active.json at "${activePath}": ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
@@ -746,7 +774,7 @@ export class AimMcpDataSource implements GameDataSource {
     if (!configPath || !existsSync(configPath)) {
       throw new AdvisorError(
         "BRIDGE_OFFLINE",
-        `AIM config file not found at "${configPath ?? "<unset>"}".`
+        `Bridge config file not found at "${configPath ?? "<unset>"}".`
       );
     }
 
@@ -757,7 +785,7 @@ export class AimMcpDataSource implements GameDataSource {
         token?: string;
       };
       const host = cfg.host || "127.0.0.1";
-      const port = cfg.port ?? 38121;
+      const port = cfg.port ?? (this.bridgeMode === "bridge" ? 38122 : 38121);
       const instancePath = this.options.instancePath ?? resolve(dirname(configPath), "..");
       const endpoint: ResolvedAimEndpoint = {
         url: this.options.url ?? `http://${host}:${port}/mcp`,
@@ -766,13 +794,14 @@ export class AimMcpDataSource implements GameDataSource {
       };
       if (this.cachedEndpoint && this.cachedEndpoint.url !== endpoint.url) {
         this.mcpSessionId = null;
+        this.connectedServerName = null;
       }
       this.cachedEndpoint = endpoint;
       return endpoint;
     } catch (err) {
       throw new AdvisorError(
         "BRIDGE_OFFLINE",
-        `Failed to parse AIM config at "${configPath}": ${err instanceof Error ? err.message : String(err)}`
+        `Failed to parse bridge config at "${configPath}": ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }
@@ -842,7 +871,11 @@ export class AimMcpDataSource implements GameDataSource {
         `AIM MCP initialize failed with HTTP ${init.status}.`
       );
     }
+    const serverName = (init.json.result as { serverInfo?: { name?: unknown } } | undefined)?.serverInfo?.name;
+    this.connectedServerName = typeof serverName === "string" ? serverName.trim() || null : null;
+    this.identifyBridge();
     this.mcpSessionId = init.sessionId;
+    this.cachedKnowledge = null;
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -898,6 +931,7 @@ export class AimMcpDataSource implements GameDataSource {
     let res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
     if (res.status === 404 || res.status === 400) {
       this.mcpSessionId = null;
+      this.connectedServerName = null;
       await this.ensureMcpSession(endpoint);
       res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
     }
@@ -919,11 +953,35 @@ export class AimMcpDataSource implements GameDataSource {
     return text;
   }
 
+  private identifyBridge(status?: AimStatusPayload): DataSourceKind {
+    const name = this.connectedServerName;
+    const bridge = status?.bridge;
+    const native = name === "mineagent-bridge" || bridge?.name === "mineagent-bridge" || bridge?.id === "mineagent";
+    const other = (name && name !== "mineagent-bridge") ||
+      (bridge?.name && bridge.name !== "mineagent-bridge") ||
+      (bridge?.id && bridge.id !== "mineagent");
+
+    // Older endpoints may omit serverInfo. Require positive identification by mc_status at the latest.
+    if ((native && other) || (this.bridgeMode === "bridge" && (other || (status && !native)))) {
+      this.mcpSessionId = null;
+      throw new AdvisorError("BRIDGE_OFFLINE", "Missing or conflicting MineAgent Bridge identity. Check the discovery file and port.");
+    }
+    if (this.bridgeMode === "aim" && native) {
+      this.mcpSessionId = null;
+      throw new AdvisorError("BRIDGE_OFFLINE", "Expected legacy AIM. Set MINEAGENT_DATA_SOURCE=bridge to use MineAgent Bridge.");
+    }
+    return native ? "native_bridge" : "aim_mcp";
+  }
+
   private async listUpstreamToolNames(endpoint: ResolvedAimEndpoint): Promise<Set<string>> {
     await this.ensureMcpSession(endpoint);
     const res = await this.rpcRaw(endpoint, "tools/list", {}, true);
-    const tools = ((res.json.result as { tools?: Array<{ name?: string }> } | undefined)?.tools ?? []);
-    return new Set(tools.map((t) => t.name).filter((n): n is string => typeof n === "string"));
+    const tools = (res.json.result as { tools?: unknown } | undefined)?.tools;
+    if (res.status !== 200 || res.json.error || !Array.isArray(tools) ||
+        tools.some(tool => typeof tool?.name !== "string" || !tool.name.trim())) {
+      throw new AdvisorError("BRIDGE_OFFLINE", `Bridge tools/list failed or returned invalid data (HTTP ${res.status}). Retry discovery.`);
+    }
+    return new Set(tools.map(tool => tool.name));
   }
 
   private async getLiveContext(
@@ -932,6 +990,7 @@ export class AimMcpDataSource implements GameDataSource {
   ): Promise<{
     endpoint: ResolvedAimEndpoint;
     status: AimStatusPayload;
+    source: DataSourceKind;
     world: WorldIdentity;
     worldId: string;
     sessionId: string;
@@ -950,6 +1009,8 @@ export class AimMcpDataSource implements GameDataSource {
       );
     }
 
+    const source = this.identifyBridge(status);
+    this.detectedKind = source;
     const worldLoaded = status.client?.worldLoaded ?? Boolean(status.saveFolder);
     if (!status.running || !worldLoaded || !status.saveFolder || !status.worldSessionId) {
       throw new AdvisorError(
@@ -1031,6 +1092,7 @@ export class AimMcpDataSource implements GameDataSource {
     return {
       endpoint,
       status,
+      source,
       world,
       worldId,
       sessionId,
@@ -1108,7 +1170,13 @@ export class AimMcpDataSource implements GameDataSource {
           : "unknown";
     const loaderVersion = neoForgeMod?.version ?? fabricMod?.version ?? forgeMod?.version ?? "unknown";
 
-    const capabilities: Capability[] = ["player.state", "recipes.query", "storage.snapshot"];
+    const capabilities: Capability[] = ["player.state"];
+    if (toolNames.has("mc_recipe")) {
+      capabilities.push("recipes.query");
+    }
+    if (toolNames.has("mc_inventory")) {
+      capabilities.push("storage.snapshot");
+    }
     const hasFtbQuests = toolNames.has("mc_quests") && mods.some((m) => m.id === "ftbquests");
     if (hasFtbQuests) {
       capabilities.push("quests.progress");
@@ -1117,19 +1185,20 @@ export class AimMcpDataSource implements GameDataSource {
       capabilities.push("ui.jei_bookmark");
     }
 
+    const bridgeLabel = live.source === "native_bridge" ? "MineAgent Bridge" : "AIM bridge";
     const notes: string[] = [
-      `Connected to live AIM bridge v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
-      "AIM mc_recipe inspects RecipeManager outputs; custom mod machine inputs without standard ingredient exposure are flagged incomplete: true.",
+      `Connected to live ${bridgeLabel} v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
+      "mc_recipe inspects RecipeManager outputs; custom mod machine inputs without standard ingredient exposure are flagged incomplete: true.",
     ];
     if (live.status.bridge?.allowCommands) {
-      notes.push("Upstream AIM config has allowCommands=true; MineAgent enforces a strict read-only tool allow-list.");
+      notes.push("Upstream bridge config has allowCommands=true; MineAgent enforces a strict read-only tool allow-list.");
     }
 
     return {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: {
         world: live.world,
@@ -1175,7 +1244,7 @@ export class AimMcpDataSource implements GameDataSource {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: {
         playerUuid: player.uuid ?? "unknown",
@@ -1194,7 +1263,36 @@ export class AimMcpDataSource implements GameDataSource {
   }
 
   async getInventory(scope?: string, sessionId?: string): Promise<DataEnvelope<InventorySnapshot>> {
+    const requestedScope = normalizeInventoryScope(scope, "scope") ?? "player_inventory";
     const live = await this.getLiveContext(sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    const supportedScopes: KnownInventoryScope[] = toolNames.has("mc_inventory")
+      ? ["player_inventory"]
+      : [];
+
+    if (requestedScope !== "player_inventory") {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Inventory scope "${requestedScope}" is not supported by the connected bridge (supported scopes: ${supportedScopes.length > 0 ? supportedScopes.join(", ") : "none"}).`,
+        {
+          requestedScope,
+          supportedScopes,
+          bridgeKind: live.source,
+        }
+      );
+    }
+    if (!toolNames.has("mc_inventory")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_inventory" for scope "player_inventory".',
+        {
+          requestedScope,
+          supportedScopes,
+          bridgeKind: live.source,
+        }
+      );
+    }
+
     const player = live.status.players?.[0];
     const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
       ...(player?.name ? { player: player.name } : {}),
@@ -1210,10 +1308,10 @@ export class AimMcpDataSource implements GameDataSource {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: {
-        scope: scope ?? "player_inventory",
+        scope: "player_inventory",
         items: parsed.items,
         omittedScopes: ["containers", "ae2_network", "backpacks"],
         complete: false,
@@ -1248,7 +1346,7 @@ export class AimMcpDataSource implements GameDataSource {
         worldId: live.worldId,
         sessionId: live.sessionId,
         dataRevision: live.dataRevision,
-        source: this.kind,
+        source: live.source,
         sampledAt: live.sampledAt,
         data: {
           items: page,
@@ -1270,7 +1368,7 @@ export class AimMcpDataSource implements GameDataSource {
           worldId: live.worldId,
           sessionId: live.sessionId,
           dataRevision: live.dataRevision,
-          source: this.kind,
+          source: live.source,
           sampledAt: live.sampledAt,
           data: {
             items: [],
@@ -1286,6 +1384,13 @@ export class AimMcpDataSource implements GameDataSource {
     let recipes = this.recipeCache.get(resolvedItemId);
     let unparsedCount = 0;
     if (!recipes) {
+      const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+      if (!toolNames.has("mc_recipe")) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          'Upstream bridge does not expose "mc_recipe".'
+        );
+      }
       const text = await this.callReadOnlyTool(live.endpoint, "mc_recipe", {
         item: resolvedItemId,
         usage: false,
@@ -1305,7 +1410,7 @@ export class AimMcpDataSource implements GameDataSource {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: {
         items: page,
@@ -1340,7 +1445,7 @@ export class AimMcpDataSource implements GameDataSource {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: progress,
     };
@@ -1376,7 +1481,7 @@ export class AimMcpDataSource implements GameDataSource {
       worldId: live.worldId,
       sessionId: live.sessionId,
       dataRevision: live.dataRevision,
-      source: this.kind,
+      source: live.source,
       sampledAt: live.sampledAt,
       data: parsed,
     };

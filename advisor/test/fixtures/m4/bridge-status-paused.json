@@ -1,0 +1,47 @@
+{
+  "dist": "client",
+  "running": true,
+  "version": "1.21.1",
+  "tick": 12450,
+  "playerCount": 1,
+  "openToLan": false,
+  "dataRevision": 1,
+  "world": "minecraft:overworld",
+  "worldSessionId": "bridge-session-m4-a",
+  "saveFolder": "SaveA",
+  "players": [
+    {
+      "name": "PlayerA",
+      "uuid": "00000000-0000-0000-0000-0000000000a1",
+      "dim": "minecraft:overworld",
+      "x": 100.5,
+      "y": 64.0,
+      "z": -20.5,
+      "health": 20.0,
+      "food": 20,
+      "gameMode": "survival"
+    }
+  ],
+  "client": {
+    "window": "1920x1080",
+    "guiScale": 2,
+    "worldLoaded": true,
+    "screen": "PauseScreen",
+    "lookingAt": {
+      "blockId": "minecraft:furnace",
+      "x": 102,
+      "y": 64,
+      "z": -18
+    }
+  },
+  "bridge": {
+    "id": "mineagent",
+    "name": "mineagent-bridge",
+    "mod": "0.2.0",
+    "port": 38122,
+    "dist": "client",
+    "allowCommands": false,
+    "allowWrite": false,
+    "allowJeiBookmarks": true
+  }
+}
