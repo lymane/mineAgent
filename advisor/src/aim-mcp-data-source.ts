@@ -1577,7 +1577,7 @@ export class AimMcpDataSource implements GameDataSource {
       const allMachines = sortSources([...seenMachines.values()]);
       const allProxies = sortSources([...seenProxies.values()]);
 
-      const useUpstreamItems = !drainAll && Boolean(firstPayload?.pagination?.hasMorePages);
+      const useUpstreamItems = !drainAll && Array.isArray(firstPayload?.items);
       const agg = new Map<string, ItemStack>();
       if (useUpstreamItems) {
         for (const it of firstPayload?.items ?? []) {

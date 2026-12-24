@@ -541,6 +541,62 @@ describe("M6 review fixes (M6-R1 & M6-R2)", () => {
     const drainedC = await svcC.storageGetInventory({ scope: "nearby", itemId: "minecraft:iron_ingot" });
     assert.equal(drainedC.data.items[0]?.count, 17);
     assert.equal(drainedC.data.nearby?.pagination.totalSources, 2);
+
+    // M6-R1a: Explicit cursor pagination uses upstream whole-batch items even on the final page (hasMorePages=false).
+    const cursorsSeen: string[] = [];
+    const sourceR1a = new AimMcpDataSource({
+      bridgeMode: "bridge",
+      url: "http://127.0.0.1:38122/mcp",
+      token: "tok",
+      instancePath: "C:\\nonexistent-m6r1a",
+      fetchFn: makeBridgeFetch({
+        tools: [{ name: "mc_status" }, { name: "mc_knowledge" }, { name: "mc_inventory" }, { name: "mc_scan_nearby" }],
+        onScan: (args) => {
+          cursorsSeen.push(String(args.cursor ?? ""));
+          const reqPage = Number(args.page ?? 0);
+          const reqLimit = Number(args.limit ?? 20);
+          const slice = barrels.slice(reqPage * reqLimit, (reqPage + 1) * reqLimit);
+          return {
+            items: [{ itemId: "minecraft:iron_ingot", count: 101 }],
+            bounds,
+            coverage: makeCov(9, 101),
+            sources: slice,
+            machineSources: [],
+            proxySources: [],
+            pagination: {
+              page: reqPage,
+              pageSize: reqLimit,
+              totalSources: 101,
+              hasMorePages: (reqPage + 1) * reqLimit < 101,
+            },
+            scanCursor: null,
+            hasMoreBatches: false,
+            warnings: [],
+          };
+        },
+      }),
+    });
+    const svcR1a = new AdvisorService(sourceR1a);
+    const curCases = [
+      { cursor: "cur_p0", page: 0, expectedLen: 20, expectedMore: true },
+      { cursor: "cur_p2", page: 2, expectedLen: 20, expectedMore: true },
+      { cursor: "cur_p5", page: 5, expectedLen: 1, expectedMore: false },
+    ];
+    for (const c of curCases) {
+      const res = await svcR1a.storageGetInventory({
+        scope: "nearby",
+        itemId: "minecraft:iron_ingot",
+        cursor: c.cursor,
+        page: c.page,
+        limit: 20,
+      });
+      assert.equal(res.data.items[0]?.count, 101);
+      assert.equal(res.data.nearby?.pagination.totalSources, 101);
+      assert.equal(res.data.nearby?.coverage.completeWithinScope, true);
+      assert.equal(res.data.nearby?.sources.length, c.expectedLen);
+      assert.equal(res.data.nearby?.pagination.hasMorePages, c.expectedMore);
+    }
+    assert.deepEqual(cursorsSeen, ["cur_p0", "cur_p2", "cur_p5"]);
   });
 
   it("M6-R2: rejects removed, replaced, and unloaded highlight targets and forwards expectedBlockId", async () => {

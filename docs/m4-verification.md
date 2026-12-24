@@ -2,7 +2,7 @@
 
 > **日期**：2026-12-23  
 > **依据计划**：[v0.3-v0.4开发计划.md](../v0.3-v0.4开发计划.md) 第 3 节 M4（M4.1–M4.5）  
-> **当前工作站环境限制**：本机（`e:\Study\mineAgent`）无 `E:\minecraft\异界生活幻想v1.33\.minecraft\...` 测试实例与 NeoForge 启动器依赖 JAR（已实测 `Test-Path` 返回 `False`）。因此本文严格区分**本地已完成并通过自动化验证**与**待游戏机实机补录**项，不伪造实机观测数据。
+> **当前工作站环境说明**：已定位本机 ATM10SKY 实例（`E:\minecraft\异界生活幻想v1.33\.minecraft\versions\All the Mods 10：To the Sky   ATM10SKY`）与 JDK `21.0.7`（`%APPDATA%\.minecraft\runtime\java-runtime-delta`），已完成 Mod 扫描、JAR 构建安装与 API 反编译核验；游戏客户端尚未启动，故实机运行时观测仍严格标注为**待补录**。按测试决策，本轮仅验收自研 `mineagent-bridge`，不再补测旧 AIM 实机路径。
 
 ---
 
@@ -112,14 +112,17 @@ node scripts/verify-m4-bridge.mjs --mode aim --dump-dir ./m4-dump
 
 **决策结论**：依据计划书准则（“只有快捷键搜索时，采用 Bridge 客户端限时轮廓”），**M6 采用 MineAgent Bridge 客户端限时轮廓渲染**，不耦合 FindMe 或其他快捷键搜索 Mod。
 
-### 4.2 实例实测版本号（待补录）
+### 4.2 实例实测版本号与反编译核验
 
-运行 `bridge-mod/scripts/inspect-instance-mods.ps1` 后粘贴输出结果：
+2026-12-23 在 ATM10SKY 实例运行 `bridge-mod/scripts/inspect-instance-mods.ps1` 与 `javap` 实测结果：
 
 | 类别 | 目标 Mod | 状态 | 实测 JAR 文件名 |
 | --- | --- | --- | --- |
-| Highlight | `findme` | 待补录 | — |
-| Highlight | `controlf` / `whereisit` / `chesttracker` | 待补录 | — |
+| Highlight | `findme` | 已安装 | `findme-3.3.5-neoforge.jar` |
+| Highlight | `searchables` | 已安装 | `Searchables-neoforge-1.21.1-1.0.2.jar` |
+| Highlight | `controlf` / `whereisit` / `chesttracker` / `inventoryprofiles` | 未安装 | — |
+
+- **`findme-3.3.5-neoforge.jar` 反编译实证**：仅包含 `PositionRequestMessage`、`PositionResponseMessage(List<BlockPos>)`、`ParticlePosition` 粒子提示，未提供指定坐标自定义 TTL、主动清除或切维度自动清除接口，确认采用 MineAgent Bridge 客户端限时轮廓渲染。
 
 ---
 
@@ -139,10 +142,14 @@ node scripts/verify-m4-bridge.mjs --mode aim --dump-dir ./m4-dump
 2. **第一优先级地图后端**：**JourneyMap API v2 软依赖适配器**——用于回显 `regions.json` 中的多边形区域、名称与 `Y` 范围标签以及临时/命名路标；删除时仅清理 `modId=mineagent` 创建的图层与路标。
 3. **第二优先级可选导入后端**：**MapFrontiers Java API 软依赖适配器**——仅当检测到实例已安装 `mapfrontiers` 时启用只读导入，读取玩家圈选的顶点、维度、稳定 ID 并拷贝到 `regions.json`（不改写 MapFrontiers 原数据）。
 
-### 5.3 实例实测与四边形读入/回显验证（待补录）
+### 5.3 实例实测与四边形读入/回显验证
 
-- `inspect-instance-mods.ps1` 实测 `journeymap` / `mapfrontiers` / `ftb-chunks` / `xaero` JAR 版本：待补录。
-- 在测试存档用四边形完成一次 **读入 → 持久化到 `regions.json` → JourneyMap 回显与清理** 实测截图与 ID 记录：待补录。
+- **2026-12-23 实例扫描与 `javap` 核验结果**：
+  - `journeymap`：已安装 `journeymap-neoforge-1.21.1-6.0.11.jar`（已由 Modrinth SHA512 校验安装；`META-INF/jarjar/` 内置 `journeymap-api-neoforge-2.0.0-1.21.1.jar` 与 `common-networking-neoforge-1.0.21-1.21.1.jar`）。API 确认提供 `@JourneyMapPlugin` / `IClientPlugin` / `IClientAPI`、`PolygonOverlay`（`MapPolygon` / `MapPolygonWithHoles` + `ShapeProperties`）、`MarkerOverlay`、`Waypoint` / `WaypointGroup` 及 `removeAll(modId, ...)`。
+  - `mapfrontiers`：已安装 `MapFrontiers-1.21.1-neoforge-3.0.0-beta.15.jar`（已由 Modrinth SHA512 校验安装；依赖 `neoforge [2,)`、`minecraft [1.21.1, 1.22)`、`journeymap [1.21.1-6.0.11,)`）。API 确认提供 `MapFrontiersAPI.registerClientPlugin(...)`、`IMapFrontiersClientAPI`、`ClientFrontierService`、`FrontierDataView`（`FrontierId(UUID)`、`DimensionId`、`name1`/`name2`、颜色、`FrontierShape.vertices()` 返回 `List<Point2i>`）及增改删事件，内部落盘为 NBT（`NbtFileHelper` / `NbtReadHelper`）。
+  - `ftb-chunks`：已安装 `ftb-chunks-neoforge-2101.1.22.jar`（整合包自带）。`FTBChunksClientAPI` 仅提供 `WaypointManager` 与 `MapIconEvent` 单点图标，不支持自由多边形圈选或区域轮廓绘制。
+  - `xaero`：未安装。
+- 在测试存档用四边形完成一次 **读入 → 持久化到 `regions.json` → JourneyMap 回显与清理** 实测截图与 ID 记录：待补录（游戏未启动）。
 
 ---
 
