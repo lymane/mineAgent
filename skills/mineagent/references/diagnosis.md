@@ -5,8 +5,8 @@
 排障前先核查 `pack_get_profile().capabilities`：
 
 - 当前基础能力为 `player.state`、`recipes.query`、`storage.snapshot`、`quests.progress`；
-- 连接 **MineAgent Bridge** 后额外提供 `world.inspect_block`（准星或坐标单方块读取）与 `player.equipment`（结构化装备槽位、耐久、附魔）；连接旧 AIM 时二者不可用。
-- 在未包含 `world.inspect_area` 或 `world.observe_diff` 时，Advisor 无法直接扫描大范围区域或做跨刻对比；只具备 `world.inspect_block` 时仅能依据单次单方块快照作答。
+- 连接 **MineAgent Bridge** 后提供 `world.inspect_block`（准星或坐标单方块读取）、`player.equipment`（结构化装备槽位、耐久、附魔）、`storage.nearby`（附近扫描）、`world.inspect_area` / `storage.regions`（区域设备清单与区域库存扫描），以及客户端辅助 `ui.jei_bookmark`、`ui.highlight` 和可选地图能力 `ui.map_overlay`（JourneyMap API v2）、`ui.map_import`（MapFrontiers）；连接旧 AIM 时不含 Bridge 专属能力。
+- 若仅具备 `world.inspect_block` 而缺失 `world.inspect_area`，只能依据单次单方块快照作答；目前仍无 `world.observe_diff` 跨刻自动对比能力。
 - **能力缺失时的原则**：明确向玩家说明观察范围限制，依靠玩家现场描述或手动检查确认细节，绝不伪造未观测到的能量数值、管道状态或方块 NBT 读数。
 
 ## 1.5 单方块点查（`world_inspect_block`）与装备解读（`equipment`）
@@ -24,6 +24,19 @@
   - 6 个固定槽位：`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`。
   - `mainhand` 通过 `hotbarSlot` 与 `referencesHotbarSlot: true` 引用选中快捷栏槽位，**与 `storage_get_inventory` 汇总时不得重复计数**。
   - 明确区分四种状态：`status: "empty"`（空槽）、`damageable: false`（无耐久属性，若 `unbreakable: true` 为不可破坏）、`status: "occupied"` 且 `damageable: true`（报告 `remainingDurability / maxDamage` 与 `enchantments`，指出最先需要维修的装备）、`status: "unreadable"`（读取失败或上游旧 AIM 不支持 `mc_equipment`）。
+
+## 1.6 区域设备清单（`region_inspect`）
+
+- **参数与前置**：必传同维度 `regionIds`（先调 `region_list` 确认无同名歧义）；可选 `deviceFilter`（`blockId` / `kind` / `category`: `"storage" | "machine" | "proxy_controller"`）、`page`（默认 0）、`limit`（1..100，默认 20）与 `cursor`。
+- **先摘要后展开**：
+  - `deviceSummary` 返回所选区域去重后的全量设备计数（按 `blockId`/`kind`/`category` 汇总）；`devices` 返回当前展示页明细（坐标、所属 `regionIds`、距离、`facing`、可读 `capabilities` 与 `adjacentDevices`）。
+  - 区域扫描**仅扫描已加载区块内的方块实体**（不强制加载区块），普通方块（如圆石、线缆外壳等无 `BlockEntity` 的方块）由 `ordinaryBlocksNote` 说明不在区域扫描范围内，需使用 `world_inspect_block` 单点检查。
+- **区分「位置相邻」与「已验证连通」（M8.2）**：
+  - `adjacentDevices[].relation === "verified_connected"`：仅指成对双箱两半、原版漏斗/投掷器/发射器朝向对准可接收容器、或双方具备匹配 `ItemHandler`/`FluidHandler`/`EnergyStorage` 且至少一侧为可识别传输件（pipe/cable/duct/conduit/tube/bus/hopper/extractor/importer/exporter）的已验证连接。
+  - `adjacentDevices[].relation === "position_adjacent"`：仅物理位置紧挨（如并排的两个普通箱子、或无传输连接的相邻机器），**不得当作已连通管道或已共享物流**。
+- **新鲜度与后续动作**：
+  - 每次查询按 `samplingWindow` 实时采样；当发生 `region_edit`、切维度、`/reload` 或世界退出时旧扫描游标立即失效，需重新扫描。
+  - 对查到的机器或箱子，可直接用其 `positions` 调用 `ui_highlight`（带 `expectedBlockId`）、`world_inspect_block` 深查状态，或用 `region_edit(target="waypoint", action="create", ...)` 保存命名路标。
 
 ## 2. 证据分层与标注
 

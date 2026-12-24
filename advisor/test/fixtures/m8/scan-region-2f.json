@@ -1,0 +1,181 @@
+{
+  "regionsRevision": 1,
+  "dimension": "minecraft:overworld",
+  "coverage": {
+    "requestedChunks": 2,
+    "loadedChunks": 2,
+    "unloadedChunks": 0,
+    "unloadedDirections": [],
+    "scannedCandidates": 3,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "unverifiedSources": 0,
+    "ordinaryBlocksNote": "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.",
+    "truncated": false,
+    "completeWithinScope": true,
+    "samplingWindow": {
+      "startedAt": "2026-12-24T02:01:00.000Z",
+      "completedAt": "2026-12-24T02:01:00.030Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 1.1,
+      "totalMs": 1.1
+    }
+  },
+  "deviceSummary": [
+    {
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "chest",
+      "category": "storage",
+      "count": 1
+    },
+    {
+      "blockId": "mekanism:metallurgic_infuser",
+      "blockName": "Metallurgic Infuser",
+      "kind": "generic_machine",
+      "category": "machine",
+      "count": 1
+    },
+    {
+      "blockId": "pipez:item_pipe",
+      "blockName": "Item Pipe",
+      "kind": "generic_block",
+      "category": "machine",
+      "count": 1
+    }
+  ],
+  "devices": [
+    {
+      "sourceId": "chest:minecraft:overworld:102,67,-18",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "chest",
+      "category": "storage",
+      "positions": [{ "x": 102, "y": 67, "z": -18 }],
+      "regionIds": ["machine-2f"],
+      "distance": 4.9,
+      "facing": "north",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 27, "occupiedSlots": 1 },
+      "adjacentDevices": [
+        {
+          "position": { "x": 103, "y": 67, "z": -18 },
+          "blockId": "pipez:item_pipe",
+          "blockName": "Item Pipe",
+          "direction": "east",
+          "relation": "verified_connected"
+        }
+      ]
+    },
+    {
+      "sourceId": "pipe:minecraft:overworld:103,67,-18",
+      "blockId": "pipez:item_pipe",
+      "blockName": "Item Pipe",
+      "kind": "generic_block",
+      "category": "machine",
+      "positions": [{ "x": 103, "y": 67, "z": -18 }],
+      "regionIds": ["machine-2f"],
+      "distance": 5.3,
+      "facing": null,
+      "capabilities": ["items"],
+      "adjacentDevices": [
+        {
+          "position": { "x": 102, "y": 67, "z": -18 },
+          "blockId": "minecraft:chest",
+          "blockName": "Chest",
+          "direction": "west",
+          "relation": "verified_connected"
+        },
+        {
+          "position": { "x": 104, "y": 67, "z": -18 },
+          "blockId": "mekanism:metallurgic_infuser",
+          "blockName": "Metallurgic Infuser",
+          "direction": "east",
+          "relation": "verified_connected"
+        }
+      ]
+    },
+    {
+      "sourceId": "machine:minecraft:overworld:104,67,-18",
+      "blockId": "mekanism:metallurgic_infuser",
+      "blockName": "Metallurgic Infuser",
+      "kind": "generic_machine",
+      "category": "machine",
+      "positions": [{ "x": 104, "y": 67, "z": -18 }],
+      "regionIds": ["machine-2f"],
+      "distance": 5.8,
+      "facing": "west",
+      "capabilities": ["items", "fluids", "energy"],
+      "summary": {
+        "totalSlots": 4,
+        "occupiedSlots": 1,
+        "fluidTanks": 1,
+        "energyStored": 12000,
+        "energyCapacity": 40000
+      },
+      "adjacentDevices": [
+        {
+          "position": { "x": 103, "y": 67, "z": -18 },
+          "blockId": "pipez:item_pipe",
+          "blockName": "Item Pipe",
+          "direction": "west",
+          "relation": "verified_connected"
+        },
+        {
+          "position": { "x": 105, "y": 67, "z": -18 },
+          "blockId": "minecraft:smoker",
+          "blockName": "Smoker",
+          "direction": "east",
+          "relation": "position_adjacent"
+        }
+      ]
+    }
+  ],
+  "items": [
+    { "itemId": "minecraft:iron_ingot", "count": 11, "displayName": "铁锭" }
+  ],
+  "sources": [
+    {
+      "sourceId": "chest:minecraft:overworld:102,67,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "chest",
+      "positions": [{ "x": 102, "y": 67, "z": -18 }],
+      "regionIds": ["machine-2f"],
+      "distance": 4.9,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 11, "displayName": "铁锭" }],
+      "totalSlots": 27,
+      "occupiedSlots": 1
+    }
+  ],
+  "machineSources": [
+    {
+      "sourceId": "machine:minecraft:overworld:104,67,-18",
+      "category": "machine",
+      "blockId": "mekanism:metallurgic_infuser",
+      "blockName": "Metallurgic Infuser",
+      "kind": "generic_machine",
+      "positions": [{ "x": 104, "y": 67, "z": -18 }],
+      "regionIds": ["machine-2f"],
+      "distance": 5.8,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 3, "displayName": "铁锭" }],
+      "exclusionReason": "machine_slot_excluded"
+    }
+  ],
+  "proxySources": [],
+  "pagination": {
+    "page": 0,
+    "pageSize": 256,
+    "totalDevices": 3,
+    "totalSources": 1,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": []
+}

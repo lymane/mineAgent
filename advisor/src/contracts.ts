@@ -10,12 +10,15 @@ export type Capability =
   | "recipes.query"
   | "storage.snapshot"
   | "storage.nearby"
+  | "storage.regions"
   | "quests.progress"
   | "world.inspect_block"
   | "world.inspect_area"
   | "world.observe_diff"
   | "ui.jei_bookmark"
-  | "ui.highlight";
+  | "ui.highlight"
+  | "ui.map_overlay"
+  | "ui.map_import";
 
 export type DataSourceKind = "mock" | "aim_mcp" | "native_bridge";
 
@@ -51,6 +54,12 @@ export interface WorldIdentity {
 
 export type WorldPathKey = Pick<WorldIdentity, "instancePath" | "savePath" | "saveFingerprint">;
 
+export interface DimensionBounds {
+  id: string;
+  minY: number;
+  maxY: number;
+}
+
 export interface PackProfile {
   world: WorldIdentity;
   mcVersion: string;
@@ -58,6 +67,7 @@ export interface PackProfile {
   loaderVersion: string;
   mods: ModInfo[];
   capabilities: Capability[];
+  dimensions?: DimensionBounds[];
   coverage: {
     recipes: RecipeCoverage;
     notes?: string[];
@@ -323,6 +333,9 @@ export interface InventoryQueryOptions {
   componentsKey?: string;
   radiusXZ?: number;
   radiusY?: number;
+  regionIds?: string[];
+  regionsRevision?: number;
+  resolvedRegions?: ResolvedRegionTarget[];
   cursor?: string;
   page?: number;
   limit?: number;
@@ -348,9 +361,14 @@ export interface NearbyContainerSource {
   occupiedSlots?: number;
   partial?: boolean;
   crossesBoundary?: boolean;
+  unverified?: boolean;
+  unverifiedReason?: string;
+  regionIds?: string[];
   hasUnverifiedDistinctViews?: boolean;
   exclusionReason?: string;
 }
+
+export type RegionContainerSource = NearbyContainerSource;
 
 export interface NearbyScanBounds {
   dimension: string;
@@ -406,12 +424,65 @@ export interface NearbyInventoryDetails {
   warnings?: string[];
 }
 
+export interface OmittedScopeReason {
+  scope: string;
+  reason: string;
+}
+
+export interface RegionInventoryDetails {
+  regionIds: string[];
+  regionsRevision: number;
+  regions: RegionInspectRegionMeta[];
+  coverage: RegionScanCoverage;
+  sources: RegionContainerSource[];
+  machineSources: RegionContainerSource[];
+  proxySources: RegionContainerSource[];
+  playerItems?: ItemStack[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalSources: number;
+    hasMorePages: boolean;
+  };
+  scanCursor: string | null;
+  hasMoreBatches: boolean;
+  warnings?: string[];
+  samplingWindow: SamplingWindow;
+}
+
+export interface InventoryCoverageSummary {
+  status: "complete" | "partial" | "unreadable";
+  completeWithinScope: boolean;
+  unloadedChunks: number;
+  unloadedDirections: string[];
+  skippedCandidates: number;
+  unverifiedSources: number;
+  omittedScopeReasons: OmittedScopeReason[];
+  missingScopeSummary?: string;
+}
+
+export interface UnresolvedRecipeDetail {
+  itemKey: string;
+  recipeId: string;
+  reason: "unparsed_recipe" | "invalid_output" | "cycle_external";
+  verificationSteps: string[];
+}
+
+export interface BomUncertainty {
+  mode: "exact" | "provisional_partial" | "unknown_inventory" | "unresolved_recipes";
+  isProvisional: boolean;
+  message: string;
+  unresolvedRecipes: UnresolvedRecipeDetail[];
+}
+
 export interface InventorySnapshot {
-  scope: string; // e.g. "player_inventory", "nearby", "base_chests", "ae2_network"
+  scope: string; // e.g. "player_inventory", "nearby", "regions", "base_chests", "ae2_network"
   items: ItemStack[];
   omittedScopes: string[];
+  omittedScopeReasons?: OmittedScopeReason[];
   complete: boolean;
   nearby?: NearbyInventoryDetails;
+  regions?: RegionInventoryDetails;
 }
 
 export interface HighlightInvalidPosition {
@@ -506,6 +577,362 @@ export interface JeiBookmarkResult {
   note?: string;
 }
 
+export type RegionType = "storage" | "production" | "workspace" | "custom";
+
+export interface RegionBoundsCuboid {
+  kind: "cuboid";
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface RegionVertexXZ {
+  x: number;
+  z: number;
+}
+
+export interface RegionBoundsPolygon {
+  kind: "polygon";
+  vertices: RegionVertexXZ[];
+  minY: number;
+  maxY: number;
+  bbox: { minX: number; maxX: number; minZ: number; maxZ: number };
+}
+
+export type RegionGeometry = RegionBoundsCuboid | RegionBoundsPolygon;
+
+export interface RegionRecord {
+  id: string;
+  name: string;
+  type: RegionType;
+  dimension: string;
+  geometry: RegionGeometry;
+  color?: string;
+  notes?: string;
+  source?: {
+    backend: "manual" | "mapfrontiers";
+    externalId?: string;
+    importedAt?: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WaypointRecord {
+  id: string;
+  name: string;
+  dimension: string;
+  position: BlockPos3;
+  color?: string;
+  notes?: string;
+  source?: {
+    backend: "manual" | "player_position" | "crosshair" | "inspected_block" | "journeymap";
+    blockId?: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorldRegionsArchive {
+  schemaVersion: 1;
+  worldId: string;
+  instancePath: string;
+  savePath: string;
+  displayName: string;
+  saveFingerprint?: string;
+  revision: number;
+  updatedAt: string;
+  regions: RegionRecord[];
+  waypoints: WaypointRecord[];
+}
+
+export interface ResolvedRegionTarget {
+  id: string;
+  name: string;
+  type: RegionType;
+  dimension: string;
+  geometry: RegionGeometry;
+  color?: string;
+}
+
+export interface RegionBoundsSummary {
+  dimension: string;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface RegionListItem extends RegionRecord {
+  duplicateNameCount: number;
+  boundsSummary: RegionBoundsSummary;
+}
+
+export interface UnmergedArchiveInfo {
+  worldId: string;
+  displayName: string;
+  instancePath: string;
+  savePath: string;
+  saveFingerprint?: string;
+  revision: number;
+  regionCount: number;
+  waypointCount: number;
+}
+
+export interface RegionListInput {
+  sessionId?: string;
+  kind?: "all" | "regions" | "waypoints";
+  name?: string;
+  type?: string;
+  dimension?: string;
+}
+
+export interface RegionListResult {
+  worldId: string;
+  revision: number;
+  fingerprintMismatch: boolean;
+  regions: RegionListItem[];
+  waypoints: WaypointRecord[];
+  ambiguousNames: string[];
+  unmergedMatchingArchives?: UnmergedArchiveInfo[];
+}
+
+export interface RegionEditInput {
+  sessionId?: string;
+  expectedRevision: number;
+  target: "region" | "waypoint" | "archive";
+  action: "create" | "update" | "delete" | "confirm_fingerprint" | "reset_archive";
+  id?: string;
+  name?: string;
+  type?: string;
+  dimension?: string;
+  shape?: "cuboid" | "polygon";
+  cornerA?: { x: number; y: number; z: number };
+  cornerB?: { x: number; y: number; z: number };
+  vertices?: Array<{ x: number; z: number }>;
+  minY?: number;
+  maxY?: number;
+  color?: string;
+  notes?: string;
+  source?: {
+    backend: "manual" | "mapfrontiers" | "player_position" | "crosshair" | "inspected_block" | "journeymap";
+    externalId?: string;
+    importedAt?: string;
+    blockId?: string;
+  };
+  position?: { x: number; y: number; z: number };
+  fromPlayerPosition?: boolean;
+  fromCrosshair?: boolean;
+  sourceWorldId?: string;
+  confirmFingerprintChange?: boolean;
+  confirmReset?: boolean;
+}
+
+export interface RegionEditResult {
+  revision: number;
+  action: "create" | "update" | "delete" | "confirm_fingerprint" | "reset_archive";
+  target: "region" | "waypoint" | "archive";
+  region?: RegionRecord;
+  waypoint?: WaypointRecord;
+  deletedId?: string;
+  invalidatedScanCursors: true;
+}
+
+export interface MapOverlayDataSourceInput {
+  sessionId?: string;
+  action: "show" | "clear";
+  activeFloorY?: number;
+  regions?: ResolvedRegionTarget[];
+  waypoints?: WaypointRecord[];
+}
+
+export interface MapOverlayResult {
+  ok: boolean;
+  action: "show" | "clear";
+  shownRegions: number;
+  shownWaypoints: number;
+  clearedCount?: number;
+  note?: string;
+}
+
+export interface MapImportFrontiersInput {
+  sessionId?: string;
+  dimension?: string;
+}
+
+export interface ImportedFrontierEntry {
+  sourceFrontierId: string;
+  name: string;
+  dimension: string;
+  color?: string;
+  frontierType: "GLOBAL" | "PERSONAL" | string;
+  shapeType: string;
+  vertices?: Array<{ x: number; z: number }>;
+  chunkCount?: number;
+  importable: boolean;
+  reason?: string;
+}
+
+export interface MapImportFrontiersResult {
+  ok: boolean;
+  dimensionFilter?: string | null;
+  frontiers: ImportedFrontierEntry[];
+}
+
+export interface UiMapOverlayInput {
+  sessionId?: string;
+  action: "show" | "clear" | "import_frontiers";
+  regionIds?: string[];
+  waypointIds?: string[];
+  activeFloorY?: number;
+  includeWaypoints?: boolean;
+  dimension?: string;
+}
+
+export type UiMapOverlayResult = MapOverlayResult | MapImportFrontiersResult;
+
+export interface SamplingWindow {
+  startedAt: string;
+  completedAt: string;
+}
+
+export interface UnverifiedSourceDetail {
+  sourceId: string;
+  position: BlockPos3;
+  blockId?: string;
+  reason: string;
+}
+
+export interface RegionScanCoverage extends NearbyScanCoverage {
+  unverifiedSources: number;
+  unverifiedSourceDetails?: UnverifiedSourceDetail[];
+  ordinaryBlocksNote: string;
+}
+
+export interface DeviceSummaryEntry {
+  blockId: string;
+  blockName?: string;
+  kind: string;
+  category: "storage" | "machine" | "proxy_controller";
+  count: number;
+}
+
+export interface AdjacentDeviceEntry {
+  position: BlockPos3;
+  blockId: string;
+  blockName?: string;
+  direction: string;
+  relation: "position_adjacent" | "verified_connected";
+}
+
+export interface RegionDeviceSummary {
+  totalSlots?: number;
+  occupiedSlots?: number;
+  fluidTanks?: number;
+  energyStored?: number;
+  energyCapacity?: number;
+}
+
+export interface RegionDeviceEntry {
+  sourceId: string;
+  blockId: string;
+  blockName?: string;
+  kind: string;
+  category: "storage" | "machine" | "proxy_controller";
+  positions: BlockPos3[];
+  regionIds: string[];
+  distance: number;
+  facing: string | null;
+  capabilities: Array<"items" | "fluids" | "energy">;
+  summary?: RegionDeviceSummary;
+  adjacentDevices: AdjacentDeviceEntry[];
+  partial?: boolean;
+  crossesBoundary?: boolean;
+  unverified?: boolean;
+  unverifiedReason?: string;
+}
+
+export interface RegionDeviceFilter {
+  blockId?: string;
+  kind?: string;
+  category?: "storage" | "machine" | "proxy_controller";
+}
+
+export interface ScanRegionInput {
+  sessionId?: string;
+  regionsRevision: number;
+  regions: ResolvedRegionTarget[];
+  mode: "devices" | "inventory";
+  deviceFilter?: RegionDeviceFilter;
+  itemId?: string;
+  componentsKey?: string;
+  cursor?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface RegionScanResult {
+  regionsRevision: number;
+  dimension: string;
+  coverage: RegionScanCoverage;
+  deviceSummary?: DeviceSummaryEntry[];
+  devices?: RegionDeviceEntry[];
+  items?: ItemStack[];
+  sources?: RegionContainerSource[];
+  machineSources?: RegionContainerSource[];
+  proxySources?: RegionContainerSource[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalDevices?: number;
+    totalSources?: number;
+    hasMorePages: boolean;
+  };
+  scanCursor: string | null;
+  hasMoreBatches: boolean;
+  warnings?: string[];
+}
+
+export interface RegionInspectInput {
+  sessionId?: string;
+  regionIds: string[];
+  deviceFilter?: RegionDeviceFilter;
+  page?: number;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface RegionInspectRegionMeta {
+  id: string;
+  name: string;
+  type: RegionType;
+  dimension: string;
+}
+
+export interface RegionInspectResult {
+  regionsRevision: number;
+  regions: RegionInspectRegionMeta[];
+  samplingWindow: SamplingWindow;
+  ordinaryBlocksNote: string;
+  deviceSummary: DeviceSummaryEntry[];
+  devices: RegionDeviceEntry[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalDevices: number;
+    hasMorePages: boolean;
+  };
+  coverage: RegionScanCoverage;
+  scanCursor: string | null;
+  hasMoreBatches: boolean;
+  warnings?: string[];
+}
+
 export interface GameDataSource {
   readonly kind: DataSourceKind;
 
@@ -521,6 +948,9 @@ export interface GameDataSource {
   getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>>;
   pushJeiBookmark?(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>>;
   highlightBlocks?(input: HighlightInput): Promise<DataEnvelope<HighlightResult>>;
+  mapOverlay?(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>>;
+  importMapFrontiers?(input: MapImportFrontiersInput): Promise<DataEnvelope<MapImportFrontiersResult>>;
+  scanRegion?(input: ScanRegionInput): Promise<DataEnvelope<RegionScanResult>>;
 }
 
 /** Strict allow-list of read-only MCP tool names exposed by MineAgent. */
@@ -532,13 +962,24 @@ export const READ_ONLY_TOOL_NAMES = [
   "storage_get_inventory",
   "bom_calculate",
   "quest_plan_path",
+  "region_list",
+  "region_inspect",
 ] as const;
 
 export type ReadOnlyToolName = (typeof READ_ONLY_TOOL_NAMES)[number];
 
+/** Local Advisor workspace archive write tools (never mutate Minecraft world/save state). */
+export const LOCAL_ARCHIVE_TOOL_NAMES = ["region_edit"] as const;
+
+export type LocalArchiveToolName = (typeof LOCAL_ARCHIVE_TOOL_NAMES)[number];
+
 /** Optional local client UI tool names (never modify world/save state). */
-export const CLIENT_UI_TOOL_NAMES = ["ui_jei_bookmark", "ui_highlight"] as const;
+export const CLIENT_UI_TOOL_NAMES = [
+  "ui_jei_bookmark",
+  "ui_highlight",
+  "ui_map_overlay",
+] as const;
 
 export type ClientUiToolName = (typeof CLIENT_UI_TOOL_NAMES)[number];
 
-export type ExposedToolName = ReadOnlyToolName | ClientUiToolName;
+export type ExposedToolName = ReadOnlyToolName | LocalArchiveToolName | ClientUiToolName;

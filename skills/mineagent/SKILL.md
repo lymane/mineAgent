@@ -34,6 +34,9 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | 新会话、上下文压缩后身份不清、切档或 `SESSION_EXPIRED` | 立即重调 `pack_get_profile`；`worldId` 变化时立即放下旧世界的目标、坐标与待写内容。 |
 | 「铁板怎么做」「还缺多少铁」等临时询问 | 调用 `recipe_lookup` / `storage_get_inventory` / `bom_calculate`；临时需求与库存快照仅用于本轮，**零主动记忆写入**。 |
 | 「附近哪里有铁锭？帮我标一下最近的箱子」 | 先调 `storage_get_inventory(scope="nearby", itemId=..., includePlayer=true)`，严格将**玩家随身**、**仓储容器**、**机器槽位**、**疑似控制器代理**分列并说明未加载区块方向（`unloadedDirections`）；需定位时调 `ui_highlight`（双箱传两半坐标，默认 15 秒）；若 `ui_highlight` 不可用，改为播报坐标、方向和距离。 |
+| 「划出仓储区/机房」「导入地图圈选」「列出基地分区或路标」 | 调用 `region_list` 核对当前 `revision` 与同名/指纹冲突（`fingerprintMismatch` 禁止自动合并）；用 `region_edit`（必带 `expectedRevision`）创建/改名/删改区域（坐标向下取整含负坐标，长方体或 X-Z 多边形+Y 范围）或路标（支持 `fromPlayerPosition` / `fromCrosshair`）；需要地图联动时调 `ui_map_overlay`（`show`/`clear`/`import_frontiers`，仅清理 `mineagent` 图层），无地图 Mod 时回退坐标输入 + `ui_highlight` 标出角点或路标。 |
+| 「机房有哪些机器？」「帮我标出二楼那台熔炉」 | 先调 `region_list` 确认 `regionIds`（同名先展示维度/高度/坐标供选择），再调 `region_inspect` 取得 `deviceSummary` 与分页 `devices`（区分 `position_adjacent` 与 `verified_connected`），并留意 `ordinaryBlocksNote`（普通方块需用 `world_inspect_block` 点查）；按坐标调 `ui_highlight` 定位或 `region_edit` 保存路标。 |
+| 「用背包和仓储区的铁锭算，做 8 个漏斗还差多少？」 | 先调 `region_list` 取 `regionIds`，再调 `storage_get_inventory` 或 `bom_calculate`（设 `scope`/`inventoryScope="regions"`、`regionIds` 与按需 `includePlayer: true`）；按 `inventoryCoverage` 与 `uncertainty`（`exact` / `provisional_partial` / `unknown_inventory` / `unresolved_recipes`）和 `omittedScopeReasons` 完整表达确定性与缺失范围。 |
 | 「我对着的熔炉怎么停了？」「看看这个箱子」「身上装备耐久够吗？」 | 调用 `world_inspect_block`（准星点查或指定坐标）与 `world_get_player_context`（含 `equipment` 与 `lookingAt.face`/`dimension`）；**不得仅凭一次静止快照断定整条产线故障**，空目标/未加载/已拆除/已跳过需如实提示。 |
 | 「这里以后是主基地」 | 先调 `world_get_player_context` 取维度和坐标，连同用途、来源与确认时间写入档案；若坐标不可得则保留玩家原模糊描述，不编造坐标。 |
 | 明确建成、拆除、完成、取消、暂缓、改变计划或解决问题 | 更新对应条目并保留变更原因；同轮多项变更按宿主能力合并提交，保持每条事实可单独更正的粒度。 |
@@ -59,18 +62,20 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 ## 领域参考（按分支按需加载）
 
 - **记忆管理与世界档案**：选定 4 级记忆方式、读写 `.mineagent/worlds/<worldId>/WORLD.md`、Hindsight `mineagent-<worldId>` 分库、纠错/恢复与跨档复用边界 → 读取 [`references/memory.md`](references/memory.md)。
-- **配方与 BOM 算料**：配方分页与版本绑定、库存覆盖（`omittedScopes`）、`makeItemKey`、单次 `preferredRecipes`、8 种 `fallbackReason` 与持久偏好/`dataRevision` 重载失效处理 → 读取 [`references/crafting.md`](references/crafting.md)。
-- **任务与路线规划**：`quest_plan_path` 过滤、`all`/`any` 分支推荐、Java long 字符串 ID 保真、无任务 Mod 或 `nodes: []` 起步降级 → 读取 [`references/planning.md`](references/planning.md)。
-- **机器与产线排障**：核对当前能力边界（含 `world.inspect_block`、`player.equipment`）、`world_inspect_block` 单方块与装备解读、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
+- **配方、区域库存与 BOM 算料**：配方分页与版本绑定、库存覆盖（`scope="nearby"|"regions"`、`includePlayer`、`omittedScopeReasons`）、`makeItemKey`、单次/持久 `preferredRecipes` 与 M9.3 不确定性表达（`provisional_partial` / `unknown_inventory` / `unresolved_recipes`） → 读取 [`references/crafting.md`](references/crafting.md)。
+- **任务、分区与地图联动规划**：`quest_plan_path` 过滤、`all`/`any` 分支、Java long 字符串 ID 保真、无任务降级，以及 `region_list`/`region_edit`/`ui_map_overlay`（含 `ui_highlight` 无地图降级与指纹冲突隔离） → 读取 [`references/planning.md`](references/planning.md)。
+- **机器、区域设备与产线排障**：核对当前能力边界（含 `world.inspect_block`、`world.inspect_area`、`player.equipment`）、单方块与 `region_inspect`（`position_adjacent` vs `verified_connected`）、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
 
 ## 统一错误码应对
 
 | 错误码 | 含义 | Agent 应对动作 |
 | --- | --- | --- |
-| `SESSION_EXPIRED` | `sessionId` 或 `dataRevision` 已过期（重启、切档或 `/reload`） | 重新调用 `pack_get_profile`；若 `worldId` 改变则清空旧世界上下文并重读对应档案；若仅 `dataRevision` 递增则用新版本重查配方与算料。 |
+| `SESSION_EXPIRED` | `sessionId`、`dataRevision` 或区域扫描游标已过期（重启、切档、`/reload`、切维度或 `region_edit` 后游标失效） | 重新调用 `pack_get_profile`；若 `worldId` 改变则清空旧世界上下文并重读对应档案；若仅 `dataRevision` 递增或区域被编辑则用新版本重查配方、区域与算料。 |
 | `NOT_SINGLEPLAYER` | 当前世界已开放局域网或非单机私密会话 | 立即停止后续游戏查询，如实告知玩家游戏数据工具仅在私密单机模式下可用；保留纯记忆问答或待关闭局域网后重连。 |
-| `CAPABILITY_UNAVAILABLE` | 当前整合包/桥接未提供该查询能力 | 如实说明缺失的能力（例如无任务 Mod 或缺少区域巡检能力），改用可用替代工具或玩家手动确认。 |
+| `CAPABILITY_UNAVAILABLE` | 当前整合包/桥接未提供该查询能力 | 如实说明缺失的能力（例如无任务 Mod、缺少区域扫描或未安装地图 Mod 无法 `ui_map_overlay`），改用可用替代工具（如 `ui_highlight` 标角点/路标）或玩家手动确认。 |
 | `BRIDGE_OFFLINE` | 游戏内桥接尚未就绪或已断开 | 告知玩家游戏连接离线，暂仅基于已有世界档案与当前对话辅助，待重连后重新调用 `pack_get_profile`。 |
 | `TIMEOUT` | 游戏查询或外部服务超时 | 提示本次查询超时并重试或缩窄范围；若发生在记忆写入时，先读取核对原档案后再决定是否补写。 |
-| `NOT_FOUND` | 目标任务/资源/数据不存在（例如未知 `targetQuestId` 或无任务数据） | 核对 ID 字符串（保持 Java long 原始字符串）或退回通用规划流程，不凭空编造目标。 |
-| `INVALID_ARGUMENT` | 参数格式或约束不合法（如空字符串、负数、非法 `preferredRecipes`） | 依据报错修正入参类型与取值后重新调用。 |
+| `NOT_FOUND` | 目标任务/区域/路标/准星目标不存在 | 核对 ID 字符串（任务保持 Java long 原始字符串，区域/路标先调 `region_list` 确认）或退回通用规划流程，不凭空编造目标。 |
+| `CONFLICT` | `region_edit` `expectedRevision` 冲突、扫描期间区域版本变更，或 `saveFingerprint` / `worldId` 不匹配 | 重调 `region_list` 获取最新 `revision` 或 `unmergedMatchingArchives`；遇到 `save_fingerprint_mismatch` 严禁按同名自动合并，须由玩家明确确认 `confirm_fingerprint` 或 `reset_archive`。 |
+| `CORRUPT_DATA` | 存档区 `regions.json` 损坏或不符合 schema | 告知玩家原文件已原样保留及路径（`details.filePath`），切勿自动覆写，待人工修复或玩家确认后执行 `reset_archive`。 |
+| `INVALID_ARGUMENT` | 参数格式或约束不合法（如空字符串、负数、自交/零面积/跨维度/越界区域、`scope!="regions"` 时传 `regionIds` 等） | 依据报错修正入参类型与取值后重新调用。 |

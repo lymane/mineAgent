@@ -3,7 +3,8 @@
 param(
     [string]$Libraries = 'E:\minecraft\异界生活幻想v1.33\.minecraft\libraries',
     [string]$ModLibs = 'E:\minecraft\异界生活幻想v1.33\.minecraft\versions\All the Mods 10：To the Sky   ATM10SKY\mods',
-    [string]$InstallTo = ''
+    [string]$InstallTo = '',
+    [switch]$SkipMissingMapMods
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,12 +93,59 @@ foreach ($pattern in @('ftb-quests-*.jar', 'ftb-library-*.jar', 'ftb-teams-*.jar
     $classpathJars += $hit.FullName
 }
 
+$depJars = Join-Path $out 'dep-jars'
+if (Test-Path $depJars) { Remove-Item $depJars -Recurse -Force }
+New-Item -ItemType Directory -Path $depJars -Force | Out-Null
+
+$hasJourneyMapJar = $false
+$jmJar = Get-ChildItem $ModLibs -Filter 'journeymap-neoforge-*.jar' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if (-not $jmJar) {
+    $jmJar = Get-ChildItem $ModLibs -Filter 'journeymap-*.jar' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+}
+if ($jmJar) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($jmJar.FullName)
+    try {
+        $apiEntry = $zip.Entries | Where-Object { $_.FullName -like 'META-INF/jarjar/journeymap-api-*.jar' } | Select-Object -First 1
+        if (-not $apiEntry) {
+            throw "Embedded META-INF/jarjar/journeymap-api-*.jar not found inside '$($jmJar.FullName)'."
+        }
+        $extractedApiPath = Join-Path $depJars $apiEntry.Name
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($apiEntry, $extractedApiPath, $true)
+        $classpathJars += $extractedApiPath
+        $hasJourneyMapJar = $true
+        Write-Host "Extracted JourneyMap API: $($apiEntry.Name)" -ForegroundColor DarkGray
+    } finally {
+        $zip.Dispose()
+    }
+} elseif ($SkipMissingMapMods) {
+    Write-Host "Skipping JourneyMap adapter compilation (-SkipMissingMapMods: journeymap jar not found in '$ModLibs')" -ForegroundColor Yellow
+} else {
+    throw "Optional integration jar 'journeymap-neoforge-*.jar' not found in '$ModLibs'. Pass -ModLibs <instance/mods> or -SkipMissingMapMods."
+}
+
+$hasMapFrontiersJar = $false
+$mfJar = Get-ChildItem $ModLibs -Filter 'MapFrontiers-*.jar' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if ($mfJar) {
+    $classpathJars += $mfJar.FullName
+    $hasMapFrontiersJar = $true
+} elseif ($SkipMissingMapMods) {
+    Write-Host "Skipping MapFrontiers adapter compilation (-SkipMissingMapMods: MapFrontiers jar not found in '$ModLibs')" -ForegroundColor Yellow
+} else {
+    throw "Optional integration jar 'MapFrontiers-*.jar' not found in '$ModLibs'. Pass -ModLibs <instance/mods> or -SkipMissingMapMods."
+}
+
 $cp = ($classpathJars -join ';')
 
 if (Test-Path $classes) { Remove-Item $classes -Recurse -Force }
 New-Item -ItemType Directory -Path $classes -Force | Out-Null
 
-$sources = Get-ChildItem (Join-Path $root 'src\main\java') -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
+$sources = Get-ChildItem (Join-Path $root 'src\main\java') -Recurse -Filter '*.java' | Where-Object {
+    $norm = $_.FullName.Replace('\', '/')
+    if (-not $hasJourneyMapJar -and $norm -match '/dev/mineagent/bridge/map/journeymap/') { return $false }
+    if (-not $hasMapFrontiersJar -and $norm -match '/dev/mineagent/bridge/map/mapfrontiers/') { return $false }
+    return $true
+} | ForEach-Object { $_.FullName }
 Write-Host "Compiling $($sources.Count) Java source files..." -ForegroundColor Cyan
 
 & "$jdk\bin\javac.exe" -proc:none -encoding UTF-8 --release 21 -Xlint:none -nowarn -d $classes -cp $cp $sources

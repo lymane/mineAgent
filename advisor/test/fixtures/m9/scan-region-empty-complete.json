@@ -1,0 +1,54 @@
+{
+  "regionsRevision": 1,
+  "dimension": "minecraft:overworld",
+  "coverage": {
+    "requestedChunks": 2,
+    "loadedChunks": 2,
+    "unloadedChunks": 0,
+    "unloadedDirections": [],
+    "scannedCandidates": 1,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "unverifiedSources": 0,
+    "ordinaryBlocksNote": "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.",
+    "truncated": false,
+    "completeWithinScope": true,
+    "samplingWindow": {
+      "startedAt": "2026-12-24T02:11:00.000Z",
+      "completedAt": "2026-12-24T02:11:00.012Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 0.4,
+      "totalMs": 0.4
+    }
+  },
+  "items": [],
+  "sources": [
+    {
+      "sourceId": "chest:minecraft:overworld:20,64,20",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "chest",
+      "positions": [{ "x": 20, "y": 64, "z": 20 }],
+      "regionIds": ["empty-complete"],
+      "distance": 29.1,
+      "direction": "south",
+      "items": [],
+      "totalSlots": 27,
+      "occupiedSlots": 0
+    }
+  ],
+  "machineSources": [],
+  "proxySources": [],
+  "pagination": {
+    "page": 0,
+    "pageSize": 256,
+    "totalSources": 1,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": []
+}

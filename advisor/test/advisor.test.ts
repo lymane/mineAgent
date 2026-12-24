@@ -1,18 +1,40 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
 import { AdvisorService, type BomToolInput } from "../src/advisor-service.js";
-import { READ_ONLY_TOOL_NAMES, type GameDataSource } from "../src/contracts.js";
+import { AimMcpDataSource } from "../src/aim-mcp-data-source.js";
+import {
+  LOCAL_ARCHIVE_TOOL_NAMES,
+  READ_ONLY_TOOL_NAMES,
+  type GameDataSource,
+} from "../src/contracts.js";
 import { AdvisorError } from "../src/errors.js";
 import { MockDataSource } from "../src/mock-data-source.js";
 import { RecipePreferenceStore } from "../src/workspace.js";
+
+const advisorTestTempDirs: string[] = [];
+function makeTempWorkspaceDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "mineagent-advisor-test-"));
+  advisorTestTempDirs.push(dir);
+  return dir;
+}
+
+after(() => {
+  for (const dir of advisorTestTempDirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe("AdvisorService", () => {
   it("enforces the 6-tool read-only allow-list and removes old ledger methods", () => {
     const source = new MockDataSource("default");
     const service = new AdvisorService(source);
 
-    assert.equal(READ_ONLY_TOOL_NAMES.length, 7);
-    for (const tool of READ_ONLY_TOOL_NAMES) {
+    assert.equal(READ_ONLY_TOOL_NAMES.length, 9);
+    assert.equal(LOCAL_ARCHIVE_TOOL_NAMES.length, 1);
+    for (const tool of [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]) {
       assert.equal(service.isToolAllowed(tool), true);
       assert.doesNotThrow(() => service.assertToolAllowed(tool));
     }
@@ -624,5 +646,542 @@ describe("AdvisorService", () => {
     assert.equal(afterSel?.adoptedRecipeId, "pack:iron_gear_basic");
     assert.equal(afterReload.data.bom.steps[0]?.recipeId, "pack:iron_gear_basic");
     assert.equal(afterReload.data.bom.steps[0]?.batches, 2);
+  });
+
+  it("M8: regionInspect enforces validation, separates 1F/2F floors, deduplicates overlapping regions, and classifies adjacency & boundary flags", async () => {
+    const workspaceDir = makeTempWorkspaceDir();
+    const mock = new MockDataSource("default");
+    const service = new AdvisorService(mock, undefined, { workspaceDir });
+
+    // Create 1F (Y=56..65), overlap-1F, 2F (Y=66..75), nether region, and cross-boundary/unloaded regions
+    await service.regionEdit({
+      expectedRevision: 0,
+      target: "region",
+      action: "create",
+      id: "warehouse-1f",
+      name: "仓储区",
+      type: "storage",
+      dimension: "minecraft:overworld",
+      shape: "polygon",
+      vertices: [
+        { x: 96, z: -24 },
+        { x: 112, z: -24 },
+        { x: 112, z: -8 },
+        { x: 96, z: -8 },
+      ],
+      minY: 56,
+      maxY: 65,
+    });
+    await service.regionEdit({
+      expectedRevision: 1,
+      target: "region",
+      action: "create",
+      id: "overlap-1f",
+      name: "重叠测试区",
+      type: "workspace",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 100, y: 58, z: -20 },
+      cornerB: { x: 106, y: 65, z: -14 },
+    });
+    await service.regionEdit({
+      expectedRevision: 2,
+      target: "region",
+      action: "create",
+      id: "machine-2f",
+      name: "机房",
+      type: "production",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 96, y: 66, z: -24 },
+      cornerB: { x: 112, y: 75, z: -8 },
+    });
+    await service.regionEdit({
+      expectedRevision: 3,
+      target: "region",
+      action: "create",
+      id: "nether-hub",
+      name: "下界枢纽",
+      type: "custom",
+      dimension: "minecraft:the_nether",
+      shape: "cuboid",
+      cornerA: { x: 0, y: 60, z: 0 },
+      cornerB: { x: 8, y: 70, z: 8 },
+    });
+    await service.regionEdit({
+      expectedRevision: 4,
+      target: "region",
+      action: "create",
+      id: "half-chest-only",
+      name: "半箱边界区",
+      type: "storage",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 96, y: 60, z: -24 },
+      cornerB: { x: 101, y: 65, z: -16 },
+    });
+    await service.regionEdit({
+      expectedRevision: 5,
+      target: "region",
+      action: "create",
+      id: "unloaded-partner-zone",
+      name: "未加载半区",
+      type: "storage",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 126, y: 60, z: -20 },
+      cornerB: { x: 127, y: 66, z: -16 },
+    });
+
+    // 1. Validation rejections
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: [] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["   "] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["warehouse-1f"], page: -1 }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["warehouse-1f"], limit: 101 }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["missing-id"] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "NOT_FOUND"
+    );
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["warehouse-1f", "nether-hub"] }),
+      (err: unknown) =>
+        err instanceof AdvisorError &&
+        err.code === "INVALID_ARGUMENT" &&
+        err.details?.reason === "cross_dimension_regions"
+    );
+
+    // 2. 1F scan includes double_chest, hopper, barrel, proxy_controller — never 2F chest/furnace
+    const scan1f = await service.regionInspect({ regionIds: ["warehouse-1f"] });
+    assert.equal(scan1f.data.regionsRevision, 6);
+    assert.ok(scan1f.data.ordinaryBlocksNote.includes("world_inspect_block"));
+    assert.ok(scan1f.data.samplingWindow.startedAt && scan1f.data.samplingWindow.completedAt);
+    const ids1f = new Set(scan1f.data.devices.map((d) => d.sourceId));
+    assert.equal(ids1f.has("double_chest:minecraft:overworld:101,64,-18|102,64,-18"), true);
+    assert.equal(ids1f.has("barrel:minecraft:overworld:104,64,-18"), true);
+    assert.equal(ids1f.has("chest:minecraft:overworld:102,67,-18"), false);
+    assert.equal(ids1f.has("furnace:minecraft:overworld:104,67,-18"), false);
+
+    // Adjacency classification: hopper (103,64,-18) -> barrel (104,64,-18) is verified_connected,
+    // while hopper <-> double_chest (102,64,-18) is position_adjacent
+    const hopper = scan1f.data.devices.find((d) => d.kind === "hopper");
+    assert.ok(hopper);
+    assert.equal(
+      hopper.adjacentDevices.find((a) => a.blockId === "minecraft:barrel")?.relation,
+      "verified_connected"
+    );
+    assert.equal(
+      hopper.adjacentDevices.find((a) => a.blockId === "minecraft:chest")?.relation,
+      "position_adjacent"
+    );
+
+    // 3. Overlapping regions (warehouse-1f + overlap-1f) deduplicate devices and merge regionIds
+    const scanOverlap = await service.regionInspect({
+      regionIds: ["warehouse-1f", "overlap-1f"],
+    });
+    assert.equal(scanOverlap.data.pagination.totalDevices, scan1f.data.pagination.totalDevices);
+    const overlapChest = scanOverlap.data.devices.find(
+      (d) => d.sourceId === "double_chest:minecraft:overworld:101,64,-18|102,64,-18"
+    );
+    assert.deepEqual(overlapChest?.regionIds, ["warehouse-1f", "overlap-1f"]);
+
+    // 4. 2F scan with deviceFilter + pagination
+    const scan2f = await service.regionInspect({
+      regionIds: ["machine-2f"],
+      deviceFilter: { category: "machine" },
+    });
+    assert.equal(scan2f.data.pagination.totalDevices, 2);
+    assert.equal(scan2f.data.devices.every((d) => d.category === "machine"), true);
+
+    // 5. Cross-boundary double chest (only left half in half-chest-only)
+    const crossScan = await service.regionInspect({ regionIds: ["half-chest-only"] });
+    const crossChest = crossScan.data.devices.find((d) => d.kind === "double_chest");
+    assert.ok(crossChest);
+    assert.equal(crossChest.crossesBoundary, true);
+    assert.equal(crossChest.positions.length, 2);
+
+    // 6. Unloaded partner double chest -> unverified=true, coverage.unverifiedSources=1
+    const unverifiedScan = await service.regionInspect({ regionIds: ["unloaded-partner-zone"] });
+    const unverifiedChest = unverifiedScan.data.devices.find((d) => d.kind === "double_chest");
+    assert.ok(unverifiedChest);
+    assert.equal(unverifiedChest.crossesBoundary, true);
+    assert.equal(unverifiedChest.unverified, true);
+    assert.equal(unverifiedChest.unverifiedReason, "partner_chunk_unloaded");
+    assert.equal(unverifiedScan.data.coverage.unverifiedSources, 1);
+    assert.equal(unverifiedScan.data.coverage.completeWithinScope, false);
+
+    // 7. Cursor invalidation on huge multi-batch scan when region_edit / reloadData / restartWorld / openToLan occurs
+    await service.regionEdit({
+      expectedRevision: 6,
+      target: "region",
+      action: "create",
+      id: "huge-region",
+      name: "超大区域",
+      type: "custom",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 0, y: 60, z: -32 },
+      cornerB: { x: 160, y: 70, z: 160 },
+    });
+    const batch1 = await service.regionInspect({ regionIds: ["huge-region"] });
+    assert.equal(batch1.data.hasMoreBatches, true);
+    assert.ok(batch1.data.scanCursor);
+
+    // Mutate region archive -> revision bumps -> cursor invalidated
+    await service.regionEdit({
+      expectedRevision: 7,
+      target: "waypoint",
+      action: "create",
+      name: "TriggerInvalidation",
+      dimension: "minecraft:overworld",
+      position: { x: 10, y: 64, z: 10 },
+    });
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["huge-region"], cursor: batch1.data.scanCursor! }),
+      (err: unknown) =>
+        err instanceof AdvisorError && (err.code === "SESSION_EXPIRED" || err.code === "CONFLICT")
+    );
+
+    const batchFresh = await service.regionInspect({ regionIds: ["huge-region"] });
+    mock.reloadData();
+    await assert.rejects(
+      () =>
+        service.regionInspect({
+          regionIds: ["huge-region"],
+          cursor: batchFresh.data.scanCursor!,
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "SESSION_EXPIRED"
+    );
+
+    const batchFresh2 = await service.regionInspect({ regionIds: ["huge-region"] });
+    mock.restartWorld();
+    await assert.rejects(
+      () =>
+        service.regionInspect({
+          regionIds: ["huge-region"],
+          cursor: batchFresh2.data.scanCursor!,
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "SESSION_EXPIRED"
+    );
+
+    mock.setOpenToLan(true);
+    await assert.rejects(
+      () => service.regionInspect({ regionIds: ["huge-region"] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "NOT_SINGLEPLAYER"
+    );
+  });
+
+  it("M8: AimMcpDataSource.scanRegion drains batches, preserves explicit-cursor deviceSummary, maps Bridge errors, and degrades on legacy Bridge", async () => {
+    const workspaceDir = makeTempWorkspaceDir();
+    const statusJson = {
+      dist: "client",
+      running: true,
+      version: "1.21.1",
+      playerCount: 1,
+      openToLan: false,
+      dataRevision: 1,
+      world: "minecraft:overworld",
+      worldSessionId: "m8-bridge-sid",
+      saveFolder: "SaveA",
+      players: [{ name: "Player", uuid: "u1", dim: "minecraft:overworld", x: 100, y: 64, z: -18 }],
+      bridge: { id: "mineagent", name: "mineagent-bridge", mod: "0.4.0", port: 38122, dist: "client" },
+    };
+    const knowledgeJson = {
+      minecraft: "1.21.1",
+      bridgeVersion: "0.4.0",
+      mods: [{ id: "neoforge", version: "21.1.265" }],
+    };
+
+    const devices = Array.from({ length: 25 }, (_, i) => ({
+      sourceId: `chest:minecraft:overworld:${100 + i},64,-18`,
+      blockId: "minecraft:chest",
+      blockName: "Chest",
+      kind: "chest",
+      category: "storage" as const,
+      positions: [{ x: 100 + i, y: 64, z: -18 }],
+      regionIds: i < 15 ? ["r1"] : ["r2"],
+      distance: 1 + i,
+      facing: "north",
+      capabilities: ["items" as const],
+      adjacentDevices: [],
+    }));
+    const fullSummary = [{ blockId: "minecraft:chest", blockName: "Chest", kind: "chest", category: "storage" as const, count: 25 }];
+
+    // 1. Legacy v0.3 Bridge without mc_scan_region omits world.inspect_area & storage.regions and throws CAPABILITY_UNAVAILABLE
+    const legacySource = new AimMcpDataSource({
+      bridgeMode: "bridge",
+      url: "http://127.0.0.1:38122/mcp",
+      token: "tok",
+      instancePath: "C:\\nonexistent-m8-legacy",
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string; params?: { name?: string } };
+        if (body.method === "initialize") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "mineagent-bridge" } } }), { status: 200, headers: { "mcp-session-id": "s1" } });
+        }
+        if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+        if (body.method === "tools/list") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "mc_status" }, { name: "mc_knowledge" }, { name: "mc_inventory" }] } }), { status: 200 });
+        }
+        const name = body.params?.name;
+        const text = name === "mc_status" ? JSON.stringify(statusJson) : JSON.stringify(knowledgeJson);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } }), { status: 200 });
+      },
+    });
+    const legacySvc = new AdvisorService(legacySource, undefined, { workspaceDir });
+    const legacyProfile = await legacySvc.packGetProfile();
+    assert.equal(legacyProfile.data.capabilities.includes("world.inspect_area"), false);
+    assert.equal(legacyProfile.data.capabilities.includes("storage.regions"), false);
+    await legacySvc.regionEdit({
+      expectedRevision: 0,
+      target: "region",
+      action: "create",
+      id: "r1",
+      name: "R1",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 96, y: 56, z: -24 },
+      cornerB: { x: 130, y: 75, z: -8 },
+    });
+    await assert.rejects(
+      () => legacySvc.regionInspect({ regionIds: ["r1"] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE"
+    );
+
+    // 2. Full v0.4 Bridge: multi-batch draining, defensive inner paging, cross-batch dedup, explicit cursor parity, and error mapping
+    const seenArgs: Array<Record<string, unknown>> = [];
+    let forceCursorError: string | null = null;
+    const bridgeSource = new AimMcpDataSource({
+      bridgeMode: "bridge",
+      url: "http://127.0.0.1:38122/mcp",
+      token: "tok",
+      instancePath: "C:\\nonexistent-m8-bridge",
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method?: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (body.method === "initialize") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "mineagent-bridge" } } }), { status: 200, headers: { "mcp-session-id": "s2" } });
+        }
+        if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+        if (body.method === "tools/list") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { tools: [{ name: "mc_status" }, { name: "mc_knowledge" }, { name: "mc_inventory" }, { name: "mc_scan_region" }] },
+            }),
+            { status: 200 }
+          );
+        }
+        const name = body.params?.name;
+        const args = body.params?.arguments ?? {};
+        if (name === "mc_status") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(statusJson) }] } }), { status: 200 });
+        }
+        if (name === "mc_knowledge") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify(knowledgeJson) }] } }), { status: 200 });
+        }
+        if (name === "mc_scan_region") {
+          seenArgs.push(args);
+          if (forceCursorError) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { isError: true, content: [{ type: "text", text: forceCursorError }] },
+              }),
+              { status: 200 }
+            );
+          }
+          const reqCursor = args.cursor as string | undefined;
+          const reqPage = Number(args.page ?? 0);
+          const reqLimit = Number(args.limit ?? 20);
+          if (reqCursor === "explicit_cursor_token") {
+            const slice = devices.slice(reqPage * reqLimit, (reqPage + 1) * reqLimit);
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        regionsRevision: args.regionsRevision,
+                        dimension: "minecraft:overworld",
+                        coverage: {
+                          requestedChunks: 4,
+                          loadedChunks: 4,
+                          unloadedChunks: 0,
+                          unloadedDirections: [],
+                          scannedCandidates: 25,
+                          skippedCandidates: 0,
+                          unverifiedSources: 0,
+                          ordinaryBlocksNote: "Chunk block-entity scan covers block entities only.",
+                          truncated: false,
+                          completeWithinScope: true,
+                          samplingWindow: { startedAt: "2026-12-24T01:00:00Z", completedAt: "2026-12-24T01:00:01Z" },
+                        },
+                        deviceSummary: fullSummary,
+                        devices: slice,
+                        pagination: { page: reqPage, pageSize: reqLimit, totalDevices: 25, hasMorePages: (reqPage + 1) * reqLimit < 25 },
+                        scanCursor: null,
+                        hasMoreBatches: false,
+                      }),
+                    },
+                  ],
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          // Omitted cursor: batch 1 (2 inner pages) + batch 2 (with overlapping device[14] to verify dedup & regionId merge)
+          if (!reqCursor) {
+            const cap = 10;
+            const batch1Devices = devices.slice(0, 15);
+            const slice = batch1Devices.slice(reqPage * cap, (reqPage + 1) * cap);
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        regionsRevision: args.regionsRevision,
+                        dimension: "minecraft:overworld",
+                        coverage: {
+                          requestedChunks: 3,
+                          loadedChunks: 3,
+                          unloadedChunks: 0,
+                          unloadedDirections: [],
+                          scannedCandidates: 15,
+                          skippedCandidates: 0,
+                          unverifiedSources: 0,
+                          ordinaryBlocksNote: "Chunk block-entity scan covers block entities only.",
+                          truncated: true,
+                          completeWithinScope: false,
+                          samplingWindow: { startedAt: "2026-12-24T01:00:00Z", completedAt: "2026-12-24T01:00:01Z" },
+                        },
+                        deviceSummary: [{ blockId: "minecraft:chest", kind: "chest", category: "storage", count: 15 }],
+                        devices: slice,
+                        pagination: { page: reqPage, pageSize: cap, totalDevices: 15, hasMorePages: (reqPage + 1) * cap < 15 },
+                        scanCursor: "b2",
+                        hasMoreBatches: true,
+                      }),
+                    },
+                  ],
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          // Batch 2 includes device[14] with regionIds: ["r2"] as well as devices[15..24]
+          const dupDev14 = { ...devices[14]!, regionIds: ["r2"] };
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      regionsRevision: args.regionsRevision,
+                      dimension: "minecraft:overworld",
+                      coverage: {
+                        requestedChunks: 2,
+                        loadedChunks: 2,
+                        unloadedChunks: 0,
+                        unloadedDirections: [],
+                        scannedCandidates: 11,
+                        skippedCandidates: 0,
+                        unverifiedSources: 0,
+                        ordinaryBlocksNote: "Chunk block-entity scan covers block entities only.",
+                        truncated: false,
+                        completeWithinScope: true,
+                        samplingWindow: { startedAt: "2026-12-24T01:00:01Z", completedAt: "2026-12-24T01:00:02Z" },
+                      },
+                      deviceSummary: [{ blockId: "minecraft:chest", kind: "chest", category: "storage", count: 11 }],
+                      devices: [dupDev14, ...devices.slice(15)],
+                      pagination: { page: 0, pageSize: 256, totalDevices: 11, hasMorePages: false },
+                      scanCursor: null,
+                      hasMoreBatches: false,
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const bridgeSvc = new AdvisorService(bridgeSource, undefined, { workspaceDir });
+    const bridgeProfile = await bridgeSvc.packGetProfile();
+    assert.equal(bridgeProfile.data.capabilities.includes("world.inspect_area"), true);
+    assert.equal(bridgeProfile.data.capabilities.includes("storage.regions"), true);
+
+    await bridgeSvc.regionEdit({
+      expectedRevision: 0,
+      target: "region",
+      action: "create",
+      id: "r1",
+      name: "R1",
+      dimension: "minecraft:overworld",
+      shape: "cuboid",
+      cornerA: { x: 96, y: 56, z: -24 },
+      cornerB: { x: 130, y: 75, z: -8 },
+    });
+
+    // Drained scan: requests limit=256, counts chunks once per batch (3+2=5, not 3+3+2=8), dedups device[14] & merges regionIds, returns page 1
+    const drained = await bridgeSvc.regionInspect({ regionIds: ["r1"], page: 1, limit: 10 });
+    assert.equal(seenArgs[0]?.limit, 256);
+    assert.equal(drained.data.coverage.requestedChunks, 5);
+    assert.equal(drained.data.deviceSummary[0]?.count, 25);
+    assert.equal(drained.data.pagination.totalDevices, 25);
+    assert.equal(drained.data.devices.length, 10);
+    assert.deepEqual(drained.data.devices[4]?.regionIds, ["r1", "r2"]);
+
+    // Explicit cursor (M6-R1a parity): preserves full-batch deviceSummary (25) even on final 5-item slice
+    const explicit = await bridgeSvc.regionInspect({
+      regionIds: ["r1"],
+      cursor: "explicit_cursor_token",
+      page: 2,
+      limit: 10,
+    });
+    assert.equal(explicit.data.devices.length, 5);
+    assert.equal(explicit.data.deviceSummary[0]?.count, 25);
+    assert.equal(explicit.data.pagination.totalDevices, 25);
+    assert.equal(explicit.data.pagination.hasMorePages, false);
+
+    // Mapped errors from Bridge
+    forceCursorError = "scan cursor invalidated by region edit";
+    await assert.rejects(
+      () => bridgeSvc.regionInspect({ regionIds: ["r1"], cursor: "stale" }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "SESSION_EXPIRED"
+    );
+
+    forceCursorError = "region revision mismatch";
+    await assert.rejects(
+      () => bridgeSvc.regionInspect({ regionIds: ["r1"] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "CONFLICT"
+    );
   });
 });

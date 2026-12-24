@@ -8,6 +8,8 @@ import type {
   Capability,
   DataEnvelope,
   DataSourceKind,
+  DeviceSummaryEntry,
+  DimensionBounds,
   EquipmentSlotName,
   GameDataSource,
   HighlightInput,
@@ -18,9 +20,14 @@ import type {
   JeiBookmarkInput,
   JeiBookmarkResult,
   KnownInventoryScope,
+  MapImportFrontiersInput,
+  MapImportFrontiersResult,
+  MapOverlayDataSourceInput,
+  MapOverlayResult,
   ModInfo,
   NearbyContainerSource,
   NearbyInventoryDetails,
+  OmittedScopeReason,
   PackProfile,
   PlayerContext,
   PlayerEquipmentSnapshot,
@@ -30,6 +37,12 @@ import type {
   RecipeQueryInput,
   RecipeQueryResult,
   RecipeRecord,
+  RegionDeviceEntry,
+  RegionInspectRegionMeta,
+  RegionInventoryDetails,
+  RegionScanResult,
+  ScanRegionInput,
+  UnverifiedSourceDetail,
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
@@ -46,6 +59,8 @@ export const AIM_READ_ONLY_TOOLS = new Set<string>([
   "mc_inspect_block",
   "mc_equipment",
   "mc_scan_nearby",
+  "mc_scan_region",
+  "mc_map_import_frontiers",
 ]);
 
 const EQUIPMENT_SLOTS: readonly EquipmentSlotName[] = [
@@ -81,6 +96,7 @@ function buildUnavailableEquipment(
 export const AIM_CLIENT_UI_TOOLS = new Set<string>([
   "mc_jei_bookmark",
   "mc_highlight",
+  "mc_map_overlay",
 ]);
 
 export type BridgeMode = "auto" | "bridge" | "aim";
@@ -153,6 +169,12 @@ interface AimStatusPayload {
     allowCommands?: boolean;
     allowWrite?: boolean;
     allowJeiBookmarks?: boolean;
+    map?: {
+      journeymapInstalled?: boolean;
+      journeymapReady?: boolean;
+      mapfrontiersInstalled?: boolean;
+      mapfrontiersReady?: boolean;
+    };
   };
 }
 
@@ -160,6 +182,7 @@ interface AimKnowledgePayload {
   minecraft?: string;
   bridgeVersion?: string;
   mods?: Array<{ id?: string; name?: string; version?: string }>;
+  dimensions?: Array<{ id?: string; minY?: number; maxY?: number }>;
 }
 
 export interface LogTailInspection {
@@ -1235,6 +1258,9 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_scan_nearby")) {
       capabilities.push("storage.nearby");
     }
+    if (toolNames.has("mc_scan_region")) {
+      capabilities.push("world.inspect_area", "storage.regions");
+    }
     const hasFtbQuests = toolNames.has("mc_quests") && mods.some((m) => m.id === "ftbquests");
     if (hasFtbQuests) {
       capabilities.push("quests.progress");
@@ -1245,6 +1271,24 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_highlight")) {
       capabilities.push("ui.highlight");
     }
+    if (toolNames.has("mc_map_overlay") && live.status.bridge?.map?.journeymapReady === true) {
+      capabilities.push("ui.map_overlay");
+    }
+    if (toolNames.has("mc_map_import_frontiers") && live.status.bridge?.map?.mapfrontiersReady === true) {
+      capabilities.push("ui.map_import");
+    }
+
+    const dimensions: DimensionBounds[] = (know.dimensions ?? [])
+      .filter(
+        (d): d is { id: string; minY: number; maxY: number } =>
+          typeof d?.id === "string" &&
+          d.id.trim().length > 0 &&
+          typeof d.minY === "number" &&
+          Number.isInteger(d.minY) &&
+          typeof d.maxY === "number" &&
+          Number.isInteger(d.maxY)
+      )
+      .map((d) => ({ id: d.id.trim(), minY: d.minY, maxY: d.maxY }));
 
     const bridgeLabel = live.source === "native_bridge" ? "MineAgent Bridge" : "AIM bridge";
     const notes: string[] = [
@@ -1268,6 +1312,7 @@ export class AimMcpDataSource implements GameDataSource {
         loaderVersion,
         mods,
         capabilities,
+        ...(dimensions.length > 0 ? { dimensions } : {}),
         coverage: {
           recipes: "partial_modded",
           notes,
@@ -1449,6 +1494,144 @@ export class AimMcpDataSource implements GameDataSource {
     const supportedScopes: KnownInventoryScope[] = [];
     if (toolNames.has("mc_inventory")) supportedScopes.push("player_inventory");
     if (toolNames.has("mc_scan_nearby")) supportedScopes.push("nearby");
+    if (toolNames.has("mc_scan_region")) supportedScopes.push("regions");
+
+    if (requestedScope === "regions") {
+      if (!toolNames.has("mc_scan_region")) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          `Inventory scope "regions" is not supported by the connected bridge (supported scopes: ${supportedScopes.length > 0 ? supportedScopes.join(", ") : "none"}).`,
+          { requestedScope, supportedScopes, bridgeKind: live.source }
+        );
+      }
+
+      const resolvedRegions = options?.resolvedRegions;
+      if (!resolvedRegions || resolvedRegions.length === 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'regionIds / resolvedRegions must be a non-empty array when scope is "regions".'
+        );
+      }
+
+      const scanEnvelope = await this.scanRegionInternal(live, toolNames, {
+        sessionId: live.sessionId,
+        regionsRevision: options?.regionsRevision ?? 0,
+        regions: resolvedRegions,
+        mode: "inventory",
+        ...(options?.itemId !== undefined ? { itemId: options.itemId } : {}),
+        ...(options?.componentsKey !== undefined ? { componentsKey: options.componentsKey } : {}),
+        ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+        ...(options?.page !== undefined ? { page: options.page } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      });
+
+      const scan = scanEnvelope.data;
+      const player = live.status.players?.[0];
+      let playerItems: ItemStack[] | undefined;
+      if (options?.includePlayer === true && toolNames.has("mc_inventory")) {
+        const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+          ...(player?.name ? { player: player.name } : {}),
+        });
+        const parsedInv = parseAimInventoryText(invText);
+        playerItems = parsedInv.items.filter((it) => {
+          if (options.itemId && it.itemId !== options.itemId) return false;
+          if (options.componentsKey && it.componentsKey !== options.componentsKey) return false;
+          return true;
+        });
+      }
+
+      const omittedScopeReasons: OmittedScopeReason[] = [
+        {
+          scope: "ae2_network",
+          reason: "AE2/RS storage networks are not directly readable by region container scan.",
+        },
+        {
+          scope: "backpacks",
+          reason: "Carried or nested backpacks are excluded from region container scan.",
+        },
+        {
+          scope: "machine_slots",
+          reason: "Machine input, fuel, and output slots are excluded from storage inventory by default.",
+        },
+        {
+          scope: "proxy_controllers",
+          reason: "Suspected storage proxy controllers are excluded to prevent double-counting.",
+        },
+        {
+          scope: "worn_equipment",
+          reason: "Worn armor and offhand equipment are excluded from inventory stock.",
+        },
+      ];
+      if (scan.coverage.unloadedChunks > 0) {
+        omittedScopeReasons.push({
+          scope: "unloaded_chunks",
+          reason: `${scan.coverage.unloadedChunks} intersecting chunk(s) were unloaded and not force-loaded.`,
+        });
+      }
+      if (scan.coverage.unverifiedSources > 0) {
+        omittedScopeReasons.push({
+          scope: "unverified_sources",
+          reason: `${scan.coverage.unverifiedSources} cross-boundary or partner-unloaded container source(s) could not be fully verified.`,
+        });
+      }
+      if (scan.coverage.skippedCandidates > 0) {
+        omittedScopeReasons.push({
+          scope: "skipped_containers",
+          reason: `${scan.coverage.skippedCandidates} candidate container(s) were skipped during scan (e.g. locked or ungenerated loot).`,
+        });
+      }
+      if (options?.includePlayer === true && !toolNames.has("mc_inventory")) {
+        omittedScopeReasons.push({
+          scope: "player_inventory",
+          reason: 'Player inventory could not be read because "mc_inventory" is unavailable.',
+        });
+      }
+
+      const regionMeta: RegionInspectRegionMeta[] = resolvedRegions.map((r) => ({
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        dimension: r.dimension,
+      }));
+      const regionIds = resolvedRegions.map((r) => r.id);
+      const sources = scan.sources ?? [];
+      const regionsDetails: RegionInventoryDetails = {
+        regionIds,
+        regionsRevision: scan.regionsRevision,
+        regions: regionMeta,
+        coverage: scan.coverage,
+        sources,
+        machineSources: scan.machineSources ?? [],
+        proxySources: scan.proxySources ?? [],
+        ...(playerItems !== undefined ? { playerItems } : {}),
+        pagination: {
+          page: scan.pagination.page,
+          pageSize: scan.pagination.pageSize,
+          totalSources: scan.pagination.totalSources ?? sources.length,
+          hasMorePages: scan.pagination.hasMorePages,
+        },
+        scanCursor: scan.scanCursor,
+        hasMoreBatches: scan.hasMoreBatches,
+        ...(scan.warnings && scan.warnings.length > 0 ? { warnings: scan.warnings } : {}),
+        samplingWindow: scan.coverage.samplingWindow,
+      };
+
+      return {
+        worldId: live.worldId,
+        sessionId: live.sessionId,
+        dataRevision: live.dataRevision,
+        source: live.source,
+        sampledAt: scanEnvelope.sampledAt,
+        data: {
+          scope: "regions",
+          items: scan.items ?? [],
+          omittedScopes: omittedScopeReasons.map((r) => r.scope),
+          omittedScopeReasons,
+          complete: false,
+          regions: regionsDetails,
+        },
+      };
+    }
 
     if (requestedScope === "nearby") {
       if (!toolNames.has("mc_scan_nearby")) {
@@ -1505,7 +1688,7 @@ export class AimMcpDataSource implements GameDataSource {
             limit: drainAll ? batchFetchLimit : displayLimit,
             ...(batchCursor ? { cursor: batchCursor } : {}),
           };
-          const rawText = await this.callReadOnlyTool(live.endpoint, "mc_scan_nearby", callArgs);
+          const rawText = await this.callScanWithMappedErrors(live, "mc_scan_nearby", callArgs);
           let payload: { items: ItemStack[] } & NearbyInventoryDetails;
           try {
             payload = JSON.parse(rawText) as { items: ItemStack[] } & NearbyInventoryDetails;
@@ -1931,6 +2114,538 @@ export class AimMcpDataSource implements GameDataSource {
       source: live.source,
       sampledAt: live.sampledAt,
       data: parsed,
+    };
+  }
+
+  async mapOverlay(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    const mapState = live.status.bridge?.map;
+    if (!toolNames.has("mc_map_overlay") || mapState?.journeymapReady !== true) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "JourneyMap overlay (ui.map_overlay) is not available on the connected bridge. Use coordinate-based region_edit and ui_highlight as fallback.",
+        {
+          journeymapInstalled: Boolean(mapState?.journeymapInstalled),
+          journeymapReady: Boolean(mapState?.journeymapReady),
+          fallbackTool: "ui_highlight",
+        }
+      );
+    }
+
+    const args: Record<string, unknown> = { action: input.action };
+    if (input.action === "show") {
+      if (input.activeFloorY !== undefined) args.activeFloorY = input.activeFloorY;
+      if (input.regions !== undefined) {
+        args.regions = input.regions.map((r) => ({
+          id: r.id,
+          name: r.name,
+          dimension: r.dimension,
+          geometry: r.geometry,
+          ...(r.color ? { color: r.color } : {}),
+        }));
+      }
+      if (input.waypoints !== undefined) {
+        args.waypoints = input.waypoints.map((w) => ({
+          id: w.id,
+          name: w.name,
+          dimension: w.dimension,
+          position: w.position,
+          ...(w.color ? { color: w.color } : {}),
+        }));
+      }
+    }
+
+    const rawText = await this.callClientUiTool(live.endpoint, "mc_map_overlay", args);
+    let parsed: MapOverlayResult;
+    try {
+      parsed = JSON.parse(rawText) as MapOverlayResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_map_overlay response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: live.source,
+      sampledAt: live.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async importMapFrontiers(
+    input: MapImportFrontiersInput
+  ): Promise<DataEnvelope<MapImportFrontiersResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    const mapState = live.status.bridge?.map;
+    if (!toolNames.has("mc_map_import_frontiers") || mapState?.mapfrontiersReady !== true) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "MapFrontiers read-only import (ui.map_import) is not available on the connected bridge.",
+        {
+          mapfrontiersInstalled: Boolean(mapState?.mapfrontiersInstalled),
+          mapfrontiersReady: Boolean(mapState?.mapfrontiersReady),
+        }
+      );
+    }
+
+    const args: Record<string, unknown> = {};
+    if (input.dimension !== undefined) {
+      args.dimension = input.dimension;
+    }
+
+    const rawText = await this.callReadOnlyTool(live.endpoint, "mc_map_import_frontiers", args);
+    let parsed: MapImportFrontiersResult;
+    try {
+      parsed = JSON.parse(rawText) as MapImportFrontiersResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_map_import_frontiers response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: live.source,
+      sampledAt: live.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async scanRegion(input: ScanRegionInput): Promise<DataEnvelope<RegionScanResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    return this.scanRegionInternal(live, toolNames, input);
+  }
+
+  private async callScanWithMappedErrors(
+    live: {
+      endpoint: ResolvedAimEndpoint;
+      worldId: string;
+      sessionId: string;
+      dataRevision: number;
+    },
+    toolName: "mc_scan_region" | "mc_scan_nearby",
+    callArgs: Record<string, unknown>,
+    regionsRevision?: number
+  ): Promise<string> {
+    try {
+      return await this.callReadOnlyTool(live.endpoint, toolName, callArgs);
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+        const msg = err.message.toLowerCase();
+        if (
+          regionsRevision !== undefined &&
+          (msg.includes("region revision mismatch") ||
+            msg.includes("regionsrevision mismatch") ||
+            msg.includes("revision mismatch"))
+        ) {
+          throw new AdvisorError("CONFLICT", err.message, {
+            reason: "revision_conflict",
+            regionsRevision,
+          });
+        }
+        if (
+          msg.includes("scan cursor invalidated") ||
+          msg.includes("cursor invalidated") ||
+          msg.includes("cursor expired") ||
+          msg.includes("invalid cursor") ||
+          msg.includes("dimension mismatch") ||
+          msg.includes("dimension changed") ||
+          msg.includes("target dimension unavailable") ||
+          msg.includes("world session changed") ||
+          msg.includes("stale session") ||
+          msg.includes("session expired")
+        ) {
+          throw new AdvisorError("SESSION_EXPIRED", err.message, {
+            activeWorldId: live.worldId,
+            activeSessionId: live.sessionId,
+            currentDataRevision: live.dataRevision,
+          });
+        }
+        if (msg.includes("not singleplayer") || msg.includes("open to lan")) {
+          throw new AdvisorError("NOT_SINGLEPLAYER", err.message);
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async scanRegionInternal(
+    live: Awaited<ReturnType<AimMcpDataSource["getLiveContext"]>>,
+    toolNames: Set<string>,
+    input: ScanRegionInput
+  ): Promise<DataEnvelope<RegionScanResult>> {
+    if (!toolNames.has("mc_scan_region")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_scan_region". Install MineAgent Bridge v0.4+ to inspect or scan regions.',
+        { missingTool: "mc_scan_region", bridgeKind: live.source }
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const baseArgs: Record<string, unknown> = {
+      ...(player?.name ? { player: player.name } : {}),
+      mode: input.mode,
+      regionsRevision: input.regionsRevision,
+      regions: input.regions.map((r) => ({
+        id: r.id,
+        name: r.name,
+        dimension: r.dimension,
+        geometry: r.geometry,
+      })),
+    };
+    if (input.deviceFilter) {
+      baseArgs.deviceFilter = input.deviceFilter;
+    }
+    if (input.itemId) baseArgs.itemId = input.itemId;
+    if (input.componentsKey) baseArgs.componentsKey = input.componentsKey;
+
+    const drainAll = input.cursor === undefined;
+    const displayPage = input.page ?? 0;
+    const displayLimit = input.limit ?? 20;
+    const maxBatches = 16;
+    const maxPagesPerBatch = 16;
+    const batchFetchLimit = 256;
+
+    const seenDevices = new Map<string, RegionDeviceEntry>();
+    const seenStorage = new Map<string, NearbyContainerSource>();
+    const seenMachines = new Map<string, NearbyContainerSource>();
+    const seenProxies = new Map<string, NearbyContainerSource>();
+    const unloadedDirSet = new Set<string>();
+    const skippedSources: Array<{
+      position: { x: number; y: number; z: number };
+      blockId?: string;
+      skipReason: string;
+    }> = [];
+    const unverifiedDetailMap = new Map<string, UnverifiedSourceDetail>();
+    const warnings: string[] = [];
+
+    let firstPayload: RegionScanResult | null = null;
+    let nextCursor: string | undefined = input.cursor;
+    let requestedChunks = 0;
+    let loadedChunks = 0;
+    let unloadedChunks = 0;
+    let scannedCandidates = 0;
+    let skippedCandidates = 0;
+    let unverifiedSources = 0;
+    let slices = 0;
+    let maxSliceMs = 0;
+    let totalMs = 0;
+    let lastCompletedAt = live.sampledAt;
+    let truncated = false;
+    let finalScanCursor: string | null = null;
+    let finalHasMoreBatches = false;
+
+    const mergeIds = (a: string[] | undefined, b: string[] | undefined): string[] => {
+      const set = new Set<string>();
+      for (const id of a ?? []) if (id) set.add(id);
+      for (const id of b ?? []) if (id) set.add(id);
+      return [...set];
+    };
+
+    const mergeContainerSource = (
+      map: Map<string, NearbyContainerSource>,
+      src: NearbyContainerSource
+    ): void => {
+      const prev = map.get(src.sourceId);
+      if (!prev) {
+        map.set(src.sourceId, {
+          ...src,
+          ...(src.regionIds ? { regionIds: mergeIds(undefined, src.regionIds) } : {}),
+        });
+        return;
+      }
+      prev.regionIds = mergeIds(prev.regionIds, src.regionIds);
+      if (src.crossesBoundary) prev.crossesBoundary = true;
+      if (src.unverified) prev.unverified = true;
+      if (src.partial) prev.partial = true;
+      if (!prev.unverifiedReason && src.unverifiedReason) {
+        prev.unverifiedReason = src.unverifiedReason;
+      }
+    };
+
+    for (let batch = 0; batch < (drainAll ? maxBatches : 1); batch += 1) {
+      let batchCursor = nextCursor;
+      for (let batchPage = 0; batchPage < (drainAll ? maxPagesPerBatch : 1); batchPage += 1) {
+        const callArgs: Record<string, unknown> = {
+          ...baseArgs,
+          page: drainAll ? batchPage : displayPage,
+          limit: drainAll ? batchFetchLimit : displayLimit,
+          ...(batchCursor ? { cursor: batchCursor } : {}),
+        };
+        const rawText = await this.callScanWithMappedErrors(
+          live,
+          "mc_scan_region",
+          callArgs,
+          input.regionsRevision
+        );
+        let payload: RegionScanResult;
+        try {
+          payload = JSON.parse(rawText) as RegionScanResult;
+        } catch (err) {
+          throw new AdvisorError(
+            "CAPABILITY_UNAVAILABLE",
+            `Failed to parse mc_scan_region response: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+
+        if (
+          typeof payload.regionsRevision === "number" &&
+          payload.regionsRevision !== input.regionsRevision
+        ) {
+          throw new AdvisorError(
+            "CONFLICT",
+            `Region revision mismatch: expected ${input.regionsRevision}, got ${payload.regionsRevision}.`,
+            {
+              reason: "revision_conflict",
+              expectedRevision: input.regionsRevision,
+              currentRevision: payload.regionsRevision,
+            }
+          );
+        }
+
+        if (!firstPayload) firstPayload = payload;
+
+        for (const d of payload.devices ?? []) {
+          const prev = seenDevices.get(d.sourceId);
+          if (!prev) {
+            seenDevices.set(d.sourceId, {
+              ...d,
+              regionIds: mergeIds(undefined, d.regionIds),
+            });
+          } else {
+            prev.regionIds = mergeIds(prev.regionIds, d.regionIds);
+            if (d.crossesBoundary) prev.crossesBoundary = true;
+            if (d.unverified) prev.unverified = true;
+            if (d.partial) prev.partial = true;
+            if (!prev.unverifiedReason && d.unverifiedReason) {
+              prev.unverifiedReason = d.unverifiedReason;
+            }
+          }
+        }
+        for (const s of payload.sources ?? []) mergeContainerSource(seenStorage, s);
+        for (const s of payload.machineSources ?? []) mergeContainerSource(seenMachines, s);
+        for (const s of payload.proxySources ?? []) mergeContainerSource(seenProxies, s);
+
+        for (const dir of payload.coverage?.unloadedDirections ?? []) {
+          unloadedDirSet.add(dir);
+        }
+        for (const w of payload.warnings ?? []) {
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+
+        // Count coverage metrics once per batch so inner pagination never double-counts chunks/candidates.
+        if (batchPage === 0) {
+          for (const sk of payload.coverage?.skippedSources ?? []) {
+            skippedSources.push(sk);
+          }
+          for (const uv of payload.coverage?.unverifiedSourceDetails ?? []) {
+            const uvKey = `${uv.sourceId}:${uv.position.x},${uv.position.y},${uv.position.z}`;
+            if (!unverifiedDetailMap.has(uvKey)) {
+              unverifiedDetailMap.set(uvKey, uv);
+            }
+          }
+          requestedChunks += payload.coverage?.requestedChunks ?? 0;
+          loadedChunks += payload.coverage?.loadedChunks ?? 0;
+          unloadedChunks += payload.coverage?.unloadedChunks ?? 0;
+          scannedCandidates += payload.coverage?.scannedCandidates ?? 0;
+          skippedCandidates += payload.coverage?.skippedCandidates ?? 0;
+          unverifiedSources += payload.coverage?.unverifiedSources ?? 0;
+          slices += payload.coverage?.stats?.slices ?? 0;
+          if ((payload.coverage?.stats?.maxSliceMs ?? 0) > maxSliceMs) {
+            maxSliceMs = payload.coverage?.stats?.maxSliceMs ?? 0;
+          }
+          totalMs += payload.coverage?.stats?.totalMs ?? 0;
+          lastCompletedAt = payload.coverage?.samplingWindow?.completedAt ?? lastCompletedAt;
+          finalScanCursor = payload.scanCursor ?? null;
+          finalHasMoreBatches = Boolean(payload.hasMoreBatches);
+          truncated = Boolean(payload.coverage?.truncated || finalHasMoreBatches);
+        }
+
+        if (!drainAll || !payload.pagination?.hasMorePages) {
+          break;
+        }
+      }
+
+      if (!drainAll || !finalHasMoreBatches || !finalScanCursor) {
+        break;
+      }
+      nextCursor = finalScanCursor;
+    }
+
+    const sortByPosAndDist = <
+      T extends { sourceId: string; distance: number; positions: Array<{ x: number; y: number; z: number }> },
+    >(
+      arr: T[]
+    ): T[] =>
+      arr.sort((a, b) => {
+        if (a.distance !== b.distance) return a.distance - b.distance;
+        const pa = a.positions[0] ?? { x: 0, y: 0, z: 0 };
+        const pb = b.positions[0] ?? { x: 0, y: 0, z: 0 };
+        return (
+          pa.x - pb.x ||
+          pa.y - pb.y ||
+          pa.z - pb.z ||
+          a.sourceId.localeCompare(b.sourceId)
+        );
+      });
+
+    const allDevices = sortByPosAndDist([...seenDevices.values()]);
+    const allStorage = sortByPosAndDist([...seenStorage.values()]);
+    const allMachines = sortByPosAndDist([...seenMachines.values()]);
+    const allProxies = sortByPosAndDist([...seenProxies.values()]);
+
+    let deviceSummary: DeviceSummaryEntry[];
+    if (!drainAll && Array.isArray(firstPayload?.deviceSummary)) {
+      deviceSummary = firstPayload.deviceSummary;
+    } else {
+      const summaryMap = new Map<string, DeviceSummaryEntry>();
+      for (const dev of allDevices) {
+        const key = `${dev.blockId}\0${dev.kind}\0${dev.category}`;
+        const prev = summaryMap.get(key);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          summaryMap.set(key, {
+            blockId: dev.blockId,
+            ...(dev.blockName ? { blockName: dev.blockName } : {}),
+            kind: dev.kind,
+            category: dev.category,
+            count: 1,
+          });
+        }
+      }
+      deviceSummary = [...summaryMap.values()].sort(
+        (a, b) =>
+          b.count - a.count ||
+          a.blockId.localeCompare(b.blockId) ||
+          a.kind.localeCompare(b.kind) ||
+          a.category.localeCompare(b.category)
+      );
+    }
+
+    let items: ItemStack[] | undefined;
+    if (input.mode === "inventory" || firstPayload?.items !== undefined || allStorage.length > 0) {
+      const useUpstreamItems = !drainAll && Array.isArray(firstPayload?.items);
+      const agg = new Map<string, ItemStack>();
+      if (useUpstreamItems) {
+        for (const it of firstPayload?.items ?? []) {
+          const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+          const prev = agg.get(key);
+          if (prev) prev.count += it.count;
+          else agg.set(key, { ...it });
+        }
+      } else {
+        for (const src of allStorage) {
+          for (const it of src.items ?? []) {
+            const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+            const prev = agg.get(key);
+            if (prev) prev.count += it.count;
+            else agg.set(key, { ...it });
+          }
+        }
+      }
+      items = [...agg.values()];
+    }
+
+    const devStart = Math.min(displayPage * displayLimit, allDevices.length);
+    const devEnd = Math.min(devStart + displayLimit, allDevices.length);
+    const displayDevices = drainAll ? allDevices.slice(devStart, devEnd) : allDevices;
+    const totalDevices = drainAll
+      ? allDevices.length
+      : (firstPayload?.pagination?.totalDevices ?? allDevices.length);
+
+    const srcStart = Math.min(displayPage * displayLimit, allStorage.length);
+    const srcEnd = Math.min(srcStart + displayLimit, allStorage.length);
+    const displaySources = drainAll ? allStorage.slice(srcStart, srcEnd) : allStorage;
+    const totalSources = drainAll
+      ? allStorage.length
+      : (firstPayload?.pagination?.totalSources ?? allStorage.length);
+
+    const hasMorePages = drainAll
+      ? input.mode === "devices"
+        ? devEnd < allDevices.length
+        : srcEnd < allStorage.length
+      : Boolean(firstPayload?.pagination?.hasMorePages);
+
+    const ordinaryBlocksNote =
+      firstPayload?.coverage?.ordinaryBlocksNote ||
+      "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.";
+
+    const unverifiedDetails = [...unverifiedDetailMap.values()];
+    const resolvedUnverifiedCount = Math.max(unverifiedSources, unverifiedDetails.length);
+
+    return {
+      worldId: live.worldId,
+      sessionId: live.sessionId,
+      dataRevision: live.dataRevision,
+      source: live.source,
+      sampledAt: live.sampledAt,
+      data: {
+        regionsRevision: firstPayload?.regionsRevision ?? input.regionsRevision,
+        dimension: firstPayload?.dimension ?? input.regions[0]?.dimension ?? "minecraft:overworld",
+        coverage: {
+          requestedChunks,
+          loadedChunks,
+          unloadedChunks,
+          unloadedDirections: [...unloadedDirSet],
+          scannedCandidates,
+          skippedCandidates,
+          skippedSources,
+          unverifiedSources: resolvedUnverifiedCount,
+          ...(unverifiedDetails.length > 0 ? { unverifiedSourceDetails: unverifiedDetails } : {}),
+          ordinaryBlocksNote,
+          truncated,
+          completeWithinScope:
+            unloadedChunks === 0 &&
+            skippedCandidates === 0 &&
+            resolvedUnverifiedCount === 0 &&
+            !finalHasMoreBatches,
+          samplingWindow: {
+            startedAt: firstPayload?.coverage?.samplingWindow?.startedAt ?? live.sampledAt,
+            completedAt: lastCompletedAt,
+          },
+          stats: {
+            slices,
+            maxSliceMs,
+            totalMs: Math.round(totalMs * 100) / 100,
+          },
+        },
+        ...(input.mode === "devices" || firstPayload?.deviceSummary !== undefined
+          ? { deviceSummary }
+          : {}),
+        ...(input.mode === "devices" || firstPayload?.devices !== undefined
+          ? { devices: displayDevices }
+          : {}),
+        ...(items !== undefined ? { items } : {}),
+        ...(input.mode === "inventory" || firstPayload?.sources !== undefined
+          ? { sources: displaySources, machineSources: allMachines, proxySources: allProxies }
+          : {}),
+        pagination: {
+          page: displayPage,
+          pageSize: displayLimit,
+          ...(input.mode === "devices" || firstPayload?.pagination?.totalDevices !== undefined
+            ? { totalDevices }
+            : {}),
+          ...(input.mode === "inventory" || firstPayload?.pagination?.totalSources !== undefined
+            ? { totalSources }
+            : {}),
+          hasMorePages,
+        },
+        scanCursor: finalScanCursor,
+        hasMoreBatches: finalHasMoreBatches,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      },
     };
   }
 }

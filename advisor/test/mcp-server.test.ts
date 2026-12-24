@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AdvisorService } from "../src/advisor-service.js";
-import { READ_ONLY_TOOL_NAMES, type GameDataSource } from "../src/contracts.js";
+import {
+  LOCAL_ARCHIVE_TOOL_NAMES,
+  READ_ONLY_TOOL_NAMES,
+  type GameDataSource,
+} from "../src/contracts.js";
 import { AdvisorError, type AdvisorErrorCode } from "../src/errors.js";
 import { createMcpServer, resolveMockScenario } from "../src/mcp-server.js";
 import { MockDataSource, type MockScenario } from "../src/mock-data-source.js";
@@ -65,8 +72,8 @@ describe("createMcpServer (MCP integration)", () => {
       const names = tools.map((t) => t.name);
 
       const nameSet = new Set<string>(names);
-      assert.deepEqual(names, [...READ_ONLY_TOOL_NAMES]);
-      assert.equal(nameSet.size, 7);
+      assert.deepEqual(names, [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
+      assert.equal(nameSet.size, 10);
       assert.equal(nameSet.has("ledger_read"), false);
       assert.equal(nameSet.has("ledger_update"), false);
       assert.equal(nameSet.has("recipe_preference"), false);
@@ -409,7 +416,7 @@ describe("createMcpServer (MCP integration)", () => {
       const { tools } = await client.listTools();
       assert.deepEqual(
         tools.map((t) => t.name),
-        [...READ_ONLY_TOOL_NAMES]
+        [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]
       );
 
       const expectedSchema: Record<
@@ -445,6 +452,7 @@ describe("createMcpServer (MCP integration)", () => {
             componentsKey: "string",
             radiusXZ: "number",
             radiusY: "number",
+            regionIds: "array",
             cursor: "string",
             page: "number",
             limit: "number",
@@ -461,6 +469,8 @@ describe("createMcpServer (MCP integration)", () => {
             dataRevision: "number",
             useVisibleInventory: "boolean",
             inventoryScope: "string",
+            regionIds: "array",
+            includePlayer: "boolean",
             preferredRecipes: "object",
             stopAtItems: "array",
             maxSteps: "number",
@@ -472,6 +482,54 @@ describe("createMcpServer (MCP integration)", () => {
             targetQuestId: "string",
             chapter: "string",
             frontierOnly: "boolean",
+          },
+        },
+        region_list: {
+          properties: {
+            sessionId: "string",
+            kind: "string",
+            name: "string",
+            type: "string",
+            dimension: "string",
+          },
+        },
+        region_inspect: {
+          required: ["regionIds"],
+          properties: {
+            sessionId: "string",
+            regionIds: "array",
+            deviceFilter: "object",
+            page: "number",
+            limit: "number",
+            cursor: "string",
+          },
+        },
+        region_edit: {
+          required: ["expectedRevision", "target", "action"],
+          properties: {
+            sessionId: "string",
+            expectedRevision: "number",
+            target: "string",
+            action: "string",
+            id: "string",
+            name: "string",
+            type: "string",
+            dimension: "string",
+            shape: "string",
+            cornerA: "object",
+            cornerB: "object",
+            vertices: "array",
+            minY: "number",
+            maxY: "number",
+            color: "string",
+            notes: "string",
+            source: "object",
+            position: "object",
+            fromPlayerPosition: "boolean",
+            fromCrosshair: "boolean",
+            sourceWorldId: "string",
+            confirmFingerprintChange: "boolean",
+            confirmReset: "boolean",
           },
         },
       };
@@ -521,6 +579,35 @@ describe("createMcpServer (MCP integration)", () => {
         quest_plan_path: [
           "NOT_FOUND",
           "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        region_list: [
+          "CORRUPT_DATA",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        region_inspect: [
+          "CAPABILITY_UNAVAILABLE",
+          "NOT_FOUND",
+          "CONFLICT",
+          "CORRUPT_DATA",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        region_edit: [
+          "CONFLICT",
+          "CORRUPT_DATA",
+          "NOT_FOUND",
           "INVALID_ARGUMENT",
           "NOT_SINGLEPLAYER",
           "SESSION_EXPIRED",
@@ -847,12 +934,12 @@ describe("createMcpServer (MCP integration)", () => {
       },
     };
 
-    // Default mode rejects ui_jei_bookmark and exposes only 6 read-only tools.
+    // Default mode rejects ui_jei_bookmark and exposes only read-only + local archive tools.
     await withCustomDataSourceMcpClient(uiSource, async (client) => {
       const { tools } = await client.listTools();
       assert.deepEqual(
         tools.map((t) => t.name),
-        [...READ_ONLY_TOOL_NAMES]
+        [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]
       );
       const denied = await client.callTool({
         name: "ui_jei_bookmark",
@@ -870,8 +957,10 @@ describe("createMcpServer (MCP integration)", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 9);
+      assert.equal(tools.length, 13);
       assert.equal(tools.some((t) => t.name === "ui_jei_bookmark"), true);
+      assert.equal(tools.some((t) => t.name === "ui_map_overlay"), true);
+      assert.equal(tools.some((t) => t.name === "region_inspect"), true);
 
       const missingTarget = await client.callTool({
         name: "ui_jei_bookmark",
@@ -890,6 +979,76 @@ describe("createMcpServer (MCP integration)", () => {
       assert.equal(data.targetKind, "recipe");
     } finally {
       await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("supports region_inspect over MCP and validates arguments strictly", async () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "mineagent-mcp-m8-"));
+    const source = new MockDataSource("default");
+    const service = new AdvisorService(source, undefined, { workspaceDir, enableClientUiTools: true });
+    const server = createMcpServer(service, { enableClientUiTools: true });
+    const client = new Client({ name: "mineagent-m8-mcp-client", version: "0.4.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const created = await client.callTool({
+        name: "region_edit",
+        arguments: {
+          expectedRevision: 0,
+          target: "region",
+          action: "create",
+          id: "w-1f",
+          name: "仓储区",
+          type: "storage",
+          dimension: "minecraft:overworld",
+          shape: "cuboid",
+          cornerA: { x: 96, y: 56, z: -24 },
+          cornerB: { x: 112, y: 65, z: -8 },
+        },
+      });
+      assert.equal(isToolError(created), false);
+
+      const inspected = await client.callTool({
+        name: "region_inspect",
+        arguments: { regionIds: ["w-1f"], page: 0, limit: 10 },
+      });
+      assert.equal(isToolError(inspected), false);
+      const inspectPayload = parseJsonResult(inspected);
+      assert.equal(inspectPayload.worldId, source.getCurrentWorldId());
+      const inspectData = inspectPayload.data as {
+        regionsRevision: number;
+        deviceSummary: Array<{ kind: string; count: number }>;
+        devices: Array<{ sourceId: string }>;
+        ordinaryBlocksNote: string;
+      };
+      assert.equal(inspectData.regionsRevision, 1);
+      assert.ok(inspectData.devices.length >= 3);
+      assert.ok(inspectData.deviceSummary.length >= 3);
+      assert.ok(inspectData.ordinaryBlocksNote.includes("world_inspect_block"));
+
+      // Invalid region_inspect calls -> INVALID_ARGUMENT
+      for (const badArgs of [
+        {},
+        { regionIds: [] },
+        { regionIds: ["w-1f"], deviceFilter: { category: "invalid" } },
+        { regionIds: ["w-1f"], limit: 101 },
+        { regionIds: ["w-1f"], page: -1 },
+      ]) {
+        const res = await client.callTool({ name: "region_inspect", arguments: badArgs });
+        assert.equal(isToolError(res), true);
+        assert.equal((parseJsonResult(res).error as { code?: string })?.code, "INVALID_ARGUMENT");
+      }
+
+      const missingRes = await client.callTool({
+        name: "region_inspect",
+        arguments: { regionIds: ["nonexistent"] },
+      });
+      assert.equal(isToolError(missingRes), true);
+      assert.equal((parseJsonResult(missingRes).error as { code?: string })?.code, "NOT_FOUND");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+      rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 });

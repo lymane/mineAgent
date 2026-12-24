@@ -1,21 +1,28 @@
-import { calculateBom, type BomResult } from "./bom.js";
+import { calculateBom, makeItemKey, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
+  LOCAL_ARCHIVE_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
   type BlockInspectInput,
   type BlockInspectResult,
   type BlockPos3,
+  type BomUncertainty,
   type DataEnvelope,
   type EnvelopeMeta,
   type ExposedToolName,
   type GameDataSource,
   type HighlightInput,
   type HighlightResult,
+  type InventoryCoverageSummary,
   type InventoryQueryInput,
   type InventoryQueryOptions,
   type InventorySnapshot,
+  type ItemStack,
   type JeiBookmarkInput,
   type JeiBookmarkResult,
+  type KnownInventoryScope,
+  type MapImportFrontiersResult,
+  type MapOverlayResult,
   type PackProfile,
   type PlayerContext,
   type QuestNode,
@@ -24,9 +31,30 @@ import {
   type QuestPlanResult,
   type RecipeQueryInput,
   type RecipeQueryResult,
+  type RecipeRecord,
+  type RegionDeviceFilter,
+  type RegionEditInput,
+  type RegionEditResult,
+  type RegionInspectInput,
+  type RegionInspectRegionMeta,
+  type RegionInspectResult,
+  type RegionListInput,
+  type RegionListResult,
+  type ResolvedRegionTarget,
+  type SamplingWindow,
+  type UiMapOverlayInput,
+  type UiMapOverlayResult,
+  type UnresolvedRecipeDetail,
+  type WaypointRecord,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { normalizeInventoryScope } from "./inventory-scope.js";
+import {
+  buildOmittedScopeReasons,
+  mergeItemStacks,
+  normalizeQueryOptionsForScope,
+  validateScopedInventoryOptions,
+} from "./inventory-scope.js";
+import { RegionStore } from "./regions.js";
 import type { RecipePreferenceStore } from "./workspace.js";
 
 export interface BomToolInput {
@@ -37,6 +65,8 @@ export interface BomToolInput {
   dataRevision?: number;
   useVisibleInventory?: boolean;
   inventoryScope?: string;
+  regionIds?: string[];
+  includePlayer?: boolean;
   preferredRecipes?: Record<string, string>;
   stopAtItems?: string[];
   maxSteps?: number;
@@ -44,16 +74,24 @@ export interface BomToolInput {
 
 export interface BomToolOutput {
   bom: BomResult;
+  inventory: ItemStack[] | null;
   inventoryScope: string | null;
   inventoryComplete: boolean;
   omittedScopes: string[];
+  regionIds?: string[];
+  includePlayer?: boolean;
+  samplingWindow?: SamplingWindow;
+  inventoryCoverage?: InventoryCoverageSummary;
+  uncertainty?: BomUncertainty;
 }
 
-const TOOL_ALLOW_LIST = new Set<string>(READ_ONLY_TOOL_NAMES);
+const TOOL_ALLOW_LIST = new Set<string>([...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
 const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
 
 export interface AdvisorServiceOptions {
   enableClientUiTools?: boolean;
+  regionStore?: RegionStore;
+  workspaceDir?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -92,9 +130,134 @@ function validatePreferredRecipes(raw: unknown): Record<string, string> {
   return normalized;
 }
 
+function buildMissingScopeSummary(details: {
+  unloadedChunks: number;
+  unloadedDirections: string[];
+  skippedCandidates: number;
+  skippedSources?: Array<{ position: BlockPos3; blockId?: string; skipReason: string }>;
+  unverifiedSources: number;
+  unverifiedSourceDetails?: Array<{
+    sourceId: string;
+    position: BlockPos3;
+    blockId?: string;
+    reason: string;
+  }>;
+  truncated: boolean;
+}): string | undefined {
+  const parts: string[] = [];
+  if (details.unloadedChunks > 0) {
+    const dirText =
+      details.unloadedDirections.length > 0
+        ? ` (${details.unloadedDirections.join(", ")})`
+        : "";
+    parts.push(`${details.unloadedChunks} unloaded chunk(s)${dirText}`);
+  }
+  if (details.skippedCandidates > 0) {
+    const examples = (details.skippedSources ?? [])
+      .slice(0, 3)
+      .map(
+        (s) =>
+          `${s.blockId ?? "container"}@(${s.position.x},${s.position.y},${s.position.z})[${s.skipReason}]`
+      );
+    parts.push(
+      examples.length > 0
+        ? `${details.skippedCandidates} skipped container(s): ${examples.join(", ")}`
+        : `${details.skippedCandidates} skipped container(s)`
+    );
+  }
+  if (details.unverifiedSources > 0) {
+    const examples = (details.unverifiedSourceDetails ?? [])
+      .slice(0, 3)
+      .map(
+        (u) =>
+          `${u.blockId ?? u.sourceId}@(${u.position.x},${u.position.y},${u.position.z})[${u.reason}]`
+      );
+    parts.push(
+      examples.length > 0
+        ? `${details.unverifiedSources} unverified source(s): ${examples.join(", ")}`
+        : `${details.unverifiedSources} unverified source(s)`
+    );
+  }
+  if (details.truncated) {
+    parts.push("scan truncated before completing all batches/candidates");
+  }
+  return parts.length > 0 ? parts.join("; ") : undefined;
+}
+
+function extractUnresolvedRecipes(
+  bom: BomResult,
+  allRecipes: ReadonlyArray<RecipeRecord>
+): UnresolvedRecipeDetail[] {
+  const details: UnresolvedRecipeDetail[] = [];
+  const seen = new Set<string>();
+  const unparsedMatKeys = new Set(
+    bom.materials.filter((m) => m.reason === "unparsed_recipe").map((m) => m.itemKey)
+  );
+
+  for (const entry of bom.pendingConfirmation) {
+    if (entry.startsWith("unparsed:") || entry.startsWith("invalid_output:")) {
+      const isInvalidOutput = entry.startsWith("invalid_output:");
+      const recipeId = entry.slice(
+        isInvalidOutput ? "invalid_output:".length : "unparsed:".length
+      );
+      const recipe = allRecipes.find((r) => r.recipeId === recipeId);
+      const matchedOutput =
+        recipe?.outputs.find((o) => unparsedMatKeys.has(makeItemKey(o.itemId, o.componentsKey))) ??
+        recipe?.outputs[0];
+      const itemKey =
+        (matchedOutput
+          ? makeItemKey(matchedOutput.itemId, matchedOutput.componentsKey)
+          : undefined) ??
+        bom.recipeSelections.find(
+          (s) => s.preferredRecipeId === recipeId || s.adoptedRecipeId === recipeId
+        )?.itemKey ??
+        bom.materials.find((m) => m.reason === "unparsed_recipe")?.itemKey ??
+        "unknown";
+      const reason = isInvalidOutput ? "invalid_output" : "unparsed_recipe";
+      const dedupKey = `${reason}:${itemKey}:${recipeId}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      details.push({
+        itemKey,
+        recipeId,
+        reason,
+        verificationSteps: [
+          `Call recipe_lookup({ itemKey: "${itemKey}" }) to inspect alternative recipes and incomplete/sourceNotes details.`,
+          `Verify recipe "${recipeId}" in-game via JEI (optionally bookmark with ui_jei_bookmark) or inspect its machine/KubeJS script.`,
+          `Re-run bom_calculate with preferredRecipes: { "${itemKey}": "<verified_recipe_id>" } or stopAtItems: ["${itemKey}"] if externally supplied.`,
+        ],
+      });
+    } else if (entry.startsWith("cycle:")) {
+      const itemKey = entry.slice("cycle:".length);
+      const sel = bom.recipeSelections.find((s) => s.itemKey === itemKey);
+      const fallbackRecipe = allRecipes.find((r) =>
+        r.outputs.some((o) => makeItemKey(o.itemId, o.componentsKey) === itemKey)
+      );
+      const recipeId = sel?.preferredRecipeId ?? fallbackRecipe?.recipeId ?? `cycle:${itemKey}`;
+      const dedupKey = `cycle_external:${itemKey}:${recipeId}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      details.push({
+        itemKey,
+        recipeId,
+        reason: "cycle_external",
+        verificationSteps: [
+          `Call recipe_lookup({ itemKey: "${itemKey}" }) to check non-cyclic production routes.`,
+          `Specify a non-cyclic route via preferredRecipes: { "${itemKey}": "<non_cyclic_recipe_id>" } or add "${itemKey}" to stopAtItems if supplied externally.`,
+        ],
+      });
+    }
+  }
+
+  return details;
+}
+
 export class AdvisorService {
   private readonly dataSource: GameDataSource;
   private readonly preferenceStore?: RecipePreferenceStore;
+  private readonly regionStore: RegionStore;
   private readonly enableClientUiTools: boolean;
 
   constructor(
@@ -104,7 +267,14 @@ export class AdvisorService {
   ) {
     this.dataSource = dataSource;
     this.preferenceStore = preferenceStore;
+    this.regionStore =
+      options?.regionStore ??
+      new RegionStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
+  }
+
+  getRegionStore(): RegionStore {
+    return this.regionStore;
   }
 
   isToolAllowed(name: string): name is ExposedToolName {
@@ -250,6 +420,135 @@ export class AdvisorService {
     return this.verifyActiveEnvelope(result, "before returning recipes");
   }
 
+  /**
+   * Shared inventory selection, capability check, region resolution, and deduplication
+   * pipeline used by both storage_get_inventory and bom_calculate.
+   */
+  async resolveScopedInventory(params: {
+    scope?: string;
+    scopeFieldName?: string;
+    sessionId?: string;
+    options?: InventoryQueryOptions;
+    existingProfile?: DataEnvelope<PackProfile>;
+    verifyProfileContext?: string;
+  }): Promise<{
+    profile: DataEnvelope<PackProfile>;
+    scope: KnownInventoryScope | undefined;
+    resolvedOptions: InventoryQueryOptions;
+    snapshot: DataEnvelope<InventorySnapshot>;
+  }> {
+    const validated = validateScopedInventoryOptions({
+      scope: params.scope,
+      scopeFieldName: params.scopeFieldName,
+      regionIds: params.options?.regionIds,
+      includePlayer: params.options?.includePlayer,
+    });
+    const normalizedOptions = normalizeQueryOptionsForScope(params.options ?? {});
+    if (validated.regionIds !== undefined) {
+      normalizedOptions.regionIds = validated.regionIds;
+    }
+
+    const profile = params.existingProfile ?? (await this.dataSource.getProfile(params.sessionId));
+    let expectedRegionsRevision: number | undefined;
+
+    if (validated.scope === "regions") {
+      // Check "storage.regions" capability BEFORE requiring non-empty regionIds so legacy AIM / v0.3 Bridge
+      // still fail deterministically with CAPABILITY_UNAVAILABLE.
+      if (!profile.data.capabilities.includes("storage.regions")) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          'Inventory scope "regions" is not supported by the active data source ("storage.regions" capability missing).',
+          {
+            requestedScope: "regions",
+            requiredCapability: "storage.regions",
+          }
+        );
+      }
+
+      if (!normalizedOptions.regionIds || normalizedOptions.regionIds.length === 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'regionIds must be a non-empty array of region IDs when scope / inventoryScope is "regions".'
+        );
+      }
+
+      const listed = this.regionStore.list(profile.data.world);
+      expectedRegionsRevision = listed.revision;
+      const byId = new Map(listed.regions.map((r) => [r.id, r]));
+      const resolvedRecords = normalizedOptions.regionIds.map((id) => {
+        const found = byId.get(id);
+        if (!found) {
+          throw new AdvisorError("NOT_FOUND", `Region "${id}" was not found in active world.`);
+        }
+        return found;
+      });
+
+      const dimensions = new Set(resolvedRecords.map((r) => r.dimension));
+      if (dimensions.size > 1) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `All regionIds in a single query must share one dimension (found: ${[...dimensions].join(", ")}).`,
+          {
+            reason: "cross_dimension_regions",
+            dimensions: [...dimensions],
+          }
+        );
+      }
+
+      normalizedOptions.regionsRevision = listed.revision;
+      normalizedOptions.resolvedRegions = resolvedRecords.map((r) => ({
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        dimension: r.dimension,
+        geometry: r.geometry,
+        ...(r.color ? { color: r.color } : {}),
+      }));
+    }
+
+    const hasOptions = Object.keys(normalizedOptions).length > 0;
+    const effectiveSessionId = params.existingProfile ? profile.sessionId : params.sessionId;
+    const snapshot = hasOptions
+      ? await this.dataSource.getInventory(validated.scope, effectiveSessionId, normalizedOptions)
+      : await this.dataSource.getInventory(validated.scope, effectiveSessionId);
+
+    if (params.existingProfile) {
+      this.assertEnvelopeMatches(
+        snapshot,
+        profile,
+        params.verifyProfileContext ?? "while reading scoped inventory"
+      );
+    } else {
+      await this.verifyActiveEnvelope(
+        snapshot,
+        params.verifyProfileContext ?? "before returning inventory snapshot"
+      );
+    }
+
+    if (expectedRegionsRevision !== undefined) {
+      const postList = this.regionStore.list(profile.data.world);
+      if (postList.revision !== expectedRegionsRevision) {
+        throw new AdvisorError(
+          "CONFLICT",
+          `Regions archive revision changed during scan (${expectedRegionsRevision} -> ${postList.revision}); retry query.`,
+          {
+            reason: "revision_conflict",
+            expectedRevision: expectedRegionsRevision,
+            currentRevision: postList.revision,
+            worldId: profile.worldId,
+          }
+        );
+      }
+    }
+
+    return {
+      profile,
+      scope: validated.scope,
+      resolvedOptions: normalizedOptions,
+      snapshot,
+    };
+  }
+
   async storageGetInventory(
     scopeOrInput?: string | InventoryQueryInput,
     sessionId?: string
@@ -273,85 +572,18 @@ export class AdvisorService {
       rawSessionId = sessionId;
     }
 
-    const normalizedScope = normalizeInventoryScope(rawScope, "scope");
     if (rawSessionId !== undefined && typeof rawSessionId !== "string") {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
     }
 
-    const options: InventoryQueryOptions = {};
-    if (rawOptions.itemId !== undefined) {
-      if (typeof rawOptions.itemId !== "string" || rawOptions.itemId.trim().length === 0) {
-        throw new AdvisorError("INVALID_ARGUMENT", "itemId must be a non-empty string.");
-      }
-      options.itemId = rawOptions.itemId.trim();
-    }
-    if (rawOptions.componentsKey !== undefined) {
-      if (typeof rawOptions.componentsKey !== "string" || rawOptions.componentsKey.trim().length === 0) {
-        throw new AdvisorError("INVALID_ARGUMENT", "componentsKey must be a non-empty string.");
-      }
-      options.componentsKey = rawOptions.componentsKey.trim();
-    }
-    if (rawOptions.radiusXZ !== undefined) {
-      if (
-        typeof rawOptions.radiusXZ !== "number" ||
-        !Number.isInteger(rawOptions.radiusXZ) ||
-        rawOptions.radiusXZ < 1 ||
-        rawOptions.radiusXZ > 32
-      ) {
-        throw new AdvisorError("INVALID_ARGUMENT", "radiusXZ must be an integer between 1 and 32.");
-      }
-      options.radiusXZ = rawOptions.radiusXZ;
-    }
-    if (rawOptions.radiusY !== undefined) {
-      if (
-        typeof rawOptions.radiusY !== "number" ||
-        !Number.isInteger(rawOptions.radiusY) ||
-        rawOptions.radiusY < 1 ||
-        rawOptions.radiusY > 16
-      ) {
-        throw new AdvisorError("INVALID_ARGUMENT", "radiusY must be an integer between 1 and 16.");
-      }
-      options.radiusY = rawOptions.radiusY;
-    }
-    if (rawOptions.cursor !== undefined) {
-      if (typeof rawOptions.cursor !== "string" || rawOptions.cursor.trim().length === 0) {
-        throw new AdvisorError("INVALID_ARGUMENT", "cursor must be a non-empty string.");
-      }
-      options.cursor = rawOptions.cursor.trim();
-    }
-    if (rawOptions.page !== undefined) {
-      if (
-        typeof rawOptions.page !== "number" ||
-        !Number.isInteger(rawOptions.page) ||
-        rawOptions.page < 0
-      ) {
-        throw new AdvisorError("INVALID_ARGUMENT", "page must be a non-negative integer.");
-      }
-      options.page = rawOptions.page;
-    }
-    if (rawOptions.limit !== undefined) {
-      if (
-        typeof rawOptions.limit !== "number" ||
-        !Number.isInteger(rawOptions.limit) ||
-        rawOptions.limit < 1 ||
-        rawOptions.limit > 100
-      ) {
-        throw new AdvisorError("INVALID_ARGUMENT", "limit must be an integer between 1 and 100.");
-      }
-      options.limit = rawOptions.limit;
-    }
-    if (rawOptions.includePlayer !== undefined) {
-      if (typeof rawOptions.includePlayer !== "boolean") {
-        throw new AdvisorError("INVALID_ARGUMENT", "includePlayer must be a boolean.");
-      }
-      options.includePlayer = rawOptions.includePlayer;
-    }
-
-    const hasOptions = Object.keys(options).length > 0;
-    const snapshot = hasOptions
-      ? await this.dataSource.getInventory(normalizedScope, rawSessionId, options)
-      : await this.dataSource.getInventory(normalizedScope, rawSessionId);
-    return this.verifyActiveEnvelope(snapshot, "before returning inventory snapshot");
+    const { snapshot } = await this.resolveScopedInventory({
+      scope: rawScope,
+      scopeFieldName: "scope",
+      sessionId: rawSessionId,
+      options: rawOptions,
+      verifyProfileContext: "before returning inventory snapshot",
+    });
+    return snapshot;
   }
 
   async questPlanPath(input?: QuestPlanInput | string): Promise<DataEnvelope<QuestPlanResult>> {
@@ -472,7 +704,12 @@ export class AdvisorService {
     if (input.useVisibleInventory !== undefined && typeof input.useVisibleInventory !== "boolean") {
       throw new AdvisorError("INVALID_ARGUMENT", "useVisibleInventory must be a boolean.");
     }
-    const normalizedInventoryScope = normalizeInventoryScope(input.inventoryScope, "inventoryScope");
+    const validatedScopeOptions = validateScopedInventoryOptions({
+      scope: input.inventoryScope,
+      scopeFieldName: "inventoryScope",
+      regionIds: input.regionIds,
+      includePlayer: input.includePlayer,
+    });
     if (
       input.stopAtItems !== undefined &&
       (!Array.isArray(input.stopAtItems) || !input.stopAtItems.every((item) => typeof item === "string"))
@@ -571,11 +808,146 @@ export class AdvisorService {
     }
 
     const useInventory = input.useVisibleInventory ?? true;
-    let inventory: InventorySnapshot | null = null;
+    let inventorySnapshot: InventorySnapshot | null = null;
+    let bomInventory: ItemStack[] | null = null;
+    let samplingWindow: SamplingWindow | undefined;
+    let inventoryCoverage: InventoryCoverageSummary;
+    let resolvedRegionIds: string[] | undefined = validatedScopeOptions.regionIds;
+
     if (useInventory) {
-      const snap = await this.dataSource.getInventory(normalizedInventoryScope, profile.sessionId);
-      this.assertEnvelopeMatches(snap, profile, "while reading inventory for BOM calculation");
-      inventory = snap.data;
+      const scopedOptions: InventoryQueryOptions = {
+        ...(validatedScopeOptions.regionIds !== undefined
+          ? { regionIds: validatedScopeOptions.regionIds }
+          : {}),
+        ...(validatedScopeOptions.includePlayer !== undefined
+          ? { includePlayer: validatedScopeOptions.includePlayer }
+          : {}),
+      };
+      const resolved = await this.resolveScopedInventory({
+        scope: input.inventoryScope,
+        scopeFieldName: "inventoryScope",
+        sessionId: profile.sessionId,
+        options: scopedOptions,
+        existingProfile: profile,
+        verifyProfileContext: "while reading inventory for BOM calculation",
+      });
+      inventorySnapshot = resolved.snapshot.data;
+      if (resolved.resolvedOptions.regionIds) {
+        resolvedRegionIds = resolved.resolvedOptions.regionIds;
+      }
+
+      const omittedScopeReasons = buildOmittedScopeReasons(
+        inventorySnapshot.omittedScopes,
+        inventorySnapshot.omittedScopeReasons
+      );
+
+      if (inventorySnapshot.regions || inventorySnapshot.nearby) {
+        const details = inventorySnapshot.regions ?? inventorySnapshot.nearby!;
+        const cov = details.coverage;
+        samplingWindow = cov.samplingWindow;
+        const unverifiedSources = "unverifiedSources" in cov ? cov.unverifiedSources : 0;
+        const unverifiedSourceDetails =
+          "unverifiedSourceDetails" in cov ? cov.unverifiedSourceDetails : undefined;
+        const truncated = Boolean(cov.truncated || details.hasMoreBatches);
+        const playerItems = details.playerItems;
+        const playerInventoryReadable = Boolean(
+          validatedScopeOptions.includePlayer === true && playerItems !== undefined
+        );
+
+        const isTotalUnreadable =
+          !playerInventoryReadable &&
+          details.sources.length === 0 &&
+          ((cov.loadedChunks === 0 && cov.unloadedChunks > 0) ||
+            cov.skippedCandidates > 0 ||
+            unverifiedSources > 0);
+
+        const isPartial =
+          !isTotalUnreadable &&
+          (cov.unloadedChunks > 0 ||
+            cov.skippedCandidates > 0 ||
+            unverifiedSources > 0 ||
+            truncated);
+
+        const missingScopeSummary = buildMissingScopeSummary({
+          unloadedChunks: cov.unloadedChunks,
+          unloadedDirections: cov.unloadedDirections,
+          skippedCandidates: cov.skippedCandidates,
+          skippedSources: cov.skippedSources,
+          unverifiedSources,
+          unverifiedSourceDetails,
+          truncated,
+        });
+
+        if (isTotalUnreadable) {
+          bomInventory = null;
+          inventoryCoverage = {
+            status: "unreadable",
+            completeWithinScope: false,
+            unloadedChunks: cov.unloadedChunks,
+            unloadedDirections: [...cov.unloadedDirections],
+            skippedCandidates: cov.skippedCandidates,
+            unverifiedSources,
+            omittedScopeReasons,
+            ...(missingScopeSummary ? { missingScopeSummary } : {}),
+          };
+        } else if (isPartial) {
+          bomInventory =
+            validatedScopeOptions.includePlayer === true && playerItems !== undefined
+              ? mergeItemStacks(inventorySnapshot.items, playerItems)
+              : mergeItemStacks(inventorySnapshot.items);
+          inventoryCoverage = {
+            status: "partial",
+            completeWithinScope: false,
+            unloadedChunks: cov.unloadedChunks,
+            unloadedDirections: [...cov.unloadedDirections],
+            skippedCandidates: cov.skippedCandidates,
+            unverifiedSources,
+            omittedScopeReasons,
+            ...(missingScopeSummary ? { missingScopeSummary } : {}),
+          };
+        } else {
+          bomInventory =
+            validatedScopeOptions.includePlayer === true && playerItems !== undefined
+              ? mergeItemStacks(inventorySnapshot.items, playerItems)
+              : mergeItemStacks(inventorySnapshot.items);
+          inventoryCoverage = {
+            status: "complete",
+            completeWithinScope: true,
+            unloadedChunks: cov.unloadedChunks,
+            unloadedDirections: [...cov.unloadedDirections],
+            skippedCandidates: cov.skippedCandidates,
+            unverifiedSources,
+            omittedScopeReasons,
+          };
+        }
+      } else {
+        samplingWindow = {
+          startedAt: resolved.snapshot.sampledAt,
+          completedAt: resolved.snapshot.sampledAt,
+        };
+        bomInventory = mergeItemStacks(inventorySnapshot.items);
+        inventoryCoverage = {
+          status: "complete",
+          completeWithinScope: true,
+          unloadedChunks: 0,
+          unloadedDirections: [],
+          skippedCandidates: 0,
+          unverifiedSources: 0,
+          omittedScopeReasons,
+        };
+      }
+    } else {
+      inventoryCoverage = {
+        status: "unreadable",
+        completeWithinScope: false,
+        unloadedChunks: 0,
+        unloadedDirections: [],
+        skippedCandidates: 0,
+        unverifiedSources: 0,
+        omittedScopeReasons: [],
+        missingScopeSummary:
+          "Visible inventory disabled (useVisibleInventory=false); theoretical gross requirements only.",
+      };
     }
 
     await this.verifyActiveEnvelope(profile, "before returning BOM calculation");
@@ -585,11 +957,49 @@ export class AdvisorService {
       targetComponentsKey: input.targetComponentsKey,
       quantity: input.quantity,
       recipes: allRecipes,
-      inventory: inventory ? inventory.items : null,
+      inventory: bomInventory,
       preferredRecipes: mergedPreferred,
       stopAtItems: input.stopAtItems,
       maxSteps: input.maxSteps,
     });
+
+    const unresolvedRecipes = extractUnresolvedRecipes(bom, allRecipes);
+    let uncertainty: BomUncertainty;
+    if (inventoryCoverage.status === "unreadable") {
+      uncertainty = {
+        mode: "unknown_inventory",
+        isProvisional: true,
+        message:
+          unresolvedRecipes.length > 0
+            ? `Inventory could not be read (${inventoryCoverage.missingScopeSummary ?? "unknown inventory"}) and ${unresolvedRecipes.length} recipe(s) require manual verification.`
+            : `Inventory could not be read (${inventoryCoverage.missingScopeSummary ?? "unknown inventory"}); netDeficit remains null.`,
+        unresolvedRecipes,
+      };
+    } else if (inventoryCoverage.status === "partial") {
+      uncertainty = {
+        mode: "provisional_partial",
+        isProvisional: true,
+        message:
+          unresolvedRecipes.length > 0
+            ? `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}); ${unresolvedRecipes.length} recipe(s) also require verification.`
+            : `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}).`,
+        unresolvedRecipes,
+      };
+    } else if (unresolvedRecipes.length > 0) {
+      uncertainty = {
+        mode: "unresolved_recipes",
+        isProvisional: true,
+        message: `Inventory coverage within selected scope is complete, but ${unresolvedRecipes.length} recipe(s) require verification before finalizing requirements.`,
+        unresolvedRecipes,
+      };
+    } else {
+      uncertainty = {
+        mode: "exact",
+        isProvisional: false,
+        message: "Inventory coverage within selected scope is complete and all expanded recipes resolved cleanly.",
+        unresolvedRecipes: [],
+      };
+    }
 
     return {
       worldId: profile.worldId,
@@ -599,9 +1009,17 @@ export class AdvisorService {
       sampledAt: profile.sampledAt,
       data: {
         bom,
-        inventoryScope: inventory?.scope ?? null,
-        inventoryComplete: inventory?.complete ?? false,
-        omittedScopes: inventory?.omittedScopes ?? [],
+        inventory: bomInventory,
+        inventoryScope: inventorySnapshot?.scope ?? null,
+        inventoryComplete: inventorySnapshot?.complete ?? false,
+        omittedScopes: inventorySnapshot?.omittedScopes ?? [],
+        ...(resolvedRegionIds !== undefined ? { regionIds: resolvedRegionIds } : {}),
+        ...(validatedScopeOptions.includePlayer !== undefined
+          ? { includePlayer: validatedScopeOptions.includePlayer }
+          : {}),
+        ...(samplingWindow !== undefined ? { samplingWindow } : {}),
+        inventoryCoverage,
+        uncertainty,
       },
     };
   }
@@ -743,5 +1161,498 @@ export class AdvisorService {
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
     });
     return this.verifyActiveEnvelope(result, "before returning highlight result");
+  }
+
+  async regionList(input?: RegionListInput): Promise<DataEnvelope<RegionListResult>> {
+    if (input !== undefined && !isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "region_list input must be a plain object.");
+    }
+    const raw = input ?? {};
+    if (raw.sessionId !== undefined && typeof raw.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (raw.name !== undefined && typeof raw.name !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "name must be a string.");
+    }
+    if (raw.type !== undefined && typeof raw.type !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "type must be a string.");
+    }
+    if (raw.dimension !== undefined && typeof raw.dimension !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "dimension must be a string.");
+    }
+
+    const profile = await this.dataSource.getProfile(raw.sessionId);
+    const listed = this.regionStore.list(profile.data.world, raw);
+    await this.verifyActiveEnvelope(profile, "before returning region list");
+
+    return {
+      worldId: profile.worldId,
+      sessionId: profile.sessionId,
+      dataRevision: profile.dataRevision,
+      source: profile.source,
+      sampledAt: profile.sampledAt,
+      data: listed,
+    };
+  }
+
+  async regionEdit(input: RegionEditInput): Promise<DataEnvelope<RegionEditResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "region_edit input must be a plain object.");
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.fromPlayerPosition !== undefined && typeof input.fromPlayerPosition !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "fromPlayerPosition must be a boolean.");
+    }
+    if (input.fromCrosshair !== undefined && typeof input.fromCrosshair !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "fromCrosshair must be a boolean.");
+    }
+    if (input.fromPlayerPosition && input.fromCrosshair) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        "fromPlayerPosition and fromCrosshair cannot both be true."
+      );
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    let effectiveInput: RegionEditInput = input;
+
+    if (
+      input.target === "waypoint" &&
+      input.action === "create" &&
+      (input.fromPlayerPosition === true || input.fromCrosshair === true)
+    ) {
+      const ctx = await this.dataSource.getPlayerContext(profile.sessionId);
+      this.assertEnvelopeMatches(ctx, profile, "while resolving waypoint coordinates");
+
+      if (input.fromPlayerPosition === true) {
+        if (
+          input.dimension !== undefined &&
+          input.dimension.trim().length > 0 &&
+          input.dimension.trim() !== ctx.data.dimension
+        ) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `Requested dimension "${input.dimension}" conflicts with player's current dimension "${ctx.data.dimension}".`,
+            { reason: "cross_dimension_bounds" }
+          );
+        }
+        effectiveInput = {
+          ...input,
+          dimension: ctx.data.dimension,
+          position: input.position ?? {
+            x: Math.floor(ctx.data.position.x),
+            y: Math.floor(ctx.data.position.y),
+            z: Math.floor(ctx.data.position.z),
+          },
+          source: input.source ?? { backend: "player_position" },
+        };
+      } else {
+        const lookingAt = ctx.data.lookingAt;
+        if (!lookingAt) {
+          throw new AdvisorError(
+            "NOT_FOUND",
+            "No block is currently under the player's crosshair to create a waypoint from.",
+            { reason: "crosshair_empty" }
+          );
+        }
+        const crosshairDim = lookingAt.dimension ?? ctx.data.dimension;
+        if (
+          input.dimension !== undefined &&
+          input.dimension.trim().length > 0 &&
+          input.dimension.trim() !== crosshairDim
+        ) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `Requested dimension "${input.dimension}" conflicts with crosshair target dimension "${crosshairDim}".`,
+            { reason: "cross_dimension_bounds" }
+          );
+        }
+        effectiveInput = {
+          ...input,
+          dimension: crosshairDim,
+          position: input.position ?? {
+            x: lookingAt.x,
+            y: lookingAt.y,
+            z: lookingAt.z,
+          },
+          source: input.source ?? { backend: "crosshair", blockId: lookingAt.blockId },
+        };
+      }
+      await this.verifyActiveEnvelope(profile, "before writing waypoint to regions archive");
+    }
+
+    const result = await this.regionStore.edit(
+      profile.data.world,
+      effectiveInput,
+      profile.data.dimensions
+    );
+    await this.verifyActiveEnvelope(profile, "before returning region edit result");
+
+    return {
+      worldId: profile.worldId,
+      sessionId: profile.sessionId,
+      dataRevision: profile.dataRevision,
+      source: profile.source,
+      sampledAt: profile.sampledAt,
+      data: result,
+    };
+  }
+
+  async regionInspect(input: RegionInspectInput): Promise<DataEnvelope<RegionInspectResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "region_inspect input must be a plain object.");
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (!Array.isArray(input.regionIds) || input.regionIds.length === 0) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        "regionIds must be a non-empty array of non-empty region ID strings."
+      );
+    }
+    const normalizedRegionIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < input.regionIds.length; i += 1) {
+      const rawId = input.regionIds[i];
+      if (typeof rawId !== "string" || rawId.trim().length === 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `regionIds[${i}] must be a non-empty string.`
+        );
+      }
+      const trimmed = rawId.trim();
+      if (!seenIds.has(trimmed)) {
+        seenIds.add(trimmed);
+        normalizedRegionIds.push(trimmed);
+      }
+    }
+
+    let normalizedFilter: RegionDeviceFilter | undefined;
+    if (input.deviceFilter !== undefined) {
+      if (!isPlainObject(input.deviceFilter)) {
+        throw new AdvisorError("INVALID_ARGUMENT", "deviceFilter must be a plain object.");
+      }
+      const df: RegionDeviceFilter = {};
+      if (input.deviceFilter.blockId !== undefined) {
+        if (
+          typeof input.deviceFilter.blockId !== "string" ||
+          input.deviceFilter.blockId.trim().length === 0
+        ) {
+          throw new AdvisorError("INVALID_ARGUMENT", "deviceFilter.blockId must be a non-empty string.");
+        }
+        df.blockId = input.deviceFilter.blockId.trim();
+      }
+      if (input.deviceFilter.kind !== undefined) {
+        if (
+          typeof input.deviceFilter.kind !== "string" ||
+          input.deviceFilter.kind.trim().length === 0
+        ) {
+          throw new AdvisorError("INVALID_ARGUMENT", "deviceFilter.kind must be a non-empty string.");
+        }
+        df.kind = input.deviceFilter.kind.trim();
+      }
+      if (input.deviceFilter.category !== undefined) {
+        if (
+          input.deviceFilter.category !== "storage" &&
+          input.deviceFilter.category !== "machine" &&
+          input.deviceFilter.category !== "proxy_controller"
+        ) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            'deviceFilter.category must be "storage", "machine", or "proxy_controller".'
+          );
+        }
+        df.category = input.deviceFilter.category;
+      }
+      if (Object.keys(df).length > 0) {
+        normalizedFilter = df;
+      }
+    }
+
+    const page = input.page ?? 0;
+    if (typeof page !== "number" || !Number.isInteger(page) || page < 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", "page must be a non-negative integer.");
+    }
+    const limit = input.limit ?? 20;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new AdvisorError("INVALID_ARGUMENT", "limit must be an integer between 1 and 100.");
+    }
+    let cursor: string | undefined;
+    if (input.cursor !== undefined) {
+      if (typeof input.cursor !== "string" || input.cursor.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "cursor must be a non-empty string.");
+      }
+      cursor = input.cursor.trim();
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (
+      !profile.data.capabilities.includes("world.inspect_area") ||
+      typeof this.dataSource.scanRegion !== "function"
+    ) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'The active data source does not support region inspection ("world.inspect_area").',
+        { requiredCapability: "world.inspect_area" }
+      );
+    }
+
+    const listed = this.regionStore.list(profile.data.world);
+    const byId = new Map(listed.regions.map((r) => [r.id, r]));
+    const resolvedRecords = normalizedRegionIds.map((id) => {
+      const found = byId.get(id);
+      if (!found) {
+        throw new AdvisorError("NOT_FOUND", `Region "${id}" was not found in active world.`);
+      }
+      return found;
+    });
+
+    const dimensions = new Set(resolvedRecords.map((r) => r.dimension));
+    if (dimensions.size > 1) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `All regionIds in a single region_inspect call must share one dimension (found: ${[...dimensions].join(", ")}).`,
+        {
+          reason: "cross_dimension_regions",
+          dimensions: [...dimensions],
+        }
+      );
+    }
+
+    const resolvedTargets: ResolvedRegionTarget[] = resolvedRecords.map((r) => ({
+      id: r.id,
+      name: r.name,
+      type: r.type,
+      dimension: r.dimension,
+      geometry: r.geometry,
+      ...(r.color ? { color: r.color } : {}),
+    }));
+    const regionMeta: RegionInspectRegionMeta[] = resolvedRecords.map((r) => ({
+      id: r.id,
+      name: r.name,
+      type: r.type,
+      dimension: r.dimension,
+    }));
+
+    const scanRes = await this.dataSource.scanRegion({
+      sessionId: profile.sessionId,
+      regionsRevision: listed.revision,
+      regions: resolvedTargets,
+      mode: "devices",
+      ...(normalizedFilter ? { deviceFilter: normalizedFilter } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
+      page,
+      limit,
+    });
+
+    this.assertEnvelopeMatches(scanRes, profile, "while inspecting regions");
+    await this.verifyActiveEnvelope(profile, "before returning region inspection");
+
+    const postList = this.regionStore.list(profile.data.world);
+    if (postList.revision !== listed.revision) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Regions archive revision changed during inspection (${listed.revision} -> ${postList.revision}); retry region_inspect.`,
+        {
+          reason: "revision_conflict",
+          expectedRevision: listed.revision,
+          currentRevision: postList.revision,
+          worldId: profile.worldId,
+        }
+      );
+    }
+
+    const devices = scanRes.data.devices ?? [];
+    const totalDevices = scanRes.data.pagination.totalDevices ?? devices.length;
+
+    return {
+      worldId: profile.worldId,
+      sessionId: profile.sessionId,
+      dataRevision: profile.dataRevision,
+      source: profile.source,
+      sampledAt: scanRes.sampledAt,
+      data: {
+        regionsRevision: scanRes.data.regionsRevision,
+        regions: regionMeta,
+        samplingWindow: scanRes.data.coverage.samplingWindow,
+        ordinaryBlocksNote: scanRes.data.coverage.ordinaryBlocksNote,
+        deviceSummary: scanRes.data.deviceSummary ?? [],
+        devices,
+        pagination: {
+          page: scanRes.data.pagination.page,
+          pageSize: scanRes.data.pagination.pageSize,
+          totalDevices,
+          hasMorePages: scanRes.data.pagination.hasMorePages,
+        },
+        coverage: scanRes.data.coverage,
+        scanCursor: scanRes.data.scanCursor,
+        hasMoreBatches: scanRes.data.hasMoreBatches,
+        ...(scanRes.data.warnings && scanRes.data.warnings.length > 0
+          ? { warnings: scanRes.data.warnings }
+          : {}),
+      },
+    };
+  }
+
+  async uiMapOverlay(input: UiMapOverlayInput): Promise<DataEnvelope<UiMapOverlayResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "ui_map_overlay input must be a plain object.");
+    }
+    if (
+      input.action !== "show" &&
+      input.action !== "clear" &&
+      input.action !== "import_frontiers"
+    ) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'action must be "show", "clear", or "import_frontiers".'
+      );
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+
+    if (input.action === "import_frontiers") {
+      if (
+        input.dimension !== undefined &&
+        (typeof input.dimension !== "string" || input.dimension.trim().length === 0)
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "dimension must be a non-empty string.");
+      }
+      if (!this.dataSource.importMapFrontiers) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          "The active data source does not support MapFrontiers import (ui.map_import)."
+        );
+      }
+      const imported: DataEnvelope<MapImportFrontiersResult> =
+        await this.dataSource.importMapFrontiers({
+          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+          ...(input.dimension !== undefined ? { dimension: input.dimension.trim() } : {}),
+        });
+      return this.verifyActiveEnvelope(imported, "before returning MapFrontiers import result");
+    }
+
+    if (!this.dataSource.mapOverlay) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "The active data source does not support map overlay (ui.map_overlay). Use coordinate-based region_edit and ui_highlight as fallback.",
+        { fallbackTool: "ui_highlight" }
+      );
+    }
+
+    if (input.action === "clear") {
+      try {
+        const cleared: DataEnvelope<MapOverlayResult> = await this.dataSource.mapOverlay({
+          action: "clear",
+          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+        });
+        return this.verifyActiveEnvelope(cleared, "before returning map overlay clear result");
+      } catch (err) {
+        if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+          throw new AdvisorError(
+            "CAPABILITY_UNAVAILABLE",
+            `${err.message} Fallback: use ui_highlight to mark region corners or waypoints in world space.`,
+            { ...err.details, fallbackTool: "ui_highlight" }
+          );
+        }
+        throw err;
+      }
+    }
+
+    if (input.regionIds !== undefined) {
+      if (
+        !Array.isArray(input.regionIds) ||
+        !input.regionIds.every((id) => typeof id === "string" && id.trim().length > 0)
+      ) {
+        throw new AdvisorError("INVALID_ARGUMENT", "regionIds must be an array of non-empty strings.");
+      }
+    }
+    if (input.waypointIds !== undefined) {
+      if (
+        !Array.isArray(input.waypointIds) ||
+        !input.waypointIds.every((id) => typeof id === "string" && id.trim().length > 0)
+      ) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "waypointIds must be an array of non-empty strings."
+        );
+      }
+    }
+    if (
+      input.activeFloorY !== undefined &&
+      (typeof input.activeFloorY !== "number" || !Number.isInteger(input.activeFloorY))
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "activeFloorY must be an integer.");
+    }
+    if (input.includeWaypoints !== undefined && typeof input.includeWaypoints !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "includeWaypoints must be a boolean.");
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    const listed = this.regionStore.list(profile.data.world);
+
+    let selectedRegions = listed.regions;
+    if (input.regionIds !== undefined) {
+      const byId = new Map(listed.regions.map((r) => [r.id, r]));
+      selectedRegions = input.regionIds.map((rawId) => {
+        const id = rawId.trim();
+        const found = byId.get(id);
+        if (!found) {
+          throw new AdvisorError("NOT_FOUND", `Region "${id}" was not found in active world.`);
+        }
+        return found;
+      });
+    }
+
+    const includeWaypoints = input.includeWaypoints ?? true;
+    let selectedWaypoints: WaypointRecord[] = [];
+    if (includeWaypoints) {
+      if (input.waypointIds !== undefined) {
+        const byId = new Map(listed.waypoints.map((w) => [w.id, w]));
+        selectedWaypoints = input.waypointIds.map((rawId) => {
+          const id = rawId.trim();
+          const found = byId.get(id);
+          if (!found) {
+            throw new AdvisorError("NOT_FOUND", `Waypoint "${id}" was not found in active world.`);
+          }
+          return found;
+        });
+      } else {
+        selectedWaypoints = listed.waypoints;
+      }
+    }
+
+    const resolvedRegions: ResolvedRegionTarget[] = selectedRegions.map((r) => ({
+      id: r.id,
+      name: r.name,
+      type: r.type,
+      dimension: r.dimension,
+      geometry: r.geometry,
+      ...(r.color ? { color: r.color } : {}),
+    }));
+
+    try {
+      const shown: DataEnvelope<MapOverlayResult> = await this.dataSource.mapOverlay({
+        action: "show",
+        sessionId: profile.sessionId,
+        ...(input.activeFloorY !== undefined ? { activeFloorY: input.activeFloorY } : {}),
+        regions: resolvedRegions,
+        waypoints: selectedWaypoints,
+      });
+      return this.verifyActiveEnvelope(shown, "before returning map overlay result");
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          `${err.message} Fallback: use ui_highlight to mark region corners or waypoints in world space.`,
+          { ...err.details, fallbackTool: "ui_highlight" }
+        );
+      }
+      throw err;
+    }
   }
 }

@@ -50,18 +50,18 @@ import java.util.regex.Pattern;
  * Never force-loads chunks; slices main-thread work at 16 candidates or 2ms per slice.
  */
 public final class NearbyScanner {
-    private static final int MAX_CHUNKS_PER_BATCH = 64;
-    private static final int MAX_CANDIDATES_PER_BATCH = 256;
-    private static final int MAX_CANDIDATES_PER_SLICE = 16;
-    private static final long MAX_SLICE_NANOS = 2_000_000L; // 2 ms
-    private static final long SLICE_YIELD_MS = 50L;
-    private static final long CURSOR_TTL_MS = 30_000L;
-    private static final int PROXY_SLOT_THRESHOLD = 256;
+    static final int MAX_CHUNKS_PER_BATCH = 64;
+    static final int MAX_CANDIDATES_PER_BATCH = 256;
+    static final int MAX_CANDIDATES_PER_SLICE = 16;
+    static final long MAX_SLICE_NANOS = 2_000_000L; // 2 ms
+    static final long SLICE_YIELD_MS = 50L;
+    static final long CURSOR_TTL_MS = 30_000L;
+    static final int PROXY_SLOT_THRESHOLD = 256;
 
-    private static final Pattern MACHINE_ID_PATTERN = Pattern.compile(
+    static final Pattern MACHINE_ID_PATTERN = Pattern.compile(
             "furnace|smelter|crusher|pulverizer|macerator|press|assembler|inscriber|infuser|enricher|compressor|centrifuge|alloy|machine|generator|reactor",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern PROXY_ID_PATTERN = Pattern.compile(
+    static final Pattern PROXY_ID_PATTERN = Pattern.compile(
             "controller|storage_link|drawer_controller|network_receiver|me_interface|me_drive|me_chest|external_storage|storage_bus",
             Pattern.CASE_INSENSITIVE);
 
@@ -611,7 +611,7 @@ public final class NearbyScanner {
                 hasUnverifiedDistinct, exclusionReason, agg, localWarnings));
     }
 
-    private static String classifyCategory(
+    static String classifyCategory(
             String blockId, BlockEntity be, int totalSlots, boolean hasFluid, boolean hasEnergy
     ) {
         if (PROXY_ID_PATTERN.matcher(blockId).find() || totalSlots > PROXY_SLOT_THRESHOLD) {
@@ -636,7 +636,7 @@ public final class NearbyScanner {
         return "machine";
     }
 
-    private static String classifyKind(String blockId, BlockEntity be) {
+    static String classifyKind(String blockId, BlockEntity be) {
         if (be instanceof ChestBlockEntity) return "chest";
         if (be instanceof BarrelBlockEntity) return "barrel";
         if (be instanceof ShulkerBoxBlockEntity) return "shulker_box";
@@ -648,7 +648,7 @@ public final class NearbyScanner {
         return "container";
     }
 
-    private static Map<String, JsonObject> filterItems(
+    static Map<String, JsonObject> filterItems(
             Map<String, JsonObject> items, String itemIdFilter, String componentsKeyFilter
     ) {
         if (itemIdFilter == null && componentsKeyFilter == null) {
@@ -666,7 +666,7 @@ public final class NearbyScanner {
         return out;
     }
 
-    private static void mergeAggregatedItem(Map<String, JsonObject> target, String key, JsonObject src) {
+    static void mergeAggregatedItem(Map<String, JsonObject> target, String key, JsonObject src) {
         JsonObject existing = target.get(key);
         if (existing != null) {
             existing.addProperty("count", Json.i(existing, "count", 0) + Json.i(src, "count", 0));
@@ -703,7 +703,7 @@ public final class NearbyScanner {
         return arr;
     }
 
-    private static JsonObject skipEntry(BlockPos pos, String blockId, String reason) {
+    static JsonObject skipEntry(BlockPos pos, String blockId, String reason) {
         JsonObject o = Json.obj();
         o.add("position", BlockInspector.posJson(pos.getX(), pos.getY(), pos.getZ()));
         if (blockId != null) o.addProperty("blockId", blockId);
@@ -711,25 +711,25 @@ public final class NearbyScanner {
         return o;
     }
 
-    private static void assertPrivateSingleplayer(MinecraftServer server) {
+    static void assertPrivateSingleplayer(MinecraftServer server) {
         if (server.isPublished()) {
             throw new IllegalStateException(
                     "world is open to LAN; MineAgent nearby scan is disabled outside private singleplayer");
         }
     }
 
-    private static void assertActiveSession(MinecraftServer server, String expectedSessionId) {
+    static void assertActiveSession(MinecraftServer server, String expectedSessionId) {
         assertPrivateSingleplayer(server);
         if (!equalsNullable(expectedSessionId, GameBridge.worldSessionId())) {
             throw new IllegalStateException("world session changed during nearby scan; aborting");
         }
     }
 
-    private static double distToBlock(Vec3 eye, BlockPos pos) {
+    static double distToBlock(Vec3 eye, BlockPos pos) {
         return GameBridge.round(eye.distanceTo(new Vec3(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)));
     }
 
-    private static String computeDirection(int ox, int oy, int oz, int tx, int ty, int tz) {
+    static String computeDirection(int ox, int oy, int oz, int tx, int ty, int tz) {
         int dx = tx - ox;
         int dy = ty - oy;
         int dz = tz - oz;
@@ -749,17 +749,17 @@ public final class NearbyScanner {
         return "west";
     }
 
-    private static String normalizeFilter(String s) {
+    static String normalizeFilter(String s) {
         if (s == null) return null;
         String trimmed = s.trim();
         return trimmed.isEmpty() ? null : trimmed;
     }
 
-    private static boolean equalsNullable(String a, String b) {
+    static boolean equalsNullable(String a, String b) {
         return a == null ? b == null : a.equals(b);
     }
 
-    private static int clamp(int val, int min, int max) {
+    static int clamp(int val, int min, int max) {
         return Math.max(min, Math.min(max, val));
     }
 }

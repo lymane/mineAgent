@@ -4,23 +4,40 @@ import type {
   BlockInspectResult,
   Capability,
   DataEnvelope,
+  DeviceSummaryEntry,
+  DimensionBounds,
   GameDataSource,
   HighlightInput,
   HighlightResult,
+  ImportedFrontierEntry,
   InventoryQueryOptions,
   InventorySnapshot,
   ItemStack,
+  MapImportFrontiersInput,
+  MapImportFrontiersResult,
+  MapOverlayDataSourceInput,
+  MapOverlayResult,
   NearbyContainerSource,
+  OmittedScopeReason,
   PackProfile,
   PlayerContext,
   QuestProgress,
   RecipeQueryInput,
   RecipeQueryResult,
   RecipeRecord,
+  RegionDeviceEntry,
+  RegionInspectRegionMeta,
+  RegionInventoryDetails,
+  RegionScanResult,
+  ResolvedRegionTarget,
+  ScanRegionInput,
+  UnverifiedSourceDetail,
+  WaypointRecord,
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
 import { normalizeInventoryScope } from "./inventory-scope.js";
+import { isBlockInGeometry, isBlockInPolygonXZ } from "./regions.js";
 import { computeWorkspaceId } from "./workspace.js";
 
 export type MockScenario =
@@ -84,12 +101,23 @@ const BASE_RECIPES: RecipeRecord[] = [
     outputs: [{ itemId: "pack:cycle_b", amount: 1 }],
     source: "runtime:RecipeManager",
   },
+  {
+    recipeId: "minecraft:hopper",
+    process: "minecraft:crafting_shaped",
+    inputs: [
+      { itemId: "minecraft:iron_ingot", candidates: ["minecraft:iron_ingot"], amount: 5 },
+      { itemId: "minecraft:chest", candidates: ["minecraft:chest"], amount: 1 },
+    ],
+    outputs: [{ itemId: "minecraft:hopper", amount: 1 }],
+    source: "runtime:RecipeManager",
+  },
 ];
 
 const LOCALIZED_NAMES: Record<string, string[]> = {
   "pack:iron_plate": ["铁板", "iron plate"],
   "pack:iron_gear": ["铁齿轮", "iron gear"],
   "minecraft:iron_ingot": ["铁锭", "iron ingot"],
+  "minecraft:hopper": ["漏斗", "hopper"],
 };
 
 interface ScenarioState {
@@ -102,26 +130,81 @@ interface ScenarioState {
   quests: QuestProgress | null;
 }
 
+export interface MockDataSourceOptions {
+  mapModsEnabled?: boolean;
+  saveFingerprint?: string;
+}
+
+export interface MockRegionScanFaults {
+  barrelFault?: "unloaded_chunk" | "locked_container";
+  forceAllChunksUnloaded?: boolean;
+  playerInventoryUnreadable?: boolean;
+}
+
+const DEFAULT_MOCK_DIMENSIONS: DimensionBounds[] = [
+  { id: "minecraft:overworld", minY: -64, maxY: 319 },
+  { id: "minecraft:the_nether", minY: 0, maxY: 255 },
+  { id: "minecraft:the_end", minY: 0, maxY: 255 },
+];
+
+const DEFAULT_MOCK_FRONTIERS: ImportedFrontierEntry[] = [
+  {
+    sourceFrontierId: "11111111-2222-3333-4444-555555555555",
+    name: "Base Warehouse Boundary",
+    dimension: "minecraft:overworld",
+    color: "#38BDF8",
+    frontierType: "GLOBAL",
+    shapeType: "VERTEX",
+    vertices: [
+      { x: 96, z: -24 },
+      { x: 112, z: -24 },
+      { x: 112, z: -12 },
+      { x: 96, z: -12 },
+    ],
+    importable: true,
+  },
+  {
+    sourceFrontierId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    name: "Chunk Claim Perimeter",
+    dimension: "minecraft:overworld",
+    color: "#F59E0B",
+    frontierType: "PERSONAL",
+    shapeType: "CHUNK",
+    chunkCount: 4,
+    importable: false,
+    reason: "Only VERTEX frontiers can be directly imported as polygon regions.",
+  },
+];
+
 function createMockSessionId(): string {
   return `mock-session-${randomUUID()}`;
 }
 
-function buildScenario(scenario: MockScenario, sessionId: string): ScenarioState {
+function buildScenario(
+  scenario: MockScenario,
+  sessionId: string,
+  saveFingerprint?: string
+): ScenarioState {
   const defaultCapabilities: Capability[] = [
     "player.state",
     "player.equipment",
     "world.inspect_block",
+    "world.inspect_area",
     "recipes.query",
     "storage.snapshot",
     "storage.nearby",
+    "storage.regions",
     "quests.progress",
     "ui.highlight",
+    "ui.map_overlay",
+    "ui.map_import",
   ];
 
   const baseWorld: WorldIdentity = {
     instancePath: "C:/MC/instances/TechPack-1.21.1",
     savePath: "saves/My Tech World",
     displayName: "My Tech World",
+    ...(saveFingerprint ? { saveFingerprint } : {}),
     isSingleplayer: true,
     openToLan: false,
   };
@@ -137,8 +220,10 @@ function buildScenario(scenario: MockScenario, sessionId: string): ScenarioState
       },
       capabilities: [
         "player.state",
+        "world.inspect_area",
         "recipes.query",
         "storage.snapshot",
+        "storage.regions",
         "quests.progress",
       ],
       recipes: BASE_RECIPES,
@@ -194,10 +279,14 @@ function buildScenario(scenario: MockScenario, sessionId: string): ScenarioState
         "player.state",
         "player.equipment",
         "world.inspect_block",
+        "world.inspect_area",
         "recipes.query",
         "storage.snapshot",
         "storage.nearby",
+        "storage.regions",
         "ui.highlight",
+        "ui.map_overlay",
+        "ui.map_import",
       ],
       recipes: BASE_RECIPES,
       inventory: {
@@ -235,7 +324,10 @@ function buildScenario(scenario: MockScenario, sessionId: string): ScenarioState
     recipes: BASE_RECIPES,
     inventory: {
       scope: "player_inventory",
-      items: [{ itemId: "minecraft:iron_ingot", count: 5, displayName: "铁锭" }],
+      items: [
+        { itemId: "minecraft:iron_ingot", count: 5, displayName: "铁锭" },
+        { itemId: "minecraft:chest", count: 8, displayName: "箱子" },
+      ],
       omittedScopes: ["ae2_network"],
       complete: false,
     },
@@ -298,31 +390,110 @@ export class MockDataSource implements GameDataSource {
   private currentScenario: MockScenario;
   private state: ScenarioState;
   private activeHighlightCount = 0;
+  private mapModsEnabled: boolean;
+  private customSaveFingerprint?: string;
+  private shownMapRegions: ResolvedRegionTarget[] = [];
+  private shownMapWaypoints: WaypointRecord[] = [];
+  private mockFrontiers: ImportedFrontierEntry[] = structuredClone(DEFAULT_MOCK_FRONTIERS);
+  private regionScanFaults?: MockRegionScanFaults;
+  private scanCursors = new Map<
+    string,
+    {
+      sessionId: string;
+      dataRevision: number;
+      dimension: string;
+      regionsRevision: number;
+      regionsSignature: string;
+      remainingChunks: Array<{ cx: number; cz: number }>;
+      seenIds: Set<string>;
+      expiresAtMs: number;
+    }
+  >();
 
-  constructor(scenario: MockScenario = "default") {
+  constructor(scenario: MockScenario = "default", options?: MockDataSourceOptions) {
     this.currentScenario = scenario;
-    this.state = buildScenario(scenario, createMockSessionId());
+    this.mapModsEnabled = options?.mapModsEnabled ?? true;
+    this.customSaveFingerprint = options?.saveFingerprint;
+    this.state = buildScenario(scenario, createMockSessionId(), this.customSaveFingerprint);
   }
 
   /** Simulates switching worlds/saves and invalidating the previous sessionId. */
   switchScenario(scenario: MockScenario): string {
     this.currentScenario = scenario;
     this.activeHighlightCount = 0;
-    this.state = buildScenario(scenario, createMockSessionId());
+    this.shownMapRegions = [];
+    this.shownMapWaypoints = [];
+    this.regionScanFaults = undefined;
+    this.scanCursors.clear();
+    this.state = buildScenario(scenario, createMockSessionId(), this.customSaveFingerprint);
     return this.state.sessionId;
+  }
+
+  /** Fault-injection hook for testing M9 partial/unreadable region scans (B4). */
+  setRegionScanFaults(faults: MockRegionScanFaults | undefined): void {
+    this.regionScanFaults = faults ? { ...faults } : undefined;
+    this.scanCursors.clear();
   }
 
   /** Simulates restarting/reloading the same world: worldId stays identical, sessionId updates. */
   restartWorld(): string {
     this.activeHighlightCount = 0;
-    this.state = buildScenario(this.currentScenario, createMockSessionId());
+    this.shownMapRegions = [];
+    this.shownMapWaypoints = [];
+    this.scanCursors.clear();
+    this.state = buildScenario(this.currentScenario, createMockSessionId(), this.customSaveFingerprint);
     return this.state.sessionId;
+  }
+
+  /** Simulates uninstalling/installing map mods (JourneyMap & MapFrontiers). */
+  setMapModsEnabled(enabled: boolean): void {
+    this.mapModsEnabled = enabled;
+    if (!enabled) {
+      this.shownMapRegions = [];
+      this.shownMapWaypoints = [];
+    }
+  }
+
+  /** Simulates same-path world recreation with a new saveFingerprint (rotates sessionId). */
+  setSaveFingerprint(fingerprint: string | undefined): string {
+    this.customSaveFingerprint = fingerprint;
+    this.activeHighlightCount = 0;
+    this.shownMapRegions = [];
+    this.shownMapWaypoints = [];
+    this.scanCursors.clear();
+    this.state = buildScenario(this.currentScenario, createMockSessionId(), this.customSaveFingerprint);
+    return this.state.sessionId;
+  }
+
+  setMockFrontiers(frontiers: ImportedFrontierEntry[]): void {
+    this.mockFrontiers = structuredClone(frontiers);
+  }
+
+  getMapOverlayState(): { regions: ResolvedRegionTarget[]; waypoints: WaypointRecord[] } {
+    return {
+      regions: structuredClone(this.shownMapRegions),
+      waypoints: structuredClone(this.shownMapWaypoints),
+    };
   }
 
   /** Simulates a /reload datapack change bumping dataRevision. */
   bumpDataRevision(): number {
     this.state.dataRevision += 1;
+    this.scanCursors.clear();
     return this.state.dataRevision;
+  }
+
+  /** Alias for bumpDataRevision() simulating /reload invalidating scan cursors. */
+  reloadData(): number {
+    return this.bumpDataRevision();
+  }
+
+  /** Simulates opening or closing LAN on the active world. */
+  setOpenToLan(openToLan: boolean): void {
+    this.state.world = { ...this.state.world, openToLan };
+    if (openToLan) {
+      this.scanCursors.clear();
+    }
   }
 
   getCurrentWorldId(): string {
@@ -335,6 +506,13 @@ export class MockDataSource implements GameDataSource {
 
   getCurrentDataRevision(): number {
     return this.state.dataRevision;
+  }
+
+  private getEffectiveCapabilities(): Capability[] {
+    if (this.mapModsEnabled) {
+      return [...this.state.capabilities];
+    }
+    return this.state.capabilities.filter((c) => c !== "ui.map_overlay" && c !== "ui.map_import");
   }
 
   private assertSession(sessionId?: string): void {
@@ -353,9 +531,10 @@ export class MockDataSource implements GameDataSource {
   }
 
   private assertCapability(cap: Capability): void {
-    if (!this.state.capabilities.includes(cap)) {
+    const caps = this.getEffectiveCapabilities();
+    if (!caps.includes(cap)) {
       throw new AdvisorError("CAPABILITY_UNAVAILABLE", `Capability "${cap}" is not available.`, {
-        available: this.state.capabilities,
+        available: caps,
       });
     }
   }
@@ -373,6 +552,7 @@ export class MockDataSource implements GameDataSource {
 
   async getProfile(sessionId?: string): Promise<DataEnvelope<PackProfile>> {
     this.assertSession(sessionId);
+    const caps = this.getEffectiveCapabilities();
     return this.wrap({
       world: { ...this.state.world },
       mcVersion: "1.21.1",
@@ -381,11 +561,18 @@ export class MockDataSource implements GameDataSource {
       mods: [
         { id: "minecraft", version: "1.21.1" },
         { id: "neoforge", version: "21.1.233" },
-        ...(this.state.capabilities.includes("quests.progress")
+        ...(caps.includes("quests.progress")
           ? [{ id: "ftbquests", version: "2101.1.0" }]
           : []),
+        ...(caps.includes("ui.map_overlay")
+          ? [{ id: "journeymap", version: "6.0.11" }]
+          : []),
+        ...(caps.includes("ui.map_import")
+          ? [{ id: "mapfrontiers", version: "3.0.0-beta.15" }]
+          : []),
       ],
-      capabilities: [...this.state.capabilities],
+      capabilities: caps,
+      dimensions: structuredClone(DEFAULT_MOCK_DIMENSIONS),
       coverage: {
         recipes: "full_snapshot",
         notes: ["Mock dataset with Tag candidates, catalyst, probabilistic output, and cycle sample."],
@@ -853,6 +1040,258 @@ export class MockDataSource implements GameDataSource {
     this.assertSession(sessionId);
     this.assertCapability("storage.snapshot");
 
+    if (requestedScope === "regions") {
+      this.assertCapability("storage.regions");
+      const resolvedRegions = options?.resolvedRegions;
+      if (!resolvedRegions || resolvedRegions.length === 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'regionIds / resolvedRegions must be a non-empty array when scope is "regions".'
+        );
+      }
+
+      const drainAll = options?.cursor === undefined;
+      const displayPage = options?.page ?? 0;
+      const displayLimit = options?.limit ?? 20;
+
+      const seenStorage = new Map<string, NearbyContainerSource>();
+      const seenMachines = new Map<string, NearbyContainerSource>();
+      const seenProxies = new Map<string, NearbyContainerSource>();
+      const unloadedDirSet = new Set<string>();
+      const skippedSources: Array<{ position: { x: number; y: number; z: number }; blockId?: string; skipReason: string }> = [];
+      const unverifiedDetails: UnverifiedSourceDetail[] = [];
+      const warnings: string[] = [];
+
+      let firstScan: RegionScanResult | null = null;
+      let nextCursor: string | undefined = options?.cursor;
+      let requestedChunks = 0;
+      let loadedChunks = 0;
+      let unloadedChunks = 0;
+      let scannedCandidates = 0;
+      let skippedCandidates = 0;
+      let unverifiedSources = 0;
+      let slices = 0;
+      let maxSliceMs = 0;
+      let totalMs = 0;
+      let lastCompletedAt = new Date().toISOString();
+      let truncated = false;
+      let finalScanCursor: string | null = null;
+      let finalHasMoreBatches = false;
+
+      const mergeSrc = (map: Map<string, NearbyContainerSource>, src: NearbyContainerSource) => {
+        const prev = map.get(src.sourceId);
+        if (!prev) {
+          map.set(src.sourceId, structuredClone(src));
+          return;
+        }
+        const ids = new Set<string>([...(prev.regionIds ?? []), ...(src.regionIds ?? [])]);
+        prev.regionIds = [...ids];
+      };
+
+      for (let batch = 0; batch < (drainAll ? 16 : 1); batch += 1) {
+        const scanEnv = await this.scanRegion({
+          sessionId: this.state.sessionId,
+          regionsRevision: options?.regionsRevision ?? 0,
+          regions: resolvedRegions,
+          mode: "inventory",
+          ...(options?.itemId !== undefined ? { itemId: options.itemId } : {}),
+          ...(options?.componentsKey !== undefined ? { componentsKey: options.componentsKey } : {}),
+          ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
+          page: drainAll ? 0 : displayPage,
+          limit: drainAll ? 256 : displayLimit,
+        });
+        const payload = scanEnv.data;
+        if (!firstScan) firstScan = payload;
+
+        for (const s of payload.sources ?? []) mergeSrc(seenStorage, s);
+        for (const s of payload.machineSources ?? []) mergeSrc(seenMachines, s);
+        for (const s of payload.proxySources ?? []) mergeSrc(seenProxies, s);
+        for (const d of payload.coverage.unloadedDirections) unloadedDirSet.add(d);
+        for (const w of payload.warnings ?? []) {
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+        for (const sk of payload.coverage.skippedSources ?? []) skippedSources.push(sk);
+        for (const uv of payload.coverage.unverifiedSourceDetails ?? []) unverifiedDetails.push(uv);
+
+        requestedChunks += payload.coverage.requestedChunks;
+        loadedChunks += payload.coverage.loadedChunks;
+        unloadedChunks += payload.coverage.unloadedChunks;
+        scannedCandidates += payload.coverage.scannedCandidates;
+        skippedCandidates += payload.coverage.skippedCandidates;
+        unverifiedSources += payload.coverage.unverifiedSources;
+        slices += payload.coverage.stats?.slices ?? 0;
+        maxSliceMs = Math.max(maxSliceMs, payload.coverage.stats?.maxSliceMs ?? 0);
+        totalMs += payload.coverage.stats?.totalMs ?? 0;
+        lastCompletedAt = payload.coverage.samplingWindow.completedAt;
+        finalScanCursor = payload.scanCursor;
+        finalHasMoreBatches = payload.hasMoreBatches;
+        truncated = payload.coverage.truncated || finalHasMoreBatches;
+
+        if (!drainAll || !finalHasMoreBatches || !finalScanCursor) {
+          break;
+        }
+        nextCursor = finalScanCursor;
+      }
+
+      const allStorage = [...seenStorage.values()];
+      const allMachines = [...seenMachines.values()];
+      const allProxies = [...seenProxies.values()];
+
+      const useUpstreamItems = !drainAll && Array.isArray(firstScan?.items);
+      const agg = new Map<string, ItemStack>();
+      if (useUpstreamItems) {
+        for (const it of firstScan?.items ?? []) {
+          const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+          const prev = agg.get(key);
+          if (prev) prev.count += it.count;
+          else agg.set(key, { ...it });
+        }
+      } else {
+        for (const src of allStorage) {
+          for (const it of src.items) {
+            const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+            const prev = agg.get(key);
+            if (prev) prev.count += it.count;
+            else agg.set(key, { ...it });
+          }
+        }
+      }
+
+      const matchesFilter = (item: ItemStack): boolean => {
+        if (options?.itemId && item.itemId !== options.itemId) return false;
+        if (options?.componentsKey && item.componentsKey !== options.componentsKey) return false;
+        return true;
+      };
+
+      const playerReadable =
+        options?.includePlayer === true && !this.regionScanFaults?.playerInventoryUnreadable;
+      const playerItems = playerReadable
+        ? structuredClone(this.state.inventory.items.filter(matchesFilter))
+        : undefined;
+
+      const omittedScopeReasons: OmittedScopeReason[] = [
+        {
+          scope: "ae2_network",
+          reason: "AE2/RS storage networks are not directly readable by region container scan.",
+        },
+        {
+          scope: "backpacks",
+          reason: "Carried or nested backpacks are excluded from region container scan.",
+        },
+        {
+          scope: "machine_slots",
+          reason: "Machine input, fuel, and output slots are excluded from storage inventory by default.",
+        },
+        {
+          scope: "proxy_controllers",
+          reason: "Suspected storage proxy controllers are excluded to prevent double-counting.",
+        },
+        {
+          scope: "worn_equipment",
+          reason: "Worn armor and offhand equipment are excluded from inventory stock.",
+        },
+      ];
+      if (unloadedChunks > 0) {
+        omittedScopeReasons.push({
+          scope: "unloaded_chunks",
+          reason: `${unloadedChunks} intersecting chunk(s) were unloaded and not force-loaded.`,
+        });
+      }
+      if (unverifiedSources > 0) {
+        omittedScopeReasons.push({
+          scope: "unverified_sources",
+          reason: `${unverifiedSources} cross-boundary or partner-unloaded container source(s) could not be fully verified.`,
+        });
+      }
+      if (skippedCandidates > 0) {
+        omittedScopeReasons.push({
+          scope: "skipped_containers",
+          reason: `${skippedCandidates} candidate container(s) were skipped during scan (e.g. locked or ungenerated loot).`,
+        });
+      }
+      if (options?.includePlayer === true && !playerReadable) {
+        omittedScopeReasons.push({
+          scope: "player_inventory",
+          reason: "Player inventory could not be read during this query.",
+        });
+      }
+
+      const start = Math.min(displayPage * displayLimit, allStorage.length);
+      const end = Math.min(start + displayLimit, allStorage.length);
+      const displaySources = drainAll ? allStorage.slice(start, end) : allStorage;
+      const totalSources = drainAll
+        ? allStorage.length
+        : (firstScan?.pagination.totalSources ?? allStorage.length);
+      const hasMorePages = drainAll
+        ? end < allStorage.length
+        : Boolean(firstScan?.pagination.hasMorePages);
+
+      const samplingWindow = {
+        startedAt: firstScan?.coverage.samplingWindow.startedAt ?? lastCompletedAt,
+        completedAt: lastCompletedAt,
+      };
+      const regionMeta: RegionInspectRegionMeta[] = resolvedRegions.map((r) => ({
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        dimension: r.dimension,
+      }));
+      const regionsDetails: RegionInventoryDetails = {
+        regionIds: resolvedRegions.map((r) => r.id),
+        regionsRevision: firstScan?.regionsRevision ?? (options?.regionsRevision ?? 0),
+        regions: regionMeta,
+        coverage: {
+          requestedChunks,
+          loadedChunks,
+          unloadedChunks,
+          unloadedDirections: [...unloadedDirSet],
+          scannedCandidates,
+          skippedCandidates,
+          skippedSources,
+          unverifiedSources,
+          ...(unverifiedDetails.length > 0 ? { unverifiedSourceDetails: unverifiedDetails } : {}),
+          ordinaryBlocksNote:
+            firstScan?.coverage.ordinaryBlocksNote ??
+            "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.",
+          truncated,
+          completeWithinScope:
+            unloadedChunks === 0 &&
+            skippedCandidates === 0 &&
+            unverifiedSources === 0 &&
+            !finalHasMoreBatches,
+          samplingWindow,
+          stats: {
+            slices,
+            maxSliceMs,
+            totalMs: Math.round(totalMs * 100) / 100,
+          },
+        },
+        sources: displaySources,
+        machineSources: allMachines,
+        proxySources: allProxies,
+        ...(playerItems !== undefined ? { playerItems } : {}),
+        pagination: {
+          page: displayPage,
+          pageSize: displayLimit,
+          totalSources,
+          hasMorePages,
+        },
+        scanCursor: finalScanCursor,
+        hasMoreBatches: finalHasMoreBatches,
+        ...(warnings.length > 0 ? { warnings } : {}),
+        samplingWindow,
+      };
+
+      return this.wrap({
+        scope: "regions",
+        items: [...agg.values()],
+        omittedScopes: omittedScopeReasons.map((r) => r.scope),
+        omittedScopeReasons,
+        complete: false,
+        regions: regionsDetails,
+      });
+    }
+
     if (requestedScope === "nearby") {
       if (!this.state.capabilities.includes("storage.nearby")) {
         throw new AdvisorError(
@@ -1037,15 +1476,16 @@ export class MockDataSource implements GameDataSource {
     }
 
     const supportedScope = this.state.inventory.scope;
+    const supportedScopes: string[] = [supportedScope];
+    if (this.state.capabilities.includes("storage.nearby")) supportedScopes.push("nearby");
+    if (this.state.capabilities.includes("storage.regions")) supportedScopes.push("regions");
     if (requestedScope !== undefined && requestedScope !== supportedScope) {
       throw new AdvisorError(
         "CAPABILITY_UNAVAILABLE",
         `Inventory scope "${requestedScope}" is not available in mock scenario "${this.currentScenario}" (supported scope: "${supportedScope}").`,
         {
           requestedScope,
-          supportedScopes: this.state.capabilities.includes("storage.nearby")
-            ? [supportedScope, "nearby"]
-            : [supportedScope],
+          supportedScopes,
           scenario: this.currentScenario,
         }
       );
@@ -1193,5 +1633,714 @@ export class MockDataSource implements GameDataSource {
       throw new AdvisorError("NOT_FOUND", "No quest progress data available.");
     }
     return this.wrap(structuredClone(this.state.quests));
+  }
+
+  async mapOverlay(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>> {
+    this.assertSession(input.sessionId);
+    this.assertCapability("ui.map_overlay");
+
+    if (input.action === "clear") {
+      const clearedCount = this.shownMapRegions.length + this.shownMapWaypoints.length;
+      this.shownMapRegions = [];
+      this.shownMapWaypoints = [];
+      return this.wrap({
+        ok: true,
+        action: "clear",
+        shownRegions: 0,
+        shownWaypoints: 0,
+        clearedCount,
+      });
+    }
+
+    const floorY = input.activeFloorY;
+    const regions = (input.regions ?? []).filter((r) => {
+      if (floorY === undefined) return true;
+      return r.geometry.minY <= floorY && floorY <= r.geometry.maxY;
+    });
+    const waypoints = input.waypoints ?? [];
+    this.shownMapRegions = structuredClone(regions);
+    this.shownMapWaypoints = structuredClone(waypoints);
+    return this.wrap({
+      ok: true,
+      action: "show",
+      shownRegions: regions.length,
+      shownWaypoints: waypoints.length,
+    });
+  }
+
+  async importMapFrontiers(
+    input: MapImportFrontiersInput
+  ): Promise<DataEnvelope<MapImportFrontiersResult>> {
+    this.assertSession(input.sessionId);
+    this.assertCapability("ui.map_import");
+    const dimFilter = input.dimension?.trim();
+    const frontiers = dimFilter
+      ? this.mockFrontiers.filter((f) => f.dimension === dimFilter)
+      : this.mockFrontiers;
+    return this.wrap({
+      ok: true,
+      dimensionFilter: dimFilter ?? null,
+      frontiers: structuredClone(frontiers),
+    });
+  }
+
+  async scanRegion(input: ScanRegionInput): Promise<DataEnvelope<RegionScanResult>> {
+    this.assertSession(input.sessionId);
+    this.assertCapability("world.inspect_area");
+
+    if (!input.regions || input.regions.length === 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", "regions must be a non-empty array.");
+    }
+
+    const dimension = input.regions[0]!.dimension;
+    for (const r of input.regions) {
+      if (r.dimension !== dimension) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "All regions in scanRegion must belong to the same dimension.",
+          { reason: "cross_dimension_regions" }
+        );
+      }
+    }
+
+    const regionsSignature = JSON.stringify(
+      input.regions.map((r) => ({ id: r.id, dimension: r.dimension, geometry: r.geometry }))
+    );
+
+    const isPolygonIntersectingChunk = (
+      vertices: ReadonlyArray<{ x: number; z: number }>,
+      cx: number,
+      cz: number
+    ): boolean => {
+      const bx0 = cx * 16;
+      const bx1 = bx0 + 15;
+      const bz0 = cz * 16;
+      const bz1 = bz0 + 15;
+      const dx0 = cx * 32 + 1;
+      const dx1 = cx * 32 + 31;
+      const dz0 = cz * 32 + 1;
+      const dz1 = cz * 32 + 31;
+
+      // 1. Any doubled polygon vertex inside/on the doubled block-center box [32*cx+1..32*cx+31] x [32*cz+1..32*cz+31]
+      for (const v of vertices) {
+        const vx2 = v.x * 2;
+        const vz2 = v.z * 2;
+        if (vx2 >= dx0 && vx2 <= dx1 && vz2 >= dz0 && vz2 <= dz1) return true;
+      }
+
+      // 2. Any of the 4 doubled box corners inside/on polygon via block centers (16*cx,16*cz)..(16*cx+15,16*cz+15)
+      const chunkCorners: Array<[number, number]> = [
+        [bx0, bz0],
+        [bx1, bz0],
+        [bx1, bz1],
+        [bx0, bz1],
+      ];
+      for (const [bx, bz] of chunkCorners) {
+        if (isBlockInPolygonXZ(vertices, bx, bz)) {
+          return true;
+        }
+      }
+
+      // 3. Any doubled polygon edge (2*ax,2*az)->(2*bx,2*bz) intersects any of the 4 doubled box edges
+      const cross = (ax: number, az: number, bx: number, bz: number, px: number, pz: number) =>
+        (BigInt(bx) - BigInt(ax)) * (BigInt(pz) - BigInt(az)) -
+        (BigInt(bz) - BigInt(az)) * (BigInt(px) - BigInt(ax));
+      const onSeg = (ax: number, az: number, bx: number, bz: number, px: number, pz: number) =>
+        Math.min(ax, bx) <= px && px <= Math.max(ax, bx) && Math.min(az, bz) <= pz && pz <= Math.max(az, bz);
+      const segHit = (
+        ax: number,
+        az: number,
+        bx: number,
+        bz: number,
+        cx2: number,
+        cz2: number,
+        dx: number,
+        dz: number
+      ): boolean => {
+        const o1 = cross(ax, az, bx, bz, cx2, cz2);
+        const o2 = cross(ax, az, bx, bz, dx, dz);
+        const o3 = cross(cx2, cz2, dx, dz, ax, az);
+        const o4 = cross(cx2, cz2, dx, dz, bx, bz);
+        if (((o1 > 0n && o2 < 0n) || (o1 < 0n && o2 > 0n)) && ((o3 > 0n && o4 < 0n) || (o3 < 0n && o4 > 0n))) {
+          return true;
+        }
+        if (o1 === 0n && onSeg(ax, az, bx, bz, cx2, cz2)) return true;
+        if (o2 === 0n && onSeg(ax, az, bx, bz, dx, dz)) return true;
+        if (o3 === 0n && onSeg(cx2, cz2, dx, dz, ax, az)) return true;
+        if (o4 === 0n && onSeg(cx2, cz2, dx, dz, bx, bz)) return true;
+        return false;
+      };
+
+      const boxEdges: Array<[number, number, number, number]> = [
+        [dx0, dz0, dx1, dz0],
+        [dx1, dz0, dx1, dz1],
+        [dx1, dz1, dx0, dz1],
+        [dx0, dz1, dx0, dz0],
+      ];
+      for (let i = 0; i < vertices.length; i += 1) {
+        const a = vertices[i]!;
+        const b = vertices[(i + 1) % vertices.length]!;
+        const ax2 = a.x * 2;
+        const az2 = a.z * 2;
+        const bx2 = b.x * 2;
+        const bz2 = b.z * 2;
+        for (const [ex0, ez0, ex1, ez1] of boxEdges) {
+          if (segHit(ax2, az2, bx2, bz2, ex0, ez0, ex1, ez1)) return true;
+        }
+      }
+      return false;
+    };
+
+    const enumerateAllChunks = (): Array<{ cx: number; cz: number }> => {
+      const chunkMap = new Map<string, { cx: number; cz: number }>();
+      for (const r of input.regions) {
+        const bbox = r.geometry.kind === "cuboid" ? r.geometry : r.geometry.bbox;
+        const minCx = Math.floor(bbox.minX / 16);
+        const maxCx = Math.floor(bbox.maxX / 16);
+        const minCz = Math.floor(bbox.minZ / 16);
+        const maxCz = Math.floor(bbox.maxZ / 16);
+        for (let cx = minCx; cx <= maxCx; cx += 1) {
+          for (let cz = minCz; cz <= maxCz; cz += 1) {
+            if (r.geometry.kind === "polygon" && !isPolygonIntersectingChunk(r.geometry.vertices, cx, cz)) {
+              continue;
+            }
+            const key = `${cx},${cz}`;
+            if (!chunkMap.has(key)) chunkMap.set(key, { cx, cz });
+          }
+        }
+      }
+      return [...chunkMap.values()].sort((a, b) => {
+        const da = Math.hypot(a.cx * 16 + 8 - 12, a.cz * 16 + 8 + 8);
+        const db = Math.hypot(b.cx * 16 + 8 - 12, b.cz * 16 + 8 + 8);
+        return da - db || a.cx - b.cx || a.cz - b.cz;
+      });
+    };
+
+    const MAX_CHUNKS_PER_BATCH = 64;
+    let remainingChunks: Array<{ cx: number; cz: number }>;
+    let seenIds: Set<string>;
+
+    if (input.cursor !== undefined) {
+      const cont = this.scanCursors.get(input.cursor);
+      if (
+        !cont ||
+        Date.now() >= cont.expiresAtMs ||
+        cont.sessionId !== this.state.sessionId ||
+        cont.dataRevision !== this.state.dataRevision ||
+        cont.dimension !== dimension ||
+        cont.regionsSignature !== regionsSignature
+      ) {
+        if (cont) this.scanCursors.delete(input.cursor);
+        throw new AdvisorError(
+          "SESSION_EXPIRED",
+          `Scan cursor "${input.cursor}" is invalid or expired (region edit, reload, or dimension change).`,
+          {
+            activeWorldId: this.getCurrentWorldId(),
+            activeSessionId: this.state.sessionId,
+            currentDataRevision: this.state.dataRevision,
+          }
+        );
+      }
+      if (cont.regionsRevision !== input.regionsRevision) {
+        this.scanCursors.delete(input.cursor);
+        throw new AdvisorError(
+          "CONFLICT",
+          `Scan cursor invalidated by region revision change (${cont.regionsRevision} -> ${input.regionsRevision}).`,
+          {
+            reason: "revision_conflict",
+            expectedRevision: cont.regionsRevision,
+            currentRevision: input.regionsRevision,
+          }
+        );
+      }
+      remainingChunks = cont.remainingChunks;
+      seenIds = cont.seenIds;
+      this.scanCursors.delete(input.cursor);
+    } else {
+      remainingChunks = enumerateAllChunks();
+      seenIds = new Set<string>();
+    }
+
+    const batchChunks = remainingChunks.slice(0, MAX_CHUNKS_PER_BATCH);
+    const nextRemainingChunks = remainingChunks.slice(MAX_CHUNKS_PER_BATCH);
+    const batchChunkSet = new Set(batchChunks.map((c) => `${c.cx},${c.cz}`));
+
+    const isChunkLoaded = (cx: number, cz: number): boolean => {
+      if (this.regionScanFaults?.forceAllChunksUnloaded) return false;
+      // Simulate unloaded chunk east of x=128 (cx >= 8) and at (999, 64, 999)
+      if (cx >= 8) return false;
+      if (cx === Math.floor(999 / 16) && cz === Math.floor(999 / 16)) return false;
+      return true;
+    };
+
+    let loadedChunks = 0;
+    let unloadedChunks = 0;
+    const unloadedDirSet = new Set<string>();
+    for (const c of batchChunks) {
+      if (isChunkLoaded(c.cx, c.cz)) {
+        loadedChunks += 1;
+      } else {
+        unloadedChunks += 1;
+        unloadedDirSet.add("east");
+      }
+    }
+
+    interface MockWorldDevice {
+      device: Omit<RegionDeviceEntry, "regionIds" | "distance" | "crossesBoundary">;
+      items: ItemStack[];
+      totalSlots: number;
+      occupiedSlots: number;
+      exclusionReason?: string;
+    }
+
+    const mockDevices: MockWorldDevice[] =
+      this.currentScenario === "same-name-alt" || dimension !== "minecraft:overworld"
+        ? []
+        : [
+            {
+              device: {
+                sourceId: "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+                blockId: "minecraft:chest",
+                blockName: "Chest",
+                kind: "double_chest",
+                category: "storage",
+                positions: [
+                  { x: 101, y: 64, z: -18 },
+                  { x: 102, y: 64, z: -18 },
+                ],
+                facing: "north",
+                capabilities: ["items"],
+                summary: { totalSlots: 54, occupiedSlots: 2 },
+                adjacentDevices: [
+                  {
+                    position: { x: 103, y: 64, z: -18 },
+                    blockId: "minecraft:hopper",
+                    blockName: "Hopper",
+                    direction: "east",
+                    relation: "position_adjacent",
+                  },
+                ],
+                partial: false,
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 16, displayName: "铁锭" }],
+              totalSlots: 54,
+              occupiedSlots: 2,
+            },
+            {
+              device: {
+                sourceId: "hopper:minecraft:overworld:103,64,-18",
+                blockId: "minecraft:hopper",
+                blockName: "Hopper",
+                kind: "hopper",
+                category: "storage",
+                positions: [{ x: 103, y: 64, z: -18 }],
+                facing: "east",
+                capabilities: ["items"],
+                summary: { totalSlots: 5, occupiedSlots: 0 },
+                adjacentDevices: [
+                  {
+                    position: { x: 102, y: 64, z: -18 },
+                    blockId: "minecraft:chest",
+                    blockName: "Chest",
+                    direction: "west",
+                    relation: "position_adjacent",
+                  },
+                  {
+                    position: { x: 104, y: 64, z: -18 },
+                    blockId: "minecraft:barrel",
+                    blockName: "Barrel",
+                    direction: "east",
+                    relation: "verified_connected",
+                  },
+                ],
+              },
+              items: [],
+              totalSlots: 5,
+              occupiedSlots: 0,
+            },
+            {
+              device: {
+                sourceId: "barrel:minecraft:overworld:104,64,-18",
+                blockId: "minecraft:barrel",
+                blockName: "Barrel",
+                kind: "barrel",
+                category: "storage",
+                positions: [{ x: 104, y: 64, z: -18 }],
+                facing: "up",
+                capabilities: ["items"],
+                summary: { totalSlots: 27, occupiedSlots: 1 },
+                adjacentDevices: [
+                  {
+                    position: { x: 103, y: 64, z: -18 },
+                    blockId: "minecraft:hopper",
+                    blockName: "Hopper",
+                    direction: "west",
+                    relation: "verified_connected",
+                  },
+                ],
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 7, displayName: "铁锭" }],
+              totalSlots: 27,
+              occupiedSlots: 1,
+            },
+            {
+              device: {
+                sourceId: "proxy_controller:minecraft:overworld:106,64,-18",
+                blockId: "functionalstorage:storage_controller",
+                blockName: "Storage Controller",
+                kind: "proxy_controller",
+                category: "proxy_controller",
+                positions: [{ x: 106, y: 64, z: -18 }],
+                facing: "north",
+                capabilities: ["items"],
+                summary: { totalSlots: 300, occupiedSlots: 3 },
+                adjacentDevices: [],
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 34, displayName: "铁锭" }],
+              totalSlots: 300,
+              occupiedSlots: 3,
+              exclusionReason: "suspected_proxy_controller",
+            },
+            {
+              device: {
+                sourceId: "chest:minecraft:overworld:102,67,-18",
+                blockId: "minecraft:chest",
+                blockName: "Chest",
+                kind: "chest",
+                category: "storage",
+                positions: [{ x: 102, y: 67, z: -18 }],
+                facing: "north",
+                capabilities: ["items"],
+                summary: { totalSlots: 27, occupiedSlots: 1 },
+                adjacentDevices: [],
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 11, displayName: "铁锭" }],
+              totalSlots: 27,
+              occupiedSlots: 1,
+            },
+            {
+              device: {
+                sourceId: "furnace:minecraft:overworld:104,67,-18",
+                blockId: "minecraft:furnace",
+                blockName: "Furnace",
+                kind: "furnace",
+                category: "machine",
+                positions: [{ x: 104, y: 67, z: -18 }],
+                facing: "west",
+                capabilities: ["items"],
+                summary: { totalSlots: 3, occupiedSlots: 1 },
+                adjacentDevices: [
+                  {
+                    position: { x: 105, y: 67, z: -18 },
+                    blockId: "minecraft:smoker",
+                    blockName: "Smoker",
+                    direction: "east",
+                    relation: "position_adjacent",
+                  },
+                ],
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 3, displayName: "铁锭" }],
+              totalSlots: 3,
+              occupiedSlots: 1,
+            },
+            {
+              device: {
+                sourceId: "smoker:minecraft:overworld:105,67,-18",
+                blockId: "minecraft:smoker",
+                blockName: "Smoker",
+                kind: "smoker",
+                category: "machine",
+                positions: [{ x: 105, y: 67, z: -18 }],
+                facing: "north",
+                capabilities: ["items"],
+                summary: { totalSlots: 3, occupiedSlots: 0 },
+                adjacentDevices: [
+                  {
+                    position: { x: 104, y: 67, z: -18 },
+                    blockId: "minecraft:furnace",
+                    blockName: "Furnace",
+                    direction: "west",
+                    relation: "position_adjacent",
+                  },
+                ],
+              },
+              items: [],
+              totalSlots: 3,
+              occupiedSlots: 0,
+            },
+            {
+              device: {
+                sourceId: "double_chest:minecraft:overworld:127,64,-18|128,64,-18",
+                blockId: "minecraft:chest",
+                blockName: "Chest",
+                kind: "double_chest",
+                category: "storage",
+                positions: [
+                  { x: 127, y: 64, z: -18 },
+                  { x: 128, y: 64, z: -18 },
+                ],
+                facing: "north",
+                capabilities: ["items"],
+                summary: { totalSlots: 54, occupiedSlots: 1 },
+                adjacentDevices: [],
+                partial: true,
+                unverified: true,
+                unverifiedReason: "partner_chunk_unloaded",
+              },
+              items: [{ itemId: "minecraft:iron_ingot", count: 8, displayName: "铁锭" }],
+              totalSlots: 54,
+              occupiedSlots: 1,
+            },
+          ];
+
+    const matchedDevices: RegionDeviceEntry[] = [];
+    const matchedStorage: NearbyContainerSource[] = [];
+    const matchedMachines: NearbyContainerSource[] = [];
+    const matchedProxies: NearbyContainerSource[] = [];
+    const skippedSources: Array<{
+      position: { x: number; y: number; z: number };
+      blockId?: string;
+      skipReason: string;
+    }> = [];
+    const unverifiedSourceDetails: UnverifiedSourceDetail[] = [];
+    const warnings: string[] = [];
+
+    for (const entry of mockDevices) {
+      const { device } = entry;
+      if (seenIds.has(device.sourceId)) continue;
+
+      // Primary half or loaded position must lie in one of this batch's loaded chunks
+      const loadedAnchor = device.positions.find((p) => {
+        const cx = Math.floor(p.x / 16);
+        const cz = Math.floor(p.z / 16);
+        return batchChunkSet.has(`${cx},${cz}`) && isChunkLoaded(cx, cz);
+      });
+      if (!loadedAnchor) continue;
+
+      const matchedRegionIds: string[] = [];
+      let inRegionHalves = 0;
+      for (const pos of device.positions) {
+        if (input.regions.some((r) => isBlockInGeometry(r.geometry, pos))) {
+          inRegionHalves += 1;
+        }
+      }
+      if (inRegionHalves === 0) continue;
+
+      if (
+        this.regionScanFaults?.barrelFault &&
+        device.sourceId === "barrel:minecraft:overworld:104,64,-18"
+      ) {
+        seenIds.add(device.sourceId);
+        if (this.regionScanFaults.barrelFault === "unloaded_chunk") {
+          unloadedChunks += 1;
+          unloadedDirSet.add("east");
+          unverifiedSourceDetails.push({
+            sourceId: device.sourceId,
+            position: { x: 104, y: 64, z: -18 },
+            blockId: device.blockId,
+            reason: "chunk_unloaded",
+          });
+          warnings.push(
+            "Barrel at (104, 64, -18) could not be read because its chunk is unloaded."
+          );
+        } else {
+          skippedSources.push({
+            position: { x: 104, y: 64, z: -18 },
+            blockId: device.blockId,
+            skipReason: "locked_container",
+          });
+          warnings.push("Skipped container minecraft:barrel at (104, 64, -18): locked_container.");
+        }
+        continue;
+      }
+
+      for (const r of input.regions) {
+        if (device.positions.some((pos) => isBlockInGeometry(r.geometry, pos))) {
+          matchedRegionIds.push(r.id);
+        }
+      }
+
+      seenIds.add(device.sourceId);
+
+      const crossesBoundary =
+        device.positions.length === 2 && inRegionHalves < device.positions.length;
+
+      if (input.deviceFilter) {
+        if (input.deviceFilter.blockId && device.blockId !== input.deviceFilter.blockId) continue;
+        if (input.deviceFilter.kind && device.kind !== input.deviceFilter.kind) continue;
+        if (input.deviceFilter.category && device.category !== input.deviceFilter.category) continue;
+      }
+
+      const dist =
+        Math.round(
+          Math.hypot(loadedAnchor.x + 0.5 - 12, loadedAnchor.y + 0.5 - 65.62, loadedAnchor.z + 0.5 + 8) *
+            100
+        ) / 100;
+
+      const devOut: RegionDeviceEntry = {
+        ...structuredClone(device),
+        regionIds: matchedRegionIds,
+        distance: dist,
+        ...(crossesBoundary ? { crossesBoundary: true } : {}),
+      };
+      matchedDevices.push(devOut);
+
+      if (devOut.unverified) {
+        unverifiedSourceDetails.push({
+          sourceId: devOut.sourceId,
+          position: devOut.positions[1] ?? devOut.positions[0]!,
+          blockId: devOut.blockId,
+          reason: devOut.unverifiedReason ?? "partner_chunk_unloaded",
+        });
+        warnings.push(
+          `Double chest at (${devOut.positions[0]!.x}, ${devOut.positions[0]!.y}, ${devOut.positions[0]!.z}) has an unloaded partner half (${devOut.unverifiedReason ?? "partner_chunk_unloaded"}).`
+        );
+      }
+
+      const itemFilterMatches = (item: ItemStack) => {
+        if (input.itemId && item.itemId !== input.itemId) return false;
+        if (input.componentsKey && item.componentsKey !== input.componentsKey) return false;
+        return true;
+      };
+      const filteredItems = entry.items.filter(itemFilterMatches);
+      if ((!input.itemId && !input.componentsKey) || filteredItems.length > 0) {
+        const srcOut: NearbyContainerSource = {
+          sourceId: devOut.sourceId,
+          category: devOut.category,
+          blockId: devOut.blockId,
+          blockName: devOut.blockName,
+          kind: devOut.kind,
+          positions: structuredClone(devOut.positions),
+          distance: dist,
+          direction: "east",
+          items: structuredClone(filteredItems),
+          totalSlots: entry.totalSlots,
+          occupiedSlots: entry.occupiedSlots,
+          ...(devOut.partial !== undefined ? { partial: devOut.partial } : {}),
+          ...(crossesBoundary ? { crossesBoundary: true } : {}),
+          ...(devOut.unverified ? { unverified: true, unverifiedReason: devOut.unverifiedReason } : {}),
+          regionIds: matchedRegionIds,
+          ...(entry.exclusionReason ? { exclusionReason: entry.exclusionReason } : {}),
+        };
+        if (devOut.category === "storage") matchedStorage.push(srcOut);
+        else if (devOut.category === "machine") matchedMachines.push(srcOut);
+        else matchedProxies.push(srcOut);
+      }
+    }
+
+    matchedDevices.sort((a, b) => {
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      const pa = a.positions[0]!;
+      const pb = b.positions[0]!;
+      return pa.x - pb.x || pa.y - pb.y || pa.z - pb.z || a.sourceId.localeCompare(b.sourceId);
+    });
+
+    const summaryMap = new Map<string, DeviceSummaryEntry>();
+    for (const d of matchedDevices) {
+      const key = `${d.blockId}\0${d.kind}\0${d.category}`;
+      const prev = summaryMap.get(key);
+      if (prev) prev.count += 1;
+      else {
+        summaryMap.set(key, {
+          blockId: d.blockId,
+          ...(d.blockName ? { blockName: d.blockName } : {}),
+          kind: d.kind,
+          category: d.category,
+          count: 1,
+        });
+      }
+    }
+    const deviceSummary = [...summaryMap.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.blockId.localeCompare(b.blockId) ||
+        a.kind.localeCompare(b.kind) ||
+        a.category.localeCompare(b.category)
+    );
+
+    const agg = new Map<string, ItemStack>();
+    for (const s of matchedStorage) {
+      for (const it of s.items) {
+        const key = it.componentsKey ? `${it.itemId}#${it.componentsKey}` : it.itemId;
+        const prev = agg.get(key);
+        if (prev) prev.count += it.count;
+        else agg.set(key, { ...it });
+      }
+    }
+
+    const page = input.page ?? 0;
+    const limit = input.limit ?? 20;
+    const devStart = Math.min(page * limit, matchedDevices.length);
+    const devEnd = Math.min(devStart + limit, matchedDevices.length);
+    const srcStart = Math.min(page * limit, matchedStorage.length);
+    const srcEnd = Math.min(srcStart + limit, matchedStorage.length);
+
+    let scanCursor: string | null = null;
+    const hasMoreBatches = nextRemainingChunks.length > 0;
+    if (hasMoreBatches) {
+      scanCursor = `mock_region_cursor_${randomUUID().slice(0, 8)}`;
+      this.scanCursors.set(scanCursor, {
+        sessionId: this.state.sessionId,
+        dataRevision: this.state.dataRevision,
+        dimension,
+        regionsRevision: input.regionsRevision,
+        regionsSignature,
+        remainingChunks: nextRemainingChunks,
+        seenIds,
+        expiresAtMs: Date.now() + 30_000,
+      });
+    }
+
+    const now = new Date().toISOString();
+    const ordinaryBlocksNote =
+      "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.";
+
+    return this.wrap({
+      regionsRevision: input.regionsRevision,
+      dimension,
+      coverage: {
+        requestedChunks: batchChunks.length,
+        loadedChunks,
+        unloadedChunks,
+        unloadedDirections: [...unloadedDirSet],
+        scannedCandidates: matchedDevices.length + skippedSources.length,
+        skippedCandidates: skippedSources.length,
+        skippedSources,
+        unverifiedSources: unverifiedSourceDetails.length,
+        ...(unverifiedSourceDetails.length > 0 ? { unverifiedSourceDetails } : {}),
+        ordinaryBlocksNote,
+        truncated: hasMoreBatches,
+        completeWithinScope:
+          unloadedChunks === 0 &&
+          skippedSources.length === 0 &&
+          unverifiedSourceDetails.length === 0 &&
+          !hasMoreBatches,
+        samplingWindow: { startedAt: now, completedAt: now },
+        stats: { slices: 1, maxSliceMs: 0.4, totalMs: 0.8 },
+      },
+      deviceSummary,
+      devices: matchedDevices.slice(devStart, devEnd),
+      ...(input.mode === "inventory"
+        ? {
+            items: [...agg.values()],
+            sources: matchedStorage.slice(srcStart, srcEnd),
+            machineSources: matchedMachines,
+            proxySources: matchedProxies,
+          }
+        : {}),
+      pagination: {
+        page,
+        pageSize: limit,
+        totalDevices: matchedDevices.length,
+        ...(input.mode === "inventory" ? { totalSources: matchedStorage.length } : {}),
+        hasMorePages:
+          input.mode === "devices"
+            ? devEnd < matchedDevices.length
+            : srcEnd < matchedStorage.length,
+      },
+      scanCursor,
+      hasMoreBatches,
+      warnings,
+    });
   }
 }

@@ -559,12 +559,17 @@ describe("M4.2 inventory scope validation and capability dispatch", () => {
     assert.equal((await defaultSvc.storageGetInventory()).data.scope, "player_inventory");
     assert.equal((await defaultSvc.storageGetInventory("player_inventory")).data.scope, "player_inventory");
     assert.equal((await defaultSvc.storageGetInventory("nearby")).data.scope, "nearby");
-    for (const unsupported of ["base_chests", "regions", "ae2_network"]) {
+    for (const unsupported of ["base_chests", "ae2_network"]) {
       await assert.rejects(
         () => defaultSvc.storageGetInventory(unsupported),
         (err: unknown) => err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE"
       );
     }
+    // Default MockDataSource now supports "storage.regions", so omitting regionIds yields INVALID_ARGUMENT.
+    await assert.rejects(
+      () => defaultSvc.storageGetInventory("regions"),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
     for (const invalid of ["bogus", ""]) {
       await assert.rejects(
         () => defaultSvc.storageGetInventory(invalid),

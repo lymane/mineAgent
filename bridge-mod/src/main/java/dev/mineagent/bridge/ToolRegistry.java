@@ -15,7 +15,8 @@ import java.util.Set;
 public final class ToolRegistry {
     private static final Set<String> READ_ONLY = Set.of(
             "mc_status", "mc_inventory", "mc_recipe", "mc_quests", "mc_knowledge",
-            "mc_inspect_block", "mc_equipment", "mc_scan_nearby");
+            "mc_inspect_block", "mc_equipment", "mc_scan_nearby",
+            "mc_scan_region", "mc_map_import_frontiers");
 
     static boolean readsOnly(String name) {
         return READ_ONLY.contains(name);
@@ -78,6 +79,10 @@ public final class ToolRegistry {
                 if (expectedType == null || val.isJsonNull()) continue;
                 if ("array".equals(expectedType)) {
                     if (!val.isJsonArray()) return "property '" + key + "' must be array";
+                    continue;
+                }
+                if ("object".equals(expectedType)) {
+                    if (!val.isJsonObject()) return "property '" + key + "' must be object";
                     continue;
                 }
                 if (!val.isJsonPrimitive()) {
@@ -170,6 +175,15 @@ public final class ToolRegistry {
         JsonObject props = schema.getAsJsonObject("properties");
         JsonObject p = Json.obj();
         p.addProperty("type", "array");
+        p.addProperty("description", description);
+        props.add(name, p);
+        return schema;
+    }
+
+    public static JsonObject objProp(JsonObject schema, String name, String description) {
+        JsonObject props = schema.getAsJsonObject("properties");
+        JsonObject p = Json.obj();
+        p.addProperty("type", "object");
         p.addProperty("description", description);
         props.add(name, p);
         return schema;

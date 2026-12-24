@@ -1,0 +1,77 @@
+{
+  "regionsRevision": 1,
+  "dimension": "minecraft:overworld",
+  "coverage": {
+    "requestedChunks": 2,
+    "loadedChunks": 1,
+    "unloadedChunks": 1,
+    "unloadedDirections": ["east"],
+    "scannedCandidates": 1,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "unverifiedSources": 1,
+    "unverifiedSourceDetails": [
+      {
+        "sourceId": "double_chest:minecraft:overworld:127,64,-18|128,64,-18",
+        "position": { "x": 128, "y": 64, "z": -18 },
+        "blockId": "minecraft:chest",
+        "reason": "partner_chunk_unloaded"
+      }
+    ],
+    "ordinaryBlocksNote": "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.",
+    "truncated": false,
+    "completeWithinScope": false,
+    "samplingWindow": {
+      "startedAt": "2026-12-24T02:02:00.000Z",
+      "completedAt": "2026-12-24T02:02:00.020Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 0.6,
+      "totalMs": 0.6
+    }
+  },
+  "deviceSummary": [
+    {
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "category": "storage",
+      "count": 1
+    }
+  ],
+  "devices": [
+    {
+      "sourceId": "double_chest:minecraft:overworld:127,64,-18|128,64,-18",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "category": "storage",
+      "positions": [
+        { "x": 127, "y": 64, "z": -18 },
+        { "x": 128, "y": 64, "z": -18 }
+      ],
+      "regionIds": ["unloaded-partner-zone"],
+      "distance": 11.4,
+      "facing": "north",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 54, "occupiedSlots": 1 },
+      "adjacentDevices": [],
+      "partial": true,
+      "crossesBoundary": true,
+      "unverified": true,
+      "unverifiedReason": "partner_chunk_unloaded"
+    }
+  ],
+  "pagination": {
+    "page": 0,
+    "pageSize": 256,
+    "totalDevices": 1,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": [
+    "Double chest at (127, 64, -18) has an unloaded partner half (partner_chunk_unloaded)."
+  ]
+}

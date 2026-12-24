@@ -5,6 +5,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mineagent.bridge.client.ClientApi;
 import dev.mineagent.bridge.jei.JeiApi;
+import dev.mineagent.bridge.map.MapFrontiersApi;
+import dev.mineagent.bridge.map.MapOverlayApi;
 import dev.mineagent.bridge.quests.QuestApi;
 import dev.mineagent.bridge.util.Dist2;
 import net.minecraft.core.HolderLookup;
@@ -67,8 +69,11 @@ public final class ReadOnlyTools {
         registerEquipment(registry);
         registerInspectBlock(registry);
         registerScanNearby(registry);
+        registerScanRegion(registry);
         registerHighlight(registry);
         registerJeiBookmark(registry);
+        registerMapOverlay(registry);
+        registerMapImportFrontiers(registry);
     }
 
     private static void registerStatus(ToolRegistry registry) {
@@ -95,6 +100,12 @@ public final class ReadOnlyTools {
                     bridge.addProperty("allowCommands", false);
                     bridge.addProperty("allowWrite", false);
                     bridge.addProperty("allowJeiBookmarks", BridgeConfig.get().allowJeiBookmarks);
+                    JsonObject map = Json.obj();
+                    map.addProperty("journeymapInstalled", MapSupport.hasJourneyMap());
+                    map.addProperty("journeymapReady", MapSupport.isJourneyMapReady());
+                    map.addProperty("mapfrontiersInstalled", MapSupport.hasMapFrontiers());
+                    map.addProperty("mapfrontiersReady", MapSupport.isMapFrontiersReady());
+                    bridge.add("map", map);
                     snap.add("bridge", bridge);
                     return McpResult.text(Json.GSON.toJson(snap));
                 });
@@ -222,6 +233,15 @@ public final class ReadOnlyTools {
                     JsonArray packs = Json.arr();
                     for (String pack : server.getPackRepository().getSelectedIds()) packs.add(pack);
                     out.add("enabledDataPacks", packs);
+                    JsonArray dims = Json.arr();
+                    for (var level : server.getAllLevels()) {
+                        JsonObject dim = Json.obj();
+                        dim.addProperty("id", level.dimension().location().toString());
+                        dim.addProperty("minY", level.getMinBuildHeight());
+                        dim.addProperty("maxY", level.getMaxBuildHeight() - 1);
+                        dims.add(dim);
+                    }
+                    out.add("dimensions", dims);
                     return McpResult.text(Json.GSON.toJson(out));
                 }, 10000));
     }
@@ -295,6 +315,25 @@ public final class ReadOnlyTools {
                 args -> McpResult.text(Json.GSON_WITH_NULLS.toJson(NearbyScanner.scanNearby(args))));
     }
 
+    private static void registerScanRegion(ToolRegistry registry) {
+        JsonObject schema = ToolRegistry.schema("regionsRevision", "regions");
+        ToolRegistry.strProp(schema, "player", "Optional player name; defaults to the first online player.");
+        ToolRegistry.strProp(schema, "mode", "Scan mode: 'devices' or 'inventory' (default 'devices').");
+        ToolRegistry.intProp(schema, "regionsRevision", "Expected regions archive revision from Advisor.");
+        ToolRegistry.arrProp(schema, "regions", "Non-empty array of resolved regions { id, name?, type?, dimension, geometry }.");
+        ToolRegistry.objProp(schema, "deviceFilter",
+                "Optional device filter object { blockId?, kind?, category? } where category is storage|machine|proxy_controller.");
+        ToolRegistry.strProp(schema, "itemId", "Optional exact item registry ID filter.");
+        ToolRegistry.strProp(schema, "componentsKey", "Optional component hash filter matching item variants.");
+        ToolRegistry.strProp(schema, "cursor", "Optional scan continuation cursor from a previous truncated region scan.");
+        ToolRegistry.intProp(schema, "page", "Optional zero-based display page (default 0).");
+        ToolRegistry.intProp(schema, "limit", "Optional page size (default 20, range 1..256).");
+        reg(registry, "mc_scan_region",
+                "Scan block entities inside one or more 3D regions using time-sliced read-only snapshots, deduplicating multi-region overlaps and double chests, probing capabilities and neighbor connectivity.",
+                schema,
+                args -> McpResult.text(Json.GSON_WITH_NULLS.toJson(RegionScanner.scanRegion(args))));
+    }
+
     private static void registerHighlight(ToolRegistry registry) {
         if (!ClientSupport.available()) {
             MineAgentBridge.LOG.info("[mineagent] client bridge unavailable; mc_highlight not registered");
@@ -345,6 +384,50 @@ public final class ReadOnlyTools {
                             Json.str(args, "recipeId", null),
                             Json.str(args, "recipeType", null));
                     return McpResult.text(Json.GSON.toJson(result));
+                });
+    }
+
+    private static void registerMapOverlay(ToolRegistry registry) {
+        if (!MapSupport.hasJourneyMap()) {
+            MineAgentBridge.LOG.info("[mineagent] JourneyMap bridge not active; mc_map_overlay not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema("action");
+        ToolRegistry.strProp(schema, "action", "Either 'show' or 'clear'.");
+        ToolRegistry.intProp(schema, "activeFloorY", "Optional active floor Y coordinate to filter overlapping regions.");
+        ToolRegistry.arrProp(schema, "regions", "Optional array of region objects { id, name, dimension, geometry, color?, type? }.");
+        ToolRegistry.arrProp(schema, "waypoints", "Optional array of waypoint objects { id, name, dimension, position, color? }.");
+
+        reg(registry, "mc_map_overlay",
+                "Display or clear MineAgent region polygons and non-persistent waypoints on the JourneyMap client overlay (UI only; never modifies world or other mods' overlays).",
+                schema,
+                args -> {
+                    MapOverlayApi api = MapSupport.journeyMapApi();
+                    if (api == null || !api.ready()) {
+                        return McpResult.error("JourneyMap overlay bridge is unavailable (JourneyMap runtime not ready)");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.applyOverlay(args)));
+                });
+    }
+
+    private static void registerMapImportFrontiers(ToolRegistry registry) {
+        if (!MapSupport.hasMapFrontiers()) {
+            MineAgentBridge.LOG.info("[mineagent] MapFrontiers bridge not active; mc_map_import_frontiers not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "dimension", "Optional dimension ID filter (e.g. minecraft:overworld).");
+
+        reg(registry, "mc_map_import_frontiers",
+                "Read MapFrontiers global and personal frontiers read-only (never mutates MapFrontiers data).",
+                schema,
+                args -> {
+                    MapFrontiersApi api = MapSupport.mapFrontiersApi();
+                    if (api == null || !api.ready()) {
+                        return McpResult.error("MapFrontiers bridge is unavailable (MapFrontiers client API not ready)");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(
+                            api.listFrontiers(Json.str(args, "dimension", null))));
                 });
     }
 

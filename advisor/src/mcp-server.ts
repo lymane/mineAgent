@@ -4,7 +4,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AdvisorService } from "./advisor-service.js";
 import { AimMcpDataSource } from "./aim-mcp-data-source.js";
-import { KNOWN_INVENTORY_SCOPES, type GameDataSource } from "./contracts.js";
+import {
+  KNOWN_INVENTORY_SCOPES,
+  type GameDataSource,
+  type RegionDeviceFilter,
+  type RegionEditInput,
+} from "./contracts.js";
 import { AdvisorError } from "./errors.js";
 import { MockDataSource, type MockScenario } from "./mock-data-source.js";
 
@@ -166,7 +171,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "storage_get_inventory",
     description:
-      "Get a transient single-turn inventory snapshot for a visibility scope (player_inventory or nearby containers when supported) along with complete and omittedScopes inside DataEnvelope (worldId, sessionId, dataRevision). For scope=\"nearby\", returns deduplicated storage sources (double chests counted once), separate machineSources and proxySources, coverage/unloadedDirections, and optional playerItems (never double-counted). Always check complete and omittedScopes (such as ae2_network, unloaded_chunks) before concluding items are absent. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), CAPABILITY_UNAVAILABLE (storage.snapshot or nearby missing), INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Get a transient single-turn inventory snapshot for a visibility scope (player_inventory, nearby containers, or saved regions when supported) along with complete, omittedScopes, and omittedScopeReasons inside DataEnvelope (worldId, sessionId, dataRevision). For scope=\"nearby\" or \"regions\" (requiring regionIds), returns deduplicated storage sources (double chests and overlapping regions counted once), separate machineSources and proxySources, coverage/unloadedDirections/samplingWindow, and optional playerItems when includePlayer=true (never double-counted). Always check complete, coverage, and omittedScopes before concluding items are absent. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED (re-call pack_get_profile), CAPABILITY_UNAVAILABLE, NOT_FOUND, CONFLICT, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
@@ -183,12 +188,12 @@ const TOOL_DEFINITIONS = [
         itemId: {
           type: "string",
           description:
-            "Optional exact item registry ID filter for scope=\"nearby\" (e.g. minecraft:iron_ingot).",
+            "Optional exact item registry ID filter for scope=\"nearby\" or \"regions\" (e.g. minecraft:iron_ingot).",
         },
         componentsKey: {
           type: "string",
           description:
-            "Optional component hash filter distinguishing item variants for scope=\"nearby\".",
+            "Optional component hash filter distinguishing item variants for scope=\"nearby\" or \"regions\".",
         },
         radiusXZ: {
           type: "number",
@@ -200,25 +205,31 @@ const TOOL_DEFINITIONS = [
           description:
             "Optional vertical search radius in blocks for scope=\"nearby\" (default 8, range 1..16).",
         },
+        regionIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'Required non-empty list of saved region IDs from region_list when scope is "regions" (rejected with INVALID_ARGUMENT for other scopes).',
+        },
         cursor: {
           type: "string",
           description:
-            "Optional scan continuation cursor from a previous truncated nearby scan batch.",
+            "Optional scan continuation cursor from a previous truncated nearby or region scan batch.",
         },
         page: {
           type: "number",
           description:
-            "Optional zero-based display page for nearby storage sources (default 0).",
+            "Optional zero-based display page for nearby or region storage sources (default 0).",
         },
         limit: {
           type: "number",
           description:
-            "Optional storage source display page size for scope=\"nearby\" (default 20, range 1..100).",
+            "Optional storage source display page size for scope=\"nearby\" or \"regions\" (default 20, range 1..100).",
         },
         includePlayer: {
           type: "boolean",
           description:
-            "Optional boolean for scope=\"nearby\"; when true, also returns playerItems separately from storage items.",
+            'Optional boolean for scope="nearby" or "regions" (default false); when true, returns playerItems separately from storage items. Cannot be false for "player_inventory".',
         },
       },
     },
@@ -226,7 +237,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "bom_calculate",
     description:
-      "Calculate recursive read-only bill of materials (steps, batch surplus, non-consumed catalysts, probabilistic byproducts, leaf materials, pendingConfirmation, and recipeSelections with usedPreferred/fallbackReason) bound to worldId, sessionId, and dataRevision. When useVisibleInventory is true, inspect inventoryComplete and omittedScopes; when useVisibleInventory is false, netDeficit is null (theoretical gross requirements only). Fails with INVALID_ARGUMENT, SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight world/reload change; re-call pack_get_profile and re-verify recipes with recipe_lookup), NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Calculate recursive read-only bill of materials (steps, batch surplus, non-consumed catalysts, probabilistic byproducts, leaf materials, pendingConfirmation, recipeSelections with usedPreferred/fallbackReason, samplingWindow, inventoryCoverage, and uncertainty) bound to worldId, sessionId, and dataRevision. Shares inventory selection/deduplication with storage_get_inventory (supports inventoryScope=\"regions\" with regionIds and optional includePlayer=true into one shared stock pool across all branches). When inventory is unreadable or useVisibleInventory is false, inventory and netDeficit remain null; partial coverage yields provisional trial deficits; unresolved recipes report exact itemKey, recipeId, and verificationSteps. Fails with INVALID_ARGUMENT, SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight world/reload change; re-call pack_get_profile and re-verify recipes with recipe_lookup), NOT_FOUND, CONFLICT, NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       required: ["targetItemId", "quantity"],
@@ -257,12 +268,23 @@ const TOOL_DEFINITIONS = [
         useVisibleInventory: {
           type: "boolean",
           description:
-            "Whether to deduct visible inventory once across branches (default true). Set false for theoretical calculation when inventory is unknown (returns netDeficit: null).",
+            "Whether to deduct visible inventory once across branches (default true). Set false for theoretical calculation when inventory is unknown (returns inventory: null and netDeficit: null).",
         },
         inventoryScope: {
           type: "string",
           description:
             `Optional known inventory visibility scope used when useVisibleInventory is true (${KNOWN_INVENTORY_SCOPES.join(", ")}). Unknown scopes return INVALID_ARGUMENT; unsupported scopes return CAPABILITY_UNAVAILABLE.`,
+        },
+        regionIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'Required non-empty list of saved region IDs from region_list when inventoryScope is "regions" (rejected with INVALID_ARGUMENT for other scopes).',
+        },
+        includePlayer: {
+          type: "boolean",
+          description:
+            'Optional boolean for inventoryScope="nearby" or "regions" (default false); when true, merges player inventory once into the shared BOM stock pool. Cannot be false for "player_inventory".',
         },
         preferredRecipes: {
           type: "object",
@@ -309,6 +331,198 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description:
             "Optional boolean; when true, includes only unlocked and uncompleted quest nodes (unlocked && !completed).",
+        },
+      },
+    },
+  },
+  {
+    name: "region_list",
+    description:
+      "Read-only query of saved 3D base regions and named waypoints in the active singleplayer world archive (regions.json) inside DataEnvelope (worldId, sessionId, dataRevision). Returns duplicateNameCount, boundsSummary, ambiguousNames for duplicate names, and fingerprintMismatch / unmergedMatchingArchives without auto-merging on save fingerprint changes. Fails with CORRUPT_DATA (preserves corrupt file untouched), INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+        kind: {
+          type: "string",
+          enum: ["all", "regions", "waypoints"],
+          description: 'Optional filter for returned items: "all" (default), "regions", or "waypoints".',
+        },
+        name: {
+          type: "string",
+          description: "Optional case-insensitive substring filter on region or waypoint name.",
+        },
+        type: {
+          type: "string",
+          description:
+            'Optional region type filter ("storage" / "仓储" / "仓储区", "production" / "产线" / "机房" / "生产", "workspace" / "工作区", "custom" / "自定义").',
+        },
+        dimension: {
+          type: "string",
+          description: "Optional dimension ID filter (e.g. minecraft:overworld).",
+        },
+      },
+    },
+  },
+  {
+    name: "region_inspect",
+    description:
+      "Read-only chunk-budgeted scan of block-entity devices inside one or more saved 3D regions (same dimension) in the active singleplayer world, returning deviceSummary counts, paginated devices with facing/capabilities/adjacentDevices (distinguishing position_adjacent vs verified_connected), cross-boundary/unverified double-chest flags, coverage, samplingWindow, and ordinaryBlocksNote inside DataEnvelope (worldId, sessionId, dataRevision). Never force-loads chunks. Fails with CAPABILITY_UNAVAILABLE (world.inspect_area missing on legacy Bridge/AIM), NOT_FOUND, CONFLICT, CORRUPT_DATA, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED (cursor invalidated by region_edit, reload, or dimension change), BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["regionIds"],
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+        regionIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Required non-empty list of region IDs from region_list (must belong to the same dimension).",
+        },
+        deviceFilter: {
+          type: "object",
+          properties: {
+            blockId: { type: "string" },
+            kind: { type: "string" },
+            category: { type: "string", enum: ["storage", "machine", "proxy_controller"] },
+          },
+          description:
+            "Optional device filter by blockId, kind, or category (storage, machine, proxy_controller).",
+        },
+        page: {
+          type: "number",
+          description: "Optional zero-based display page for devices (default 0).",
+        },
+        limit: {
+          type: "number",
+          description: "Optional device display page size (default 20, range 1..100).",
+        },
+        cursor: {
+          type: "string",
+          description:
+            "Optional explicit scan continuation cursor from a previous truncated region_inspect batch.",
+        },
+      },
+    },
+  },
+];
+
+const LOCAL_ARCHIVE_TOOL_DEFINITIONS = [
+  {
+    name: "region_edit",
+    description:
+      "Create, update, or delete 3D regions (cuboid or X-Z polygon with minY/maxY, floored coordinates, negative floors toward -Infinity) and waypoints (explicit, fromPlayerPosition, or fromCrosshair), or resolve save fingerprint/archive state in Advisor's world-isolated regions.json archive (never modifies Minecraft world or map save files) inside DataEnvelope (worldId, sessionId, dataRevision). Requires expectedRevision for optimistic concurrency. Fails with CONFLICT (revision_conflict, save_fingerprint_mismatch, world_id_mismatch), CORRUPT_DATA, NOT_FOUND, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["expectedRevision", "target", "action"],
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+        expectedRevision: {
+          type: "number",
+          description:
+            "Required non-negative integer archive revision (use 0 when creating the first entry).",
+        },
+        target: {
+          type: "string",
+          enum: ["region", "waypoint", "archive"],
+          description: 'Entity kind to modify: "region", "waypoint", or "archive".',
+        },
+        action: {
+          type: "string",
+          enum: ["create", "update", "delete", "confirm_fingerprint", "reset_archive"],
+          description:
+            'Mutation action: "create", "update", or "delete" for region/waypoint; "confirm_fingerprint" or "reset_archive" for archive.',
+        },
+        id: {
+          type: "string",
+          description: "Region or waypoint ID (required for update/delete; optional slug for create).",
+        },
+        name: {
+          type: "string",
+          description: "Human-readable name (required for create; duplicate names are allowed).",
+        },
+        type: {
+          type: "string",
+          description:
+            'Region category: "storage"/"仓储", "production"/"产线"/"机房", "workspace"/"工作区", or "custom"/"自定义" (default "custom" on create).',
+        },
+        dimension: {
+          type: "string",
+          description: "Dimension ID (e.g. minecraft:overworld; required for create unless derived from player/crosshair).",
+        },
+        shape: {
+          type: "string",
+          enum: ["cuboid", "polygon"],
+          description: 'Region geometry shape: "cuboid" (cornerA/cornerB) or "polygon" (vertices + minY/maxY).',
+        },
+        cornerA: {
+          type: "object",
+          description: "First 3D corner { x, y, z } for cuboid regions (floored to block coords).",
+        },
+        cornerB: {
+          type: "object",
+          description: "Opposite 3D corner { x, y, z } for cuboid regions (floored to block coords).",
+        },
+        vertices: {
+          type: "array",
+          description: "Array of >= 3 non-self-intersecting { x, z } vertices for polygon regions.",
+        },
+        minY: {
+          type: "number",
+          description: "Inclusive minimum Y block coordinate for polygon regions (or Y update).",
+        },
+        maxY: {
+          type: "number",
+          description: "Inclusive maximum Y block coordinate for polygon regions (or Y update).",
+        },
+        color: {
+          type: "string",
+          description: "Optional #RRGGBB hex display color.",
+        },
+        notes: {
+          type: "string",
+          description: "Optional free-form notes.",
+        },
+        source: {
+          type: "object",
+          description: "Optional provenance metadata (e.g. { backend: 'mapfrontiers', externalId }).",
+        },
+        position: {
+          type: "object",
+          description: "Waypoint 3D coordinate { x, y, z } (floored to block coords).",
+        },
+        fromPlayerPosition: {
+          type: "boolean",
+          description: "When true on waypoint create, captures the player's current floored position and dimension.",
+        },
+        fromCrosshair: {
+          type: "boolean",
+          description: "When true on waypoint create, captures the block currently under the crosshair.",
+        },
+        sourceWorldId: {
+          type: "string",
+          description:
+            "Optional sibling worldId from unmergedMatchingArchives when adopting a prior archive via confirm_fingerprint.",
+        },
+        confirmFingerprintChange: {
+          type: "boolean",
+          description: 'Must be true when action is "confirm_fingerprint".',
+        },
+        confirmReset: {
+          type: "boolean",
+          description: 'Must be true when action is "reset_archive".',
         },
       },
     },
@@ -399,6 +613,50 @@ const UI_TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: "ui_map_overlay",
+    description:
+      "Display or clear MineAgent region/waypoint overlays in JourneyMap (UI-only, clears only modId=mineagent layers), or perform read-only import of MapFrontiers frontiers inside DataEnvelope (worldId, sessionId, dataRevision). Never modifies Minecraft world or map save files. If JourneyMap overlay (ui.map_overlay) is unavailable, fails with CAPABILITY_UNAVAILABLE and suggests ui_highlight fallback. Fails with CAPABILITY_UNAVAILABLE, NOT_FOUND, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["show", "clear", "import_frontiers"],
+          description:
+            'Map action: "show" (sync regions/waypoints to JourneyMap), "clear" (remove mineagent overlays), or "import_frontiers" (read-only MapFrontiers list).',
+        },
+        regionIds: {
+          type: "array",
+          items: { type: "string" },
+          description: 'Optional list of region IDs to display when action is "show" (defaults to all regions).',
+        },
+        waypointIds: {
+          type: "array",
+          items: { type: "string" },
+          description: 'Optional list of waypoint IDs to display when action is "show" (defaults to all waypoints).',
+        },
+        activeFloorY: {
+          type: "number",
+          description: 'Optional Y coordinate filter for stacked floors when action is "show".',
+        },
+        includeWaypoints: {
+          type: "boolean",
+          description: 'Whether to include waypoints when action is "show" (default true).',
+        },
+        dimension: {
+          type: "string",
+          description: 'Optional dimension ID filter when action is "import_frontiers".',
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Optional active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+      },
+    },
+  },
 ];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -439,6 +697,35 @@ function requiredNonNegativeNumber(args: Record<string, unknown>, key: string): 
   const val = args[key];
   if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
     throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be a finite non-negative number.`);
+  }
+  return val;
+}
+
+function requiredNonNegativeInt(args: Record<string, unknown>, key: string): number {
+  const val = args[key];
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be a non-negative integer.`);
+  }
+  return val;
+}
+
+function optionalFiniteNumber(args: Record<string, unknown>, key: string): number | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be a finite number.`);
+  }
+  return val;
+}
+
+function optionalPlainObject(
+  args: Record<string, unknown>,
+  key: string
+): Record<string, unknown> | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (!isPlainObject(val)) {
+    throw new AdvisorError("INVALID_ARGUMENT", `"${key}" must be a plain object.`);
   }
   return val;
 }
@@ -529,8 +816,9 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
     { capabilities: { tools: {} } }
   );
 
+  const baseTools = [...TOOL_DEFINITIONS, ...LOCAL_ARCHIVE_TOOL_DEFINITIONS];
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: enableClientUiTools ? [...TOOL_DEFINITIONS, ...UI_TOOL_DEFINITIONS] : TOOL_DEFINITIONS,
+    tools: enableClientUiTools ? [...baseTools, ...UI_TOOL_DEFINITIONS] : baseTools,
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -579,6 +867,7 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               componentsKey: optionalNonEmptyString(args, "componentsKey"),
               radiusXZ: optionalInt(args, "radiusXZ"),
               radiusY: optionalInt(args, "radiusY"),
+              regionIds: optionalStringArray(args, "regionIds"),
               cursor: optionalNonEmptyString(args, "cursor"),
               page: optionalNonNegativeInt(args, "page"),
               limit: optionalPositiveInt(args, "limit"),
@@ -595,6 +884,8 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               dataRevision: optionalNonNegativeInt(args, "dataRevision"),
               useVisibleInventory: optionalBoolean(args, "useVisibleInventory"),
               inventoryScope: optionalString(args, "inventoryScope"),
+              regionIds: optionalStringArray(args, "regionIds"),
+              includePlayer: optionalBoolean(args, "includePlayer"),
               preferredRecipes: optionalPreferredRecipes(args, "preferredRecipes"),
               stopAtItems: optionalStringArray(args, "stopAtItems"),
               maxSteps: optionalNonNegativeInt(args, "maxSteps"),
@@ -609,6 +900,120 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               frontierOnly: optionalBoolean(args, "frontierOnly"),
             })
           );
+        case "region_list": {
+          const kind = optionalNonEmptyString(args, "kind");
+          if (kind !== undefined && kind !== "all" && kind !== "regions" && kind !== "waypoints") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"kind" must be "all", "regions", or "waypoints".');
+          }
+          return asJsonResult(
+            await service.regionList({
+              sessionId: optionalString(args, "sessionId"),
+              kind,
+              name: optionalNonEmptyString(args, "name"),
+              type: optionalNonEmptyString(args, "type"),
+              dimension: optionalNonEmptyString(args, "dimension"),
+            })
+          );
+        }
+        case "region_inspect": {
+          const regionIds = optionalStringArray(args, "regionIds");
+          if (!regionIds || regionIds.length === 0) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"regionIds" must be a non-empty array of region ID strings.'
+            );
+          }
+          const rawFilter = optionalPlainObject(args, "deviceFilter");
+          let deviceFilter: RegionDeviceFilter | undefined;
+          if (rawFilter) {
+            const category = optionalNonEmptyString(rawFilter, "category");
+            if (
+              category !== undefined &&
+              category !== "storage" &&
+              category !== "machine" &&
+              category !== "proxy_controller"
+            ) {
+              throw new AdvisorError(
+                "INVALID_ARGUMENT",
+                '"deviceFilter.category" must be "storage", "machine", or "proxy_controller".'
+              );
+            }
+            deviceFilter = {
+              blockId: optionalNonEmptyString(rawFilter, "blockId"),
+              kind: optionalNonEmptyString(rawFilter, "kind"),
+              category,
+            };
+          }
+          return asJsonResult(
+            await service.regionInspect({
+              sessionId: optionalString(args, "sessionId"),
+              regionIds,
+              ...(deviceFilter ? { deviceFilter } : {}),
+              page: optionalNonNegativeInt(args, "page"),
+              limit: optionalPositiveInt(args, "limit"),
+              cursor: optionalNonEmptyString(args, "cursor"),
+            })
+          );
+        }
+        case "region_edit": {
+          const target = requiredNonEmptyString(args, "target");
+          if (target !== "region" && target !== "waypoint" && target !== "archive") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"target" must be "region", "waypoint", or "archive".');
+          }
+          const action = requiredNonEmptyString(args, "action");
+          if (
+            action !== "create" &&
+            action !== "update" &&
+            action !== "delete" &&
+            action !== "confirm_fingerprint" &&
+            action !== "reset_archive"
+          ) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"action" must be "create", "update", "delete", "confirm_fingerprint", or "reset_archive".'
+            );
+          }
+          const shape = optionalNonEmptyString(args, "shape");
+          if (shape !== undefined && shape !== "cuboid" && shape !== "polygon") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"shape" must be "cuboid" or "polygon".');
+          }
+          const rawVertices = args.vertices;
+          if (rawVertices !== undefined && !Array.isArray(rawVertices)) {
+            throw new AdvisorError("INVALID_ARGUMENT", '"vertices" must be an array of { x, z } objects.');
+          }
+          const cornerA = optionalPlainObject(args, "cornerA");
+          const cornerB = optionalPlainObject(args, "cornerB");
+          const position = optionalPlainObject(args, "position");
+          const source = optionalPlainObject(args, "source");
+
+          return asJsonResult(
+            await service.regionEdit({
+              sessionId: optionalString(args, "sessionId"),
+              expectedRevision: requiredNonNegativeInt(args, "expectedRevision"),
+              target,
+              action,
+              id: optionalNonEmptyString(args, "id"),
+              name: optionalNonEmptyString(args, "name"),
+              type: optionalNonEmptyString(args, "type"),
+              dimension: optionalNonEmptyString(args, "dimension"),
+              shape,
+              cornerA: cornerA as RegionEditInput["cornerA"],
+              cornerB: cornerB as RegionEditInput["cornerB"],
+              vertices: rawVertices as RegionEditInput["vertices"],
+              minY: optionalFiniteNumber(args, "minY"),
+              maxY: optionalFiniteNumber(args, "maxY"),
+              color: optionalNonEmptyString(args, "color"),
+              notes: optionalString(args, "notes"),
+              source: source as RegionEditInput["source"],
+              position: position as RegionEditInput["position"],
+              fromPlayerPosition: optionalBoolean(args, "fromPlayerPosition"),
+              fromCrosshair: optionalBoolean(args, "fromCrosshair"),
+              sourceWorldId: optionalNonEmptyString(args, "sourceWorldId"),
+              confirmFingerprintChange: optionalBoolean(args, "confirmFingerprintChange"),
+              confirmReset: optionalBoolean(args, "confirmReset"),
+            })
+          );
+        }
         case "ui_jei_bookmark": {
           const action = requiredNonEmptyString(args, "action");
           if (action !== "add" && action !== "remove") {
@@ -642,6 +1047,26 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               label: optionalNonEmptyString(args, "label"),
               color: optionalNonEmptyString(args, "color"),
               expectedBlockId: optionalNonEmptyString(args, "expectedBlockId"),
+              sessionId: optionalString(args, "sessionId"),
+            })
+          );
+        }
+        case "ui_map_overlay": {
+          const action = requiredNonEmptyString(args, "action");
+          if (action !== "show" && action !== "clear" && action !== "import_frontiers") {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"action" must be "show", "clear", or "import_frontiers".'
+            );
+          }
+          return asJsonResult(
+            await service.uiMapOverlay({
+              action,
+              regionIds: optionalStringArray(args, "regionIds"),
+              waypointIds: optionalStringArray(args, "waypointIds"),
+              activeFloorY: optionalInt(args, "activeFloorY"),
+              includeWaypoints: optionalBoolean(args, "includeWaypoints"),
+              dimension: optionalNonEmptyString(args, "dimension"),
               sessionId: optionalString(args, "sessionId"),
             })
           );

@@ -1,0 +1,211 @@
+{
+  "regionsRevision": 1,
+  "dimension": "minecraft:overworld",
+  "coverage": {
+    "requestedChunks": 2,
+    "loadedChunks": 2,
+    "unloadedChunks": 0,
+    "unloadedDirections": [],
+    "scannedCandidates": 4,
+    "skippedCandidates": 0,
+    "skippedSources": [],
+    "unverifiedSources": 0,
+    "ordinaryBlocksNote": "Chunk block-entity scan covers block entities only; ordinary blocks without block entities require point inspection via world_inspect_block.",
+    "truncated": false,
+    "completeWithinScope": true,
+    "samplingWindow": {
+      "startedAt": "2026-12-24T02:00:00.000Z",
+      "completedAt": "2026-12-24T02:00:00.025Z"
+    },
+    "stats": {
+      "slices": 1,
+      "maxSliceMs": 0.9,
+      "totalMs": 0.9
+    }
+  },
+  "deviceSummary": [
+    {
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "category": "storage",
+      "count": 1
+    },
+    {
+      "blockId": "minecraft:hopper",
+      "blockName": "Hopper",
+      "kind": "hopper",
+      "category": "storage",
+      "count": 1
+    },
+    {
+      "blockId": "minecraft:barrel",
+      "blockName": "Barrel",
+      "kind": "barrel",
+      "category": "storage",
+      "count": 1
+    },
+    {
+      "blockId": "functionalstorage:storage_controller",
+      "blockName": "Storage Controller",
+      "kind": "proxy_controller",
+      "category": "proxy_controller",
+      "count": 1
+    }
+  ],
+  "devices": [
+    {
+      "sourceId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "category": "storage",
+      "positions": [
+        { "x": 101, "y": 64, "z": -18 },
+        { "x": 102, "y": 64, "z": -18 }
+      ],
+      "regionIds": ["warehouse-1f"],
+      "distance": 4.2,
+      "facing": "north",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 54, "occupiedSlots": 2 },
+      "adjacentDevices": [
+        {
+          "position": { "x": 103, "y": 64, "z": -18 },
+          "blockId": "minecraft:hopper",
+          "blockName": "Hopper",
+          "direction": "east",
+          "relation": "position_adjacent"
+        }
+      ],
+      "partial": false
+    },
+    {
+      "sourceId": "hopper:minecraft:overworld:103,64,-18",
+      "blockId": "minecraft:hopper",
+      "blockName": "Hopper",
+      "kind": "hopper",
+      "category": "storage",
+      "positions": [{ "x": 103, "y": 64, "z": -18 }],
+      "regionIds": ["warehouse-1f"],
+      "distance": 4.6,
+      "facing": "east",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 5, "occupiedSlots": 0 },
+      "adjacentDevices": [
+        {
+          "position": { "x": 102, "y": 64, "z": -18 },
+          "blockId": "minecraft:chest",
+          "blockName": "Chest",
+          "direction": "west",
+          "relation": "position_adjacent"
+        },
+        {
+          "position": { "x": 104, "y": 64, "z": -18 },
+          "blockId": "minecraft:barrel",
+          "blockName": "Barrel",
+          "direction": "east",
+          "relation": "verified_connected"
+        }
+      ]
+    },
+    {
+      "sourceId": "barrel:minecraft:overworld:104,64,-18",
+      "blockId": "minecraft:barrel",
+      "blockName": "Barrel",
+      "kind": "barrel",
+      "category": "storage",
+      "positions": [{ "x": 104, "y": 64, "z": -18 }],
+      "regionIds": ["warehouse-1f"],
+      "distance": 5.1,
+      "facing": "up",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 27, "occupiedSlots": 1 },
+      "adjacentDevices": [
+        {
+          "position": { "x": 103, "y": 64, "z": -18 },
+          "blockId": "minecraft:hopper",
+          "blockName": "Hopper",
+          "direction": "west",
+          "relation": "verified_connected"
+        }
+      ]
+    },
+    {
+      "sourceId": "proxy_controller:minecraft:overworld:106,64,-18",
+      "blockId": "functionalstorage:storage_controller",
+      "blockName": "Storage Controller",
+      "kind": "proxy_controller",
+      "category": "proxy_controller",
+      "positions": [{ "x": 106, "y": 64, "z": -18 }],
+      "regionIds": ["warehouse-1f"],
+      "distance": 6.4,
+      "facing": "north",
+      "capabilities": ["items"],
+      "summary": { "totalSlots": 300, "occupiedSlots": 3 },
+      "adjacentDevices": []
+    }
+  ],
+  "items": [
+    { "itemId": "minecraft:iron_ingot", "count": 23, "displayName": "铁锭" }
+  ],
+  "sources": [
+    {
+      "sourceId": "double_chest:minecraft:overworld:101,64,-18|102,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:chest",
+      "blockName": "Chest",
+      "kind": "double_chest",
+      "positions": [
+        { "x": 101, "y": 64, "z": -18 },
+        { "x": 102, "y": 64, "z": -18 }
+      ],
+      "regionIds": ["warehouse-1f"],
+      "distance": 4.2,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 16, "displayName": "铁锭" }],
+      "totalSlots": 54,
+      "occupiedSlots": 2
+    },
+    {
+      "sourceId": "barrel:minecraft:overworld:104,64,-18",
+      "category": "storage",
+      "blockId": "minecraft:barrel",
+      "blockName": "Barrel",
+      "kind": "barrel",
+      "positions": [{ "x": 104, "y": 64, "z": -18 }],
+      "regionIds": ["warehouse-1f"],
+      "distance": 5.1,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 7, "displayName": "铁锭" }],
+      "totalSlots": 27,
+      "occupiedSlots": 1
+    }
+  ],
+  "machineSources": [],
+  "proxySources": [
+    {
+      "sourceId": "proxy_controller:minecraft:overworld:106,64,-18",
+      "category": "proxy_controller",
+      "blockId": "functionalstorage:storage_controller",
+      "blockName": "Storage Controller",
+      "kind": "proxy_controller",
+      "positions": [{ "x": 106, "y": 64, "z": -18 }],
+      "regionIds": ["warehouse-1f"],
+      "distance": 6.4,
+      "direction": "east",
+      "items": [{ "itemId": "minecraft:iron_ingot", "count": 34, "displayName": "铁锭" }],
+      "exclusionReason": "suspected_proxy_controller"
+    }
+  ],
+  "pagination": {
+    "page": 0,
+    "pageSize": 256,
+    "totalDevices": 4,
+    "totalSources": 2,
+    "hasMorePages": false
+  },
+  "scanCursor": null,
+  "hasMoreBatches": false,
+  "warnings": []
+}

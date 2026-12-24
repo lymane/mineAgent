@@ -20,6 +20,7 @@ public final class MineAgentMod {
             MineAgentBridge.LOG.info("[mineagent] v{} starting on {}", MineAgentBridge.VERSION, Dist2.string());
             if (Dist2.isClient()) {
                 ClientSupport.get();
+                MapSupport.initClient();
             }
             MineAgentBridge.startHttp();
         } catch (Throwable t) {
@@ -35,10 +36,12 @@ public final class MineAgentMod {
 
         bus.addListener((ServerStoppingEvent event) -> {
             NearbyScanner.clearContinuations();
+            RegionScanner.clearContinuations();
             ClientApi client = ClientSupport.get();
             if (client != null) {
                 client.clearHighlights();
             }
+            MapSupport.clearJourneyMapOverlays();
             BridgeDiscovery.withdraw();
             GameBridge.detach();
         });

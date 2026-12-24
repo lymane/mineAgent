@@ -5,7 +5,9 @@ export type AdvisorErrorCode =
   | "BRIDGE_OFFLINE"
   | "TIMEOUT"
   | "INVALID_ARGUMENT"
-  | "NOT_FOUND";
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "CORRUPT_DATA";
 
 export class AdvisorError extends Error {
   readonly code: AdvisorErrorCode;

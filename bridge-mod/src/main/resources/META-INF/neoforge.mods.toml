@@ -41,3 +41,17 @@ type="optional"
 versionRange="[19,)"
 ordering="AFTER"
 side="CLIENT"
+
+[[dependencies.mineagent]]
+modId="journeymap"
+type="optional"
+versionRange="[1.21.1-6.0.11,)"
+ordering="AFTER"
+side="CLIENT"
+
+[[dependencies.mineagent]]
+modId="mapfrontiers"
+type="optional"
+versionRange="[3.0.0-beta.15,)"
+ordering="AFTER"
+side="CLIENT"

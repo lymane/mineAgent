@@ -35,5 +35,16 @@
 
 向玩家建议建造任何新机器、发电设备或产线之前，必须完成三项核对：
 1. 调用 `recipe_lookup` 验证当前版本实际生效配方（注意 `sourceNotes` 魔改与前置机器/催化剂）；
-2. 结合 `storage_get_inventory` 或 `bom_calculate` 确认关键材料与前置产线缺口；
+2. 结合 `storage_get_inventory` 或 `bom_calculate` 确认关键材料与前置产线缺口（已划定基地分区时优先传入 `scope`/`inventoryScope="regions"` 与 `regionIds`，按需加 `includePlayer: true` 并核对 `uncertainty`）；
 3. 核对当前世界档案中的已建设施、暂缓事项与未解决问题（例如优先解决既有供电故障，再展开被暂缓的进阶产线）。
+
+## 5. 三维分区、路标与地图联动规划
+
+- **分区与路标管理（`region_list` / `region_edit`）**：
+  - 区域与路标持久化在 Advisor 按 `worldId` 隔离的 `regions.json` 中，支持长方体（`cornerA`/`cornerB`）与 X-Z 多边形加 `minY`/`maxY`；坐标按方块向下取整（如 `-10.2 -> -11`），长方体两端包含，多边形按方块中心点 `(x+0.5, z+0.5)` 判定边界内或边界上；拒绝自交、零面积、跨维度和超出世界高度范围。
+  - 每次 `region_edit` 必须携带当前 `expectedRevision`；遇到 `CONFLICT`（版本冲突或 `saveFingerprint` 变化）时禁止按同名自动合并，须向玩家展示 `unmergedMatchingArchives` 并经明确确认后才执行 `confirm_fingerprint` 或 `reset_archive`；遇到 `CORRUPT_DATA` 时保留原文件并如实报告路径与恢复方式。
+  - 允许同名区域与重叠楼层（例如 `Y=56..65` 与 `Y=66..75`）；遇到同名（`ambiguousNames`）时，先列出维度、Y 范围与包围盒坐标让玩家确认 `id` 后再扫描或算料。
+  - 路标可手动指定坐标，也可传 `fromPlayerPosition: true` 或 `fromCrosshair: true` 从玩家当前位置/准星已查方块直接创建。
+- **地图联动与无地图降级（`ui_map_overlay` / `ui_highlight`）**：
+  - `ui_map_overlay(action="import_frontiers")` 为只读导入接口（需 `ui.map_import`），读取 MapFrontiers 圈选列表后由玩家确认再写入 `region_edit`，不改写 MapFrontiers 磁盘数据；`action="show" | "clear"`（需 `ui.map_overlay`）在 JourneyMap 回显区域（带 `[Y min..max]` 标签，可传 `activeFloorY` 筛选叠层）与路标，清理时仅清除 `modId="mineagent"` 图层。
+  - 当地图 Mod 未安装导致 `ui.map_overlay` 返回 `CAPABILITY_UNAVAILABLE` 时（M7.5 无地图路径），坐标/两角点划区、`region_inspect` 与 `bom_calculate` 仍完全可用，并改用 `ui_highlight` 标出区域角点或路标位置。
