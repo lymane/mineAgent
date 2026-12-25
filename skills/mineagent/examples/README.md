@@ -23,9 +23,9 @@ Windows PowerShell 5.1 不支持 `&&` 链接符，请使用分号 `;` 并检查 
 
 ```powershell
 cd advisor
-npm install; if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
-npm run build; if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
-npm test; if ($LASTEXITCODE -ne 0) { throw "npm test failed" }
+pnpm install; if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+pnpm run build; if ($LASTEXITCODE -ne 0) { throw "pnpm run build failed" }
+pnpm test; if ($LASTEXITCODE -ne 0) { throw "pnpm test failed" }
 ```
 
 构建成功后，stdio MCP 入口文件位于：
@@ -37,7 +37,7 @@ npm test; if ($LASTEXITCODE -ne 0) { throw "npm test failed" }
 ### POSIX Shell（macOS / Linux / Git Bash）
 
 ```bash
-cd advisor && npm install && npm run build && npm test
+cd advisor && pnpm install && pnpm run build && pnpm test
 ```
 
 ### Windows `mise` / Node `20.20.2` 路径排错
@@ -53,7 +53,7 @@ cd advisor && npm install && npm run build && npm test
 2. **在宿主 MCP 配置中直接使用 `node.exe` 绝对路径**：
    当宿主（如 Codex、Claude Code、OpenCode）通过非交互子进程启动 MCP Server 时，子进程可能继承不到用户交互 Shell 的 `PATH`。此时把配置中的 `"node"` 替换为 `C:\Users\Half\AppData\Local\mise\installs\node\20.20.2\node.exe`（TOML/JSON 中注意反斜杠转义或改用正斜杠 `/`）。
 
-> **说明**：若在 Windows `cmd.exe` 下直接调用旧版 `node --test dist/test/*.test.js`，`cmd.exe` 不会自动展开 `*` 通配符。请始终通过 `advisor/` 下的 `npm test`（或使用 Node `20.20.2` 运行已修复的跨平台测试脚本）执行测试。
+> **说明**：若在 Windows `cmd.exe` 下直接调用旧版 `node --test dist/test/*.test.js`，`cmd.exe` 不会自动展开 `*` 通配符。请始终通过 `advisor/` 下的 `pnpm test`（或使用 Node `>=20` 运行已修复的跨平台测试脚本）执行测试。
 
 ---
 

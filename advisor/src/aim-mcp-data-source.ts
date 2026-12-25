@@ -27,6 +27,13 @@ import type {
   ModInfo,
   NearbyContainerSource,
   NearbyInventoryDetails,
+  NetworkInventoryBridgeInput,
+  NetworkInventoryBridgeResult,
+  NetworkInventoryDetails,
+  NetworkJobsBridgeInput,
+  NetworkJobsBridgeResult,
+  NetworkPatternsBridgeInput,
+  NetworkPatternsBridgeResult,
   OmittedScopeReason,
   PackProfile,
   PlayerContext,
@@ -42,11 +49,13 @@ import type {
   RegionInventoryDetails,
   RegionScanResult,
   ScanRegionInput,
+  StorageNetworkBridgeInput,
+  StorageNetworkBridgeResult,
   UnverifiedSourceDetail,
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { normalizeInventoryScope } from "./inventory-scope.js";
+import { mergeItemStacks, normalizeInventoryScope } from "./inventory-scope.js";
 import { computeWorkspaceId } from "./workspace.js";
 
 /** Strict read-only allow-list of upstream AIM/bridge MCP tool names. */
@@ -61,6 +70,10 @@ export const AIM_READ_ONLY_TOOLS = new Set<string>([
   "mc_scan_nearby",
   "mc_scan_region",
   "mc_map_import_frontiers",
+  "mc_network_list",
+  "mc_network_inventory",
+  "mc_network_patterns",
+  "mc_network_jobs",
 ]);
 
 const EQUIPMENT_SLOTS: readonly EquipmentSlotName[] = [
@@ -174,6 +187,12 @@ interface AimStatusPayload {
       journeymapReady?: boolean;
       mapfrontiersInstalled?: boolean;
       mapfrontiersReady?: boolean;
+    };
+    storage?: {
+      ae2Installed?: boolean;
+      ae2Ready?: boolean;
+      rs2Installed?: boolean;
+      rs2Ready?: boolean;
     };
   };
 }
@@ -883,7 +902,7 @@ export class AimMcpDataSource implements GameDataSource {
     method: string,
     params: Record<string, unknown> | undefined,
     includeSession: boolean
-  ): Promise<{ status: number; sessionId: string | null; json: Record<string, unknown> }> {
+  ): Promise<{ status: number; sessionId: string | null; json: Record<string, unknown>; rawText?: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -909,7 +928,14 @@ export class AimMcpDataSource implements GameDataSource {
       const text = await res.text();
       let json: Record<string, unknown> = {};
       if (text.trim().length > 0) {
-        json = JSON.parse(text) as Record<string, unknown>;
+        try {
+          json = JSON.parse(text) as Record<string, unknown>;
+        } catch (parseErr) {
+          if (res.status >= 200 && res.status < 300) {
+            throw parseErr;
+          }
+          return { status: res.status, sessionId: sid, json: {}, rawText: text };
+        }
       }
       return { status: res.status, sessionId: sid, json };
     } catch (err) {
@@ -1009,9 +1035,10 @@ export class AimMcpDataSource implements GameDataSource {
     }
 
     if (res.status !== 200) {
+      const detail = res.rawText?.trim() ? `: ${res.rawText.trim()}` : "";
       throw new AdvisorError(
         "BRIDGE_OFFLINE",
-        `AIM tool "${toolName}" failed with HTTP ${res.status}.`
+        `AIM tool "${toolName}" failed with HTTP ${res.status}${detail}.`
       );
     }
 
@@ -1277,6 +1304,18 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_map_import_frontiers") && live.status.bridge?.map?.mapfrontiersReady === true) {
       capabilities.push("ui.map_import");
     }
+    if (toolNames.has("mc_network_list") && live.status.bridge?.storage?.ae2Ready === true) {
+      capabilities.push("storage.ae2");
+    }
+    if (toolNames.has("mc_network_list") && live.status.bridge?.storage?.rs2Ready === true) {
+      capabilities.push("storage.rs");
+    }
+    if (toolNames.has("mc_network_patterns")) {
+      capabilities.push("storage.patterns");
+    }
+    if (toolNames.has("mc_network_jobs")) {
+      capabilities.push("storage.crafting_jobs");
+    }
 
     const dimensions: DimensionBounds[] = (know.dimensions ?? [])
       .filter(
@@ -1495,6 +1534,99 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_inventory")) supportedScopes.push("player_inventory");
     if (toolNames.has("mc_scan_nearby")) supportedScopes.push("nearby");
     if (toolNames.has("mc_scan_region")) supportedScopes.push("regions");
+    if (toolNames.has("mc_network_inventory")) {
+      supportedScopes.push("ae2_network", "storage_network");
+    }
+
+    if (requestedScope === "ae2_network" || requestedScope === "storage_network") {
+      if (!toolNames.has("mc_network_inventory")) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          `Inventory scope "${requestedScope}" is not supported by the connected bridge (supported scopes: ${supportedScopes.length > 0 ? supportedScopes.join(", ") : "none"}).`,
+          { requestedScope, supportedScopes, bridgeKind: live.source }
+        );
+      }
+
+      const netEnvelope = await this.readNetworkInventory({
+        sessionId: live.sessionId,
+        ...(options?.networkIds ? { networkIds: options.networkIds } : {}),
+        ...(options?.itemId ? { itemId: options.itemId } : {}),
+        ...(options?.componentsKey ? { componentsKey: options.componentsKey } : {}),
+        ...(options?.query ? { query: options.query } : {}),
+        ...(options?.page !== undefined ? { page: options.page } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      });
+      const net = netEnvelope.data;
+      const player = live.status.players?.[0];
+      let playerItems: ItemStack[] | undefined;
+      if (options?.includePlayer === true && toolNames.has("mc_inventory")) {
+        const invText = await this.callReadOnlyTool(live.endpoint, "mc_inventory", {
+          ...(player?.name ? { player: player.name } : {}),
+        });
+        const parsedInv = parseAimInventoryText(invText);
+        playerItems = parsedInv.items.filter((it) => {
+          if (options.itemId && it.itemId !== options.itemId) return false;
+          if (options.componentsKey && it.componentsKey !== options.componentsKey) return false;
+          return true;
+        });
+      }
+
+      const hasUnpoweredOrBooting = net.networks.some(
+        (n) => n.energy?.powered === false || n.pathing?.booting === true
+      );
+      const incompleteNetwork =
+        net.coverage.partialNetworkVisibility ||
+        net.coverage.truncated ||
+        hasUnpoweredOrBooting ||
+        net.networks.length === 0;
+
+      const omittedScopeReasons: OmittedScopeReason[] = [
+        { scope: "containers", reason: "Physical world containers outside AE2/RS storage network are not scanned in ae2_network scope." },
+        { scope: "backpacks", reason: "Carried or nested backpacks are excluded from storage network snapshot." },
+      ];
+      if (!options?.includePlayer) {
+        omittedScopeReasons.push({ scope: "player_inventory", reason: "Player inventory was not requested (includePlayer=false)." });
+      }
+      if (net.coverage.partialNetworkVisibility || hasUnpoweredOrBooting) {
+        omittedScopeReasons.push({
+          scope: "ae2_network",
+          reason: hasUnpoweredOrBooting
+            ? "One or more discovered storage networks are unpowered or currently booting."
+            : "Some storage network nodes reside in unloaded chunks (partialNetworkVisibility=true).",
+        });
+      }
+
+      const combinedItems = mergeItemStacks(net.items, playerItems);
+      const networkDetails: NetworkInventoryDetails = {
+        networkKind: net.networkKind,
+        networkIds: net.networks.map((n) => n.networkId),
+        networks: net.networks,
+        items: net.items,
+        fluids: net.fluids,
+        otherStacksSummary: net.otherStacksSummary,
+        pagination: net.pagination,
+        coverage: net.coverage,
+        ...(net.stats ? { stats: net.stats } : {}),
+      };
+
+      return {
+        worldId: netEnvelope.worldId,
+        sessionId: netEnvelope.sessionId,
+        dataRevision: netEnvelope.dataRevision,
+        source: netEnvelope.source,
+        sampledAt: netEnvelope.sampledAt,
+        data: {
+          scope: requestedScope,
+          items: combinedItems,
+          fluids: net.fluids,
+          otherStacksSummary: net.otherStacksSummary,
+          omittedScopes: omittedScopeReasons.map((r) => r.scope),
+          omittedScopeReasons,
+          complete: !incompleteNetwork && (!options?.includePlayer || toolNames.has("mc_inventory")),
+          network: networkDetails,
+        },
+      };
+    }
 
     if (requestedScope === "regions") {
       if (!toolNames.has("mc_scan_region")) {
@@ -2233,7 +2365,7 @@ export class AimMcpDataSource implements GameDataSource {
       sessionId: string;
       dataRevision: number;
     },
-    toolName: "mc_scan_region" | "mc_scan_nearby",
+    toolName: "mc_scan_region" | "mc_scan_nearby" | "mc_network_list" | "mc_network_inventory" | "mc_network_patterns" | "mc_network_jobs",
     callArgs: Record<string, unknown>,
     regionsRevision?: number
   ): Promise<string> {
@@ -2646,6 +2778,239 @@ export class AimMcpDataSource implements GameDataSource {
         hasMoreBatches: finalHasMoreBatches,
         ...(warnings.length > 0 ? { warnings } : {}),
       },
+    };
+  }
+
+  async listNetworks(
+    input: StorageNetworkBridgeInput
+  ): Promise<DataEnvelope<StorageNetworkBridgeResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_network_list")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_network_list". Install MineAgent Bridge v0.5+ with AE2/RS2 loaded.',
+        { missingTool: "mc_network_list", bridgeKind: live.source }
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const callArgs: Record<string, unknown> = {
+      ...(player?.name ? { player: player.name } : {}),
+    };
+    if (input.radiusXZ !== undefined) callArgs.radiusXZ = input.radiusXZ;
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      callArgs.x = input.x;
+      callArgs.y = input.y;
+      callArgs.z = input.z;
+      if (input.dimension) callArgs.dimension = input.dimension;
+    }
+    if (input.regions && input.regions.length > 0) {
+      callArgs.regions = input.regions.map((r) => ({
+        id: r.id,
+        name: r.name,
+        dimension: r.dimension,
+        geometry: r.geometry,
+      }));
+    }
+
+    const rawText = await this.callScanWithMappedErrors(live, "mc_network_list", callArgs);
+    let parsed: StorageNetworkBridgeResult;
+    try {
+      parsed = JSON.parse(rawText) as StorageNetworkBridgeResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_network_list response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network scan.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async readNetworkInventory(
+    input: NetworkInventoryBridgeInput
+  ): Promise<DataEnvelope<NetworkInventoryBridgeResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_network_inventory")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_network_inventory". Install MineAgent Bridge v0.5+ with AE2/RS2 loaded.',
+        { missingTool: "mc_network_inventory", bridgeKind: live.source }
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const callArgs: Record<string, unknown> = {
+      ...(player?.name ? { player: player.name } : {}),
+    };
+    if (input.networkIds && input.networkIds.length > 0) callArgs.networkIds = input.networkIds;
+    if (input.itemId) callArgs.itemId = input.itemId;
+    if (input.componentsKey) callArgs.componentsKey = input.componentsKey;
+    if (input.query) callArgs.query = input.query;
+    if (input.page !== undefined) callArgs.page = input.page;
+    if (input.limit !== undefined) callArgs.limit = input.limit;
+    if (input.radiusXZ !== undefined) callArgs.radiusXZ = input.radiusXZ;
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      callArgs.x = input.x;
+      callArgs.y = input.y;
+      callArgs.z = input.z;
+      if (input.dimension) callArgs.dimension = input.dimension;
+    }
+    if (input.regions && input.regions.length > 0) {
+      callArgs.regions = input.regions.map((r) => ({
+        id: r.id,
+        name: r.name,
+        dimension: r.dimension,
+        geometry: r.geometry,
+      }));
+    }
+
+    const rawText = await this.callScanWithMappedErrors(live, "mc_network_inventory", callArgs);
+    let parsed: NetworkInventoryBridgeResult;
+    try {
+      parsed = JSON.parse(rawText) as NetworkInventoryBridgeResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_network_inventory response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network inventory read.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async readNetworkPatterns(
+    input: NetworkPatternsBridgeInput
+  ): Promise<DataEnvelope<NetworkPatternsBridgeResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_network_patterns")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_network_patterns". Install MineAgent Bridge v0.5+ with AE2/RS2 loaded.',
+        { missingTool: "mc_network_patterns", bridgeKind: live.source }
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const callArgs: Record<string, unknown> = {
+      ...(player?.name ? { player: player.name } : {}),
+    };
+    if (input.networkIds && input.networkIds.length > 0) callArgs.networkIds = input.networkIds;
+    if (input.outputItemId) callArgs.outputItemId = input.outputItemId;
+    if (input.inputItemId) callArgs.inputItemId = input.inputItemId;
+    if (input.patternKind) callArgs.patternKind = input.patternKind;
+    if (input.page !== undefined) callArgs.page = input.page;
+    if (input.limit !== undefined) callArgs.limit = input.limit;
+    if (input.radiusXZ !== undefined) callArgs.radiusXZ = input.radiusXZ;
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      callArgs.x = input.x;
+      callArgs.y = input.y;
+      callArgs.z = input.z;
+      if (input.dimension) callArgs.dimension = input.dimension;
+    }
+
+    const rawText = await this.callScanWithMappedErrors(live, "mc_network_patterns", callArgs);
+    let parsed: NetworkPatternsBridgeResult;
+    try {
+      parsed = JSON.parse(rawText) as NetworkPatternsBridgeResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_network_patterns response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network pattern scan.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async readNetworkJobs(
+    input: NetworkJobsBridgeInput
+  ): Promise<DataEnvelope<NetworkJobsBridgeResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_network_jobs")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_network_jobs". Install MineAgent Bridge v0.5+ with AE2/RS2 loaded.',
+        { missingTool: "mc_network_jobs", bridgeKind: live.source }
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const callArgs: Record<string, unknown> = {
+      ...(player?.name ? { player: player.name } : {}),
+    };
+    if (input.networkIds && input.networkIds.length > 0) callArgs.networkIds = input.networkIds;
+    if (input.radiusXZ !== undefined) callArgs.radiusXZ = input.radiusXZ;
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      callArgs.x = input.x;
+      callArgs.y = input.y;
+      callArgs.z = input.z;
+      if (input.dimension) callArgs.dimension = input.dimension;
+    }
+
+    const rawText = await this.callScanWithMappedErrors(live, "mc_network_jobs", callArgs);
+    let parsed: NetworkJobsBridgeResult;
+    try {
+      parsed = JSON.parse(rawText) as NetworkJobsBridgeResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_network_jobs response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network job inspection.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
     };
   }
 }

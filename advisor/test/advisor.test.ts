@@ -32,7 +32,7 @@ describe("AdvisorService", () => {
     const source = new MockDataSource("default");
     const service = new AdvisorService(source);
 
-    assert.equal(READ_ONLY_TOOL_NAMES.length, 9);
+    assert.equal(READ_ONLY_TOOL_NAMES.length, 12);
     assert.equal(LOCAL_ARCHIVE_TOOL_NAMES.length, 1);
     for (const tool of [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]) {
       assert.equal(service.isToolAllowed(tool), true);

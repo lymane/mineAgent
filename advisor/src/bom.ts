@@ -45,6 +45,8 @@ export interface BomStep {
   batches: number;
   produced: number;
   source: string;
+  craftableInNetwork?: boolean;
+  patternCount?: number;
 }
 
 export interface BomLine {

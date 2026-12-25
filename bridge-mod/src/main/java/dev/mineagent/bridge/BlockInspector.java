@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import dev.mineagent.bridge.client.ClientApi;
+import dev.mineagent.bridge.storage.StorageNetworkApi;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -600,6 +601,17 @@ public final class BlockInspector {
             out.add("fluidViews", fluidViews);
             out.add("energyViews", energyViews);
             out.add("machine", machine);
+            StorageNetworkApi storageApi = StorageNetworkSupport.ae2Api();
+            if (storageApi != null && storageApi.available()) {
+                try {
+                    JsonObject ae2Probe = storageApi.inspectBlock(level, pos);
+                    if (ae2Probe != null) {
+                        out.add("ae2", ae2Probe);
+                    }
+                } catch (Throwable t) {
+                    warnings.add("AE2 block probe failed: " + safeMsg(t));
+                }
+            }
             if (!warnings.isEmpty()) {
                 JsonArray warnArr = Json.arr();
                 for (String w : warnings) warnArr.add(w);
@@ -1080,7 +1092,7 @@ public final class BlockInspector {
         agg.put(key, o);
     }
 
-    static String componentsKey(ItemStack stack) {
+    public static String componentsKey(ItemStack stack) {
         var patch = stack.getComponentsPatch();
         if (patch == null || patch.isEmpty()) return null;
         try {

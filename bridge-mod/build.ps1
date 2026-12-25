@@ -4,7 +4,8 @@ param(
     [string]$Libraries = 'E:\minecraft\异界生活幻想v1.33\.minecraft\libraries',
     [string]$ModLibs = 'E:\minecraft\异界生活幻想v1.33\.minecraft\versions\All the Mods 10：To the Sky   ATM10SKY\mods',
     [string]$InstallTo = '',
-    [switch]$SkipMissingMapMods
+    [switch]$SkipMissingMapMods,
+    [switch]$SkipMissingStorageMods
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +79,7 @@ $classpathJars = @(
     (Find-LatestJar (Join-Path $Libraries 'net\neoforged\mergetool') 'mergetool-*-api.jar'),
     (Find-LatestJar (Join-Path $Libraries 'com\mojang\authlib') 'authlib-6.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'com\google\code\gson\gson') 'gson-2.10.*.jar'),
+    (Find-LatestJar (Join-Path $Libraries 'com\google\guava\guava') 'guava-32.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'com\mojang\brigadier') 'brigadier-1.3.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'com\mojang\datafixerupper') 'datafixerupper-8.*.jar'),
     (Find-LatestJar (Join-Path $Libraries 'org\apache\maven\maven-artifact') 'maven-artifact-3.8.*.jar'),
@@ -135,6 +137,26 @@ if ($mfJar) {
     throw "Optional integration jar 'MapFrontiers-*.jar' not found in '$ModLibs'. Pass -ModLibs <instance/mods> or -SkipMissingMapMods."
 }
 
+$hasAe2Jar = $false
+$ae2Jar = Get-ChildItem $ModLibs -Filter 'appliedenergistics2-*.jar' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if ($ae2Jar) {
+    $classpathJars += $ae2Jar.FullName
+    $hasAe2Jar = $true
+    Write-Host "Using AE2 jar: $($ae2Jar.Name)" -ForegroundColor DarkGray
+} elseif ($SkipMissingStorageMods) {
+    Write-Host "Skipping AE2 adapter compilation (-SkipMissingStorageMods: appliedenergistics2 jar not found in '$ModLibs')" -ForegroundColor Yellow
+} else {
+    throw "Optional integration jar 'appliedenergistics2-*.jar' not found in '$ModLibs'. Pass -ModLibs <instance/mods> or -SkipMissingStorageMods."
+}
+
+$hasRsJar = $false
+$rsJar = Get-ChildItem $ModLibs -Filter 'refinedstorage-*.jar' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if ($rsJar) {
+    $classpathJars += $rsJar.FullName
+    $hasRsJar = $true
+    Write-Host "Using RS2 jar: $($rsJar.Name)" -ForegroundColor DarkGray
+}
+
 $cp = ($classpathJars -join ';')
 
 if (Test-Path $classes) { Remove-Item $classes -Recurse -Force }
@@ -144,6 +166,8 @@ $sources = Get-ChildItem (Join-Path $root 'src\main\java') -Recurse -Filter '*.j
     $norm = $_.FullName.Replace('\', '/')
     if (-not $hasJourneyMapJar -and $norm -match '/dev/mineagent/bridge/map/journeymap/') { return $false }
     if (-not $hasMapFrontiersJar -and $norm -match '/dev/mineagent/bridge/map/mapfrontiers/') { return $false }
+    if (-not $hasAe2Jar -and $norm -match '/dev/mineagent/bridge/storage/ae2/') { return $false }
+    if (-not $hasRsJar -and $norm -match '/dev/mineagent/bridge/storage/rs/') { return $false }
     return $true
 } | ForEach-Object { $_.FullName }
 Write-Host "Compiling $($sources.Count) Java source files..." -ForegroundColor Cyan

@@ -18,6 +18,14 @@ import type {
   MapOverlayDataSourceInput,
   MapOverlayResult,
   NearbyContainerSource,
+  NetworkInventoryBridgeInput,
+  NetworkInventoryBridgeResult,
+  NetworkInventoryDetails,
+  NetworkJobsBridgeInput,
+  NetworkJobsBridgeResult,
+  NetworkPatternEntry,
+  NetworkPatternsBridgeInput,
+  NetworkPatternsBridgeResult,
   OmittedScopeReason,
   PackProfile,
   PlayerContext,
@@ -31,12 +39,15 @@ import type {
   RegionScanResult,
   ResolvedRegionTarget,
   ScanRegionInput,
+  StorageNetworkBridgeInput,
+  StorageNetworkBridgeResult,
+  StorageNetworkEntry,
   UnverifiedSourceDetail,
   WaypointRecord,
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { normalizeInventoryScope } from "./inventory-scope.js";
+import { mergeItemStacks, normalizeInventoryScope } from "./inventory-scope.js";
 import { isBlockInGeometry, isBlockInPolygonXZ } from "./regions.js";
 import { computeWorkspaceId } from "./workspace.js";
 
@@ -194,6 +205,9 @@ function buildScenario(
     "storage.snapshot",
     "storage.nearby",
     "storage.regions",
+    "storage.ae2",
+    "storage.patterns",
+    "storage.crafting_jobs",
     "quests.progress",
     "ui.highlight",
     "ui.map_overlay",
@@ -396,6 +410,7 @@ export class MockDataSource implements GameDataSource {
   private shownMapWaypoints: WaypointRecord[] = [];
   private mockFrontiers: ImportedFrontierEntry[] = structuredClone(DEFAULT_MOCK_FRONTIERS);
   private regionScanFaults?: MockRegionScanFaults;
+  private networkStorageBusProxyMode = false;
   private scanCursors = new Map<
     string,
     {
@@ -433,6 +448,11 @@ export class MockDataSource implements GameDataSource {
   setRegionScanFaults(faults: MockRegionScanFaults | undefined): void {
     this.regionScanFaults = faults ? { ...faults } : undefined;
     this.scanCursors.clear();
+  }
+
+  /** Test hook for M11 Storage Bus proxy controller overlap simulation. */
+  setNetworkStorageBusProxyMode(enabled: boolean): void {
+    this.networkStorageBusProxyMode = enabled;
   }
 
   /** Simulates restarting/reloading the same world: worldId stays identical, sessionId updates. */
@@ -1039,6 +1059,55 @@ export class MockDataSource implements GameDataSource {
     const requestedScope = normalizeInventoryScope(scope, "scope");
     this.assertSession(sessionId);
     this.assertCapability("storage.snapshot");
+
+    if (requestedScope === "ae2_network" || requestedScope === "storage_network") {
+      const netEnvelope = await this.readNetworkInventory({
+        sessionId,
+        ...(options?.networkIds ? { networkIds: options.networkIds } : {}),
+        ...(options?.itemId ? { itemId: options.itemId } : {}),
+        ...(options?.componentsKey ? { componentsKey: options.componentsKey } : {}),
+        ...(options?.query ? { query: options.query } : {}),
+        ...(options?.page !== undefined ? { page: options.page } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      });
+      const net = netEnvelope.data;
+      const playerItems =
+        options?.includePlayer === true
+          ? this.state.inventory.items.filter((it) => {
+              if (options.itemId && it.itemId !== options.itemId) return false;
+              if (options.componentsKey && it.componentsKey !== options.componentsKey) return false;
+              return true;
+            })
+          : undefined;
+      const omittedScopeReasons: OmittedScopeReason[] = [
+        { scope: "containers", reason: "Physical world containers outside AE2/RS storage network are not scanned in ae2_network scope." },
+        { scope: "backpacks", reason: "Carried or nested backpacks are excluded from storage network snapshot." },
+      ];
+      if (!options?.includePlayer) {
+        omittedScopeReasons.push({ scope: "player_inventory", reason: "Player inventory was not requested (includePlayer=false)." });
+      }
+      const details: NetworkInventoryDetails = {
+        networkKind: net.networkKind,
+        networkIds: net.networks.map((n) => n.networkId),
+        networks: net.networks,
+        items: net.items,
+        fluids: net.fluids,
+        otherStacksSummary: net.otherStacksSummary,
+        pagination: net.pagination,
+        coverage: net.coverage,
+        ...(net.stats ? { stats: net.stats } : {}),
+      };
+      return this.wrap({
+        scope: requestedScope,
+        items: mergeItemStacks(net.items, playerItems),
+        fluids: net.fluids,
+        otherStacksSummary: net.otherStacksSummary,
+        omittedScopes: omittedScopeReasons.map((r) => r.scope),
+        omittedScopeReasons,
+        complete: true,
+        network: details,
+      });
+    }
 
     if (requestedScope === "regions") {
       this.assertCapability("storage.regions");
@@ -2341,6 +2410,437 @@ export class MockDataSource implements GameDataSource {
       scanCursor,
       hasMoreBatches,
       warnings,
+    });
+  }
+
+  async listNetworks(
+    input: StorageNetworkBridgeInput
+  ): Promise<DataEnvelope<StorageNetworkBridgeResult>> {
+    this.assertSession(input.sessionId);
+    if (!this.getEffectiveCapabilities().includes("storage.ae2")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active mock scenario does not support "storage.ae2".',
+        { requiredCapability: "storage.ae2" }
+      );
+    }
+
+    const mainNet: StorageNetworkEntry = {
+      networkId: "ae2:minecraft:overworld:112,66,-20",
+      networkKind: "ae2",
+      pivot: { dimension: "minecraft:overworld", x: 112, y: 66, z: -20 },
+      energy: {
+        powered: true,
+        storedPower: 1_250_000,
+        maxStoredPower: 1_600_000,
+        avgPowerUsage: 42.5,
+        avgPowerInjection: 120,
+        idlePowerUsage: 38,
+      },
+      pathing: {
+        booting: false,
+        controllerState: "CONTROLLER_ONLINE",
+        channelMode: "DEFAULT",
+        usedChannels: 12,
+      },
+      summary: {
+        nodeCount: 28,
+        unloadedNodes: 0,
+        driveCount: 1,
+        storageBusCount: 1,
+        patternProviderCount: 2,
+        craftingCpuCount: 2,
+      },
+      storageBuses: [
+        {
+          busPos: { dimension: "minecraft:overworld", x: 109, y: 65, z: -18 },
+          side: "south",
+          online: true,
+          targetPos: { dimension: "minecraft:overworld", x: 109, y: 65, z: -17 },
+          targetBlockId: "minecraft:barrel",
+          targetLoaded: true,
+        },
+      ],
+      discoverySources: ["nearby"],
+      partialNetworkVisibility: false,
+    };
+
+    const subNet: StorageNetworkEntry = {
+      networkId: "ae2:minecraft:overworld:140,66,-20",
+      networkKind: "ae2",
+      pivot: { dimension: "minecraft:overworld", x: 140, y: 66, z: -20 },
+      energy: {
+        powered: false,
+        storedPower: 0,
+        maxStoredPower: 0,
+        avgPowerUsage: 0,
+        avgPowerInjection: 0,
+        idlePowerUsage: 4,
+      },
+      pathing: {
+        booting: false,
+        controllerState: "CONTROLLER_CONFLICT",
+        channelMode: "DEFAULT",
+        usedChannels: 0,
+      },
+      summary: {
+        nodeCount: 4,
+        unloadedNodes: 0,
+        driveCount: 0,
+        storageBusCount: 0,
+        patternProviderCount: 1,
+        craftingCpuCount: 0,
+      },
+      storageBuses: [],
+      discoverySources: ["nearby"],
+      partialNetworkVisibility: false,
+    };
+
+    let discoveryMode: "anchor" | "regions" | "nearby" = "nearby";
+    let networks = [mainNet, subNet];
+    if (input.x !== undefined && input.y !== undefined && input.z !== undefined) {
+      discoveryMode = "anchor";
+      const match = networks.filter(
+        (n) =>
+          n.pivot &&
+          n.pivot.x === input.x &&
+          n.pivot.y === input.y &&
+          n.pivot.z === input.z &&
+          (!input.dimension || n.pivot.dimension === input.dimension)
+      );
+      networks = match.length > 0 ? match : [mainNet];
+    } else if (input.regions && input.regions.length > 0) {
+      discoveryMode = "regions";
+      const regionTag = `region:${input.regions[0]!.id}`;
+      networks = networks.map((n) => ({ ...n, discoverySources: [regionTag] }));
+    }
+
+    return this.wrap({
+      networkKind: "ae2",
+      discoveryMode,
+      coverage: {
+        requestedChunks: 9,
+        loadedChunks: 9,
+        unloadedChunks: 0,
+        partialNetworkVisibility: false,
+      },
+      networks,
+    });
+  }
+
+  async readNetworkInventory(
+    input: NetworkInventoryBridgeInput
+  ): Promise<DataEnvelope<NetworkInventoryBridgeResult>> {
+    this.assertSession(input.sessionId);
+    if (!this.getEffectiveCapabilities().includes("storage.ae2")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active mock scenario does not support "storage.ae2".',
+        { requiredCapability: "storage.ae2" }
+      );
+    }
+
+    const networksRes = await this.listNetworks(input);
+    const allNetworks = networksRes.data.networks.map((n) => {
+      if (n.networkId === "ae2:minecraft:overworld:112,66,-20") {
+        return {
+          ...n,
+          storageBuses: [
+            this.networkStorageBusProxyMode
+              ? {
+                  busPos: { dimension: "minecraft:overworld", x: 109, y: 65, z: -18 },
+                  side: "south",
+                  online: true,
+                  priority: 0,
+                  accessMode: "READ_WRITE",
+                  targetPos: { dimension: "minecraft:overworld", x: 109, y: 65, z: -17 },
+                  targetBlockId: "functionalstorage:storage_controller",
+                  targetLoaded: true,
+                  targetIsProxyController: true,
+                }
+              : {
+                  busPos: { dimension: "minecraft:overworld", x: 109, y: 65, z: -18 },
+                  side: "south",
+                  online: true,
+                  priority: 0,
+                  accessMode: "READ_WRITE",
+                  targetPos: { dimension: "minecraft:overworld", x: 101, y: 64, z: -18 },
+                  targetBlockId: "minecraft:chest",
+                  targetLoaded: true,
+                  targetIsProxyController: false,
+                },
+          ],
+        };
+      }
+      return n;
+    });
+
+    const filteredNetworks =
+      input.networkIds && input.networkIds.length > 0
+        ? allNetworks.filter((n) => input.networkIds!.includes(n.networkId))
+        : allNetworks;
+
+    const rawItems: Array<ItemStack & { countExact?: string }> = [
+      { itemId: "minecraft:iron_ingot", count: 160, displayName: "Iron Ingot" },
+      { itemId: "ae2:silicon", count: 64, displayName: "Silicon" },
+      { itemId: "ae2:certus_quartz_crystal", count: 3_000_000_000, displayName: "Certus Quartz Crystal" },
+      { itemId: "minecraft:redstone", count: 42, displayName: "Redstone Dust" },
+    ];
+
+    const filteredItems = rawItems.filter((it) => {
+      if (input.itemId && it.itemId !== input.itemId) return false;
+      if (input.componentsKey && it.componentsKey !== input.componentsKey) return false;
+      if (input.query) {
+        const q = input.query.toLowerCase();
+        if (!it.itemId.toLowerCase().includes(q) && !(it.displayName ?? "").toLowerCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const page = input.page ?? 0;
+    const limit = input.limit ?? 50;
+    const start = Math.min(page * limit, filteredItems.length);
+    const end = Math.min(start + limit, filteredItems.length);
+
+    return this.wrap({
+      networkKind: "ae2",
+      discoveryMode: networksRes.data.discoveryMode,
+      dataRevision: this.state.dataRevision,
+      networks: filteredNetworks,
+      items: filteredItems.slice(start, end),
+      fluids:
+        input.itemId || input.componentsKey
+          ? []
+          : [{ fluidId: "minecraft:water", amount: 10_000, displayName: "Water" }],
+      otherStacksSummary:
+        input.itemId || input.componentsKey
+          ? []
+          : [{ keyType: "appmek:chemical", distinctKeys: 1, samples: ["mekanism:hydrogen x4000"] }],
+      pagination: {
+        page,
+        pageSize: limit,
+        totalItems: filteredItems.length,
+        hasMorePages: end < filteredItems.length,
+      },
+      coverage: {
+        requestedChunks: 9,
+        loadedChunks: 9,
+        unloadedChunks: 0,
+        partialNetworkVisibility: false,
+        truncated: false,
+        snapshotEntryCount: filteredItems.length,
+        snapshotCap: 5000,
+      },
+      stats: { snapshotMs: 0.4, totalMs: 0.9 },
+    });
+  }
+
+  async readNetworkPatterns(
+    input: NetworkPatternsBridgeInput
+  ): Promise<DataEnvelope<NetworkPatternsBridgeResult>> {
+    this.assertSession(input.sessionId);
+    if (!this.getEffectiveCapabilities().includes("storage.patterns")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active mock scenario does not support "storage.patterns".',
+        { requiredCapability: "storage.patterns" }
+      );
+    }
+
+    const patterns: NetworkPatternEntry[] = [
+      {
+        networkId: "ae2:minecraft:overworld:112,66,-20",
+        patternKind: "crafting",
+        canSubstitute: true,
+        canSubstituteFluids: false,
+        primaryOutputKey: "pack:iron_plate",
+        inputs: [{ kind: "item", itemId: "minecraft:iron_ingot", count: 2 }],
+        outputs: [{ kind: "item", itemId: "pack:iron_plate", count: 1 }],
+        providerPos: { dimension: "minecraft:overworld", x: 118, y: 67, z: -24 },
+        providerName: "ME Pattern Provider",
+        providerBlockId: "ae2:pattern_provider",
+        priority: 0,
+        blockingMode: false,
+        targets: [
+          {
+            dimension: "minecraft:overworld",
+            x: 119,
+            y: 67,
+            z: -24,
+            side: "east",
+            targetLoaded: true,
+            targetBlockId: "ae2:molecular_assembler",
+          },
+        ],
+      },
+      {
+        networkId: "ae2:minecraft:overworld:112,66,-20",
+        patternKind: "processing",
+        primaryOutputKey: "ae2:logic_processor",
+        inputs: [
+          { kind: "item", itemId: "ae2:printed_logic_processor", count: 1 },
+          { kind: "item", itemId: "minecraft:redstone", count: 1 },
+          { kind: "item", itemId: "ae2:printed_silicon", count: 1 },
+        ],
+        outputs: [{ kind: "item", itemId: "ae2:logic_processor", count: 1 }],
+        providerPos: { dimension: "minecraft:overworld", x: 118, y: 67, z: -25 },
+        providerName: "Extended Pattern Provider",
+        providerBlockId: "extendedae:ex_pattern_provider",
+        priority: 0,
+        blockingMode: true,
+        targets: [
+          {
+            dimension: "minecraft:overworld",
+            x: 119,
+            y: 67,
+            z: -25,
+            side: "east",
+            targetLoaded: true,
+            targetBlockId: "ae2:inscriber",
+            targetTotalSlots: 4,
+            targetOccupiedSlots: 4,
+          },
+        ],
+      },
+    ];
+
+    const filtered = patterns.filter((p) => {
+      if (input.networkIds && input.networkIds.length > 0 && !input.networkIds.includes(p.networkId)) {
+        return false;
+      }
+      if (input.patternKind && p.patternKind !== input.patternKind) return false;
+      if (input.outputItemId && !p.outputs.some((o) => o.itemId === input.outputItemId || o.fluidId === input.outputItemId)) {
+        return false;
+      }
+      if (input.inputItemId && !p.inputs.some((i) => i.itemId === input.inputItemId || i.fluidId === input.inputItemId)) {
+        return false;
+      }
+      return true;
+    });
+
+    const page = input.page ?? 0;
+    const limit = input.limit ?? 50;
+    const start = Math.min(page * limit, filtered.length);
+    const end = Math.min(start + limit, filtered.length);
+
+    return this.wrap({
+      networkKind: "ae2",
+      discoveryMode: "nearby",
+      dataRevision: this.state.dataRevision,
+      patterns: filtered.slice(start, end),
+      duplicatePatterns: [],
+      pagination: {
+        page,
+        pageSize: limit,
+        totalPatterns: filtered.length,
+        hasMorePages: end < filtered.length,
+      },
+      coverage: {
+        requestedChunks: 9,
+        loadedChunks: 9,
+        unloadedChunks: 0,
+        partialNetworkVisibility: false,
+      },
+      patternsMs: 0.3,
+    });
+  }
+
+  async readNetworkJobs(
+    input: NetworkJobsBridgeInput
+  ): Promise<DataEnvelope<NetworkJobsBridgeResult>> {
+    this.assertSession(input.sessionId);
+    if (!this.getEffectiveCapabilities().includes("storage.crafting_jobs")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active mock scenario does not support "storage.crafting_jobs".',
+        { requiredCapability: "storage.crafting_jobs" }
+      );
+    }
+
+    return this.wrap({
+      networkKind: "ae2",
+      discoveryMode: "nearby",
+      dataRevision: this.state.dataRevision,
+      cpus: [
+        {
+          networkId: "ae2:minecraft:overworld:112,66,-20",
+          cpuIndex: 1,
+          name: "主合成核心 #1",
+          availableStorage: 65536,
+          coProcessors: 4,
+          selectionMode: "ANY",
+          busy: true,
+          job: {
+            target: { kind: "item", itemId: "ae2:cell_component_16k", count: 4 },
+            totalItems: 40,
+            progress: 28,
+            elapsedSeconds: 192.5,
+          },
+          cantStoreItems: false,
+          suspended: false,
+          stalledSeconds: 192.0,
+          waitingFor: [
+            {
+              kind: "item",
+              itemId: "ae2:logic_processor",
+              count: 8,
+              providers: [
+                {
+                  providerPos: { dimension: "minecraft:overworld", x: 118, y: 67, z: -25 },
+                  providerName: "Extended Pattern Provider",
+                  targets: [
+                    {
+                      dimension: "minecraft:overworld",
+                      x: 119,
+                      y: 67,
+                      z: -25,
+                      side: "east",
+                      targetLoaded: true,
+                      targetBlockId: "ae2:inscriber",
+                      targetTotalSlots: 4,
+                      targetOccupiedSlots: 4,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          pendingOutputs: [{ kind: "item", itemId: "ae2:cell_component_16k", count: 4 }],
+        },
+        {
+          networkId: "ae2:minecraft:overworld:112,66,-20",
+          cpuIndex: 2,
+          name: "CPU-2",
+          availableStorage: 16384,
+          coProcessors: 1,
+          selectionMode: "ANY",
+          busy: false,
+          job: null,
+          cantStoreItems: false,
+          suspended: false,
+          stalledSeconds: 0,
+          waitingFor: [],
+          pendingOutputs: [],
+        },
+      ],
+      suspectPositions: [
+        {
+          dimension: "minecraft:overworld",
+          x: 118,
+          y: 67,
+          z: -25,
+          reason: "waiting_for:ae2:logic_processor",
+          label: "Extended Pattern Provider",
+        },
+      ],
+      coverage: {
+        requestedChunks: 9,
+        loadedChunks: 9,
+        unloadedChunks: 0,
+        partialNetworkVisibility: false,
+      },
     });
   }
 }

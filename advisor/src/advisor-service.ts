@@ -23,6 +23,8 @@ import {
   type KnownInventoryScope,
   type MapImportFrontiersResult,
   type MapOverlayResult,
+  type NetworkInventoryDetails,
+  type NetworkJobsBridgeResult,
   type PackProfile,
   type PlayerContext,
   type QuestNode,
@@ -42,6 +44,13 @@ import {
   type RegionListResult,
   type ResolvedRegionTarget,
   type SamplingWindow,
+  type StorageNetworkJobsInput,
+  type StorageNetworkKind,
+  type StorageNetworkListInput,
+  type StorageNetworkListResult,
+  type StorageNetworkPatternsInput,
+  type StorageNetworkPatternsResult,
+  type StorageNetworkPos,
   type UiMapOverlayInput,
   type UiMapOverlayResult,
   type UnresolvedRecipeDetail,
@@ -50,10 +59,13 @@ import {
 import { AdvisorError } from "./errors.js";
 import {
   buildOmittedScopeReasons,
+  deduplicateNetworkAndContainerSources,
   mergeItemStacks,
   normalizeQueryOptionsForScope,
   validateScopedInventoryOptions,
 } from "./inventory-scope.js";
+import { NetworkAliasStore } from "./networks.js";
+import { analyzePatternGaps } from "./pattern-gaps.js";
 import { RegionStore } from "./regions.js";
 import type { RecipePreferenceStore } from "./workspace.js";
 
@@ -66,7 +78,10 @@ export interface BomToolInput {
   useVisibleInventory?: boolean;
   inventoryScope?: string;
   regionIds?: string[];
+  networkIds?: string[];
+  includeNetworks?: boolean;
   includePlayer?: boolean;
+  respectNetworkPatterns?: boolean;
   preferredRecipes?: Record<string, string>;
   stopAtItems?: string[];
   maxSteps?: number;
@@ -91,6 +106,7 @@ const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
 export interface AdvisorServiceOptions {
   enableClientUiTools?: boolean;
   regionStore?: RegionStore;
+  networkAliasStore?: NetworkAliasStore;
   workspaceDir?: string;
 }
 
@@ -258,6 +274,7 @@ export class AdvisorService {
   private readonly dataSource: GameDataSource;
   private readonly preferenceStore?: RecipePreferenceStore;
   private readonly regionStore: RegionStore;
+  private readonly networkAliasStore: NetworkAliasStore;
   private readonly enableClientUiTools: boolean;
 
   constructor(
@@ -270,11 +287,18 @@ export class AdvisorService {
     this.regionStore =
       options?.regionStore ??
       new RegionStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
+    this.networkAliasStore =
+      options?.networkAliasStore ??
+      new NetworkAliasStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
   }
 
   getRegionStore(): RegionStore {
     return this.regionStore;
+  }
+
+  getNetworkAliasStore(): NetworkAliasStore {
+    return this.networkAliasStore;
   }
 
   isToolAllowed(name: string): name is ExposedToolName {
@@ -442,6 +466,8 @@ export class AdvisorService {
       scopeFieldName: params.scopeFieldName,
       regionIds: params.options?.regionIds,
       includePlayer: params.options?.includePlayer,
+      networkIds: params.options?.networkIds,
+      includeNetworks: params.options?.includeNetworks,
     });
     const normalizedOptions = normalizeQueryOptionsForScope(params.options ?? {});
     if (validated.regionIds !== undefined) {
@@ -450,6 +476,32 @@ export class AdvisorService {
 
     const profile = params.existingProfile ?? (await this.dataSource.getProfile(params.sessionId));
     let expectedRegionsRevision: number | undefined;
+
+    if (validated.scope === "ae2_network" || validated.scope === "storage_network") {
+      const hasStorageCap =
+        profile.data.capabilities.includes("storage.ae2") ||
+        profile.data.capabilities.includes("storage.rs");
+      if (!hasStorageCap) {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          `Inventory scope "${validated.scope}" is not supported by the active data source ("storage.ae2" / "storage.rs" missing).`,
+          { requestedScope: validated.scope, requiredCapability: "storage.ae2" }
+        );
+      }
+    }
+
+    if (validated.includeNetworks === true) {
+      const hasStorageCap =
+        profile.data.capabilities.includes("storage.ae2") ||
+        profile.data.capabilities.includes("storage.rs");
+      if (!hasStorageCap || typeof this.dataSource.readNetworkInventory !== "function") {
+        throw new AdvisorError(
+          "CAPABILITY_UNAVAILABLE",
+          'includeNetworks=true requires an active storage network bridge ("storage.ae2" / "storage.rs").',
+          { requiredCapability: "storage.ae2" }
+        );
+      }
+    }
 
     if (validated.scope === "regions") {
       // Check "storage.regions" capability BEFORE requiring non-empty regionIds so legacy AIM / v0.3 Bridge
@@ -523,6 +575,102 @@ export class AdvisorService {
         snapshot,
         params.verifyProfileContext ?? "before returning inventory snapshot"
       );
+    }
+
+    // M11.2 / M11.3: When includeNetworks=true is combined with physical scopes (regions / nearby),
+    // fetch AE2/RS network cached inventory and apply tiered Storage Bus deduplication.
+    if (
+      validated.includeNetworks === true &&
+      validated.scope !== "ae2_network" &&
+      validated.scope !== "storage_network" &&
+      typeof this.dataSource.readNetworkInventory === "function"
+    ) {
+      const netEnv = await this.dataSource.readNetworkInventory({
+        sessionId: profile.sessionId,
+        ...(normalizedOptions.networkIds ? { networkIds: normalizedOptions.networkIds } : {}),
+        ...(normalizedOptions.itemId ? { itemId: normalizedOptions.itemId } : {}),
+        ...(normalizedOptions.componentsKey ? { componentsKey: normalizedOptions.componentsKey } : {}),
+        ...(normalizedOptions.query ? { query: normalizedOptions.query } : {}),
+        ...(normalizedOptions.resolvedRegions ? { regions: normalizedOptions.resolvedRegions } : {}),
+      });
+      this.assertEnvelopeMatches(
+        netEnv,
+        profile,
+        params.verifyProfileContext ?? "while combining storage network inventory"
+      );
+      const netData = netEnv.data;
+      const details = snapshot.data.regions ?? snapshot.data.nearby;
+      const physicalSources = details?.sources ?? [];
+      const proxySources = details?.proxySources ?? [];
+      const dimension = snapshot.data.regions?.regions[0]?.dimension ?? snapshot.data.nearby?.bounds.dimension;
+
+      const dedup = deduplicateNetworkAndContainerSources({
+        dimension,
+        physicalSources,
+        proxySources,
+        networks: netData.networks,
+      });
+
+      const playerItems = details?.playerItems;
+      const combinedItems = mergeItemStacks(
+        dedup.deduplicatedPhysicalItems,
+        netData.items,
+        validated.includePlayer === true ? playerItems : undefined
+      );
+
+      const hasUnpoweredOrBooting = netData.networks.some(
+        (n) => n.energy?.powered === false || n.pathing?.booting === true
+      );
+      const networkIncomplete =
+        netData.coverage.partialNetworkVisibility ||
+        netData.coverage.truncated ||
+        hasUnpoweredOrBooting ||
+        dedup.overlapReport.hasPotentialControllerOverlap;
+
+      const existingReasons = buildOmittedScopeReasons(
+        snapshot.data.omittedScopes,
+        snapshot.data.omittedScopeReasons
+      ).filter((r) => r.scope !== "ae2_network");
+
+      if (hasUnpoweredOrBooting || netData.coverage.partialNetworkVisibility) {
+        existingReasons.push({
+          scope: "ae2_network",
+          reason: hasUnpoweredOrBooting
+            ? "One or more combined storage networks are unpowered or currently booting."
+            : "Some storage network nodes reside in unloaded chunks (partialNetworkVisibility=true).",
+        });
+      }
+      if (dedup.overlapReport.hasPotentialControllerOverlap) {
+        existingReasons.push({
+          scope: "potential_controller_overlap",
+          reason:
+            "One or more ME Storage Buses target a proxy/drawer controller; physical containers and ME network inventory are kept separate to avoid blind double-counting.",
+        });
+      }
+
+      const networkDetails: NetworkInventoryDetails = {
+        networkKind: netData.networkKind,
+        networkIds: netData.networks.map((n) => n.networkId),
+        networks: netData.networks,
+        items: netData.items,
+        fluids: netData.fluids,
+        otherStacksSummary: netData.otherStacksSummary,
+        pagination: netData.pagination,
+        coverage: netData.coverage,
+        ...(netData.stats ? { stats: netData.stats } : {}),
+      };
+
+      snapshot.data = {
+        ...snapshot.data,
+        items: combinedItems,
+        fluids: netData.fluids,
+        otherStacksSummary: netData.otherStacksSummary,
+        omittedScopes: existingReasons.map((r) => r.scope),
+        omittedScopeReasons: existingReasons,
+        complete: snapshot.data.complete && !networkIncomplete,
+        network: networkDetails,
+        overlapReport: dedup.overlapReport,
+      };
     }
 
     if (expectedRegionsRevision !== undefined) {
@@ -709,7 +857,15 @@ export class AdvisorService {
       scopeFieldName: "inventoryScope",
       regionIds: input.regionIds,
       includePlayer: input.includePlayer,
+      networkIds: input.networkIds,
+      includeNetworks: input.includeNetworks,
     });
+    if (
+      input.respectNetworkPatterns !== undefined &&
+      typeof input.respectNetworkPatterns !== "boolean"
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "respectNetworkPatterns must be a boolean.");
+    }
     if (
       input.stopAtItems !== undefined &&
       (!Array.isArray(input.stopAtItems) || !input.stopAtItems.every((item) => typeof item === "string"))
@@ -819,6 +975,12 @@ export class AdvisorService {
         ...(validatedScopeOptions.regionIds !== undefined
           ? { regionIds: validatedScopeOptions.regionIds }
           : {}),
+        ...(validatedScopeOptions.networkIds !== undefined
+          ? { networkIds: validatedScopeOptions.networkIds }
+          : {}),
+        ...(validatedScopeOptions.includeNetworks !== undefined
+          ? { includeNetworks: validatedScopeOptions.includeNetworks }
+          : {}),
         ...(validatedScopeOptions.includePlayer !== undefined
           ? { includePlayer: validatedScopeOptions.includePlayer }
           : {}),
@@ -861,14 +1023,26 @@ export class AdvisorService {
             cov.skippedCandidates > 0 ||
             unverifiedSources > 0);
 
+        const hasControllerOverlap = Boolean(inventorySnapshot.overlapReport?.hasPotentialControllerOverlap);
+        const networkPartial = Boolean(
+          inventorySnapshot.network &&
+            (inventorySnapshot.network.coverage.partialNetworkVisibility ||
+              inventorySnapshot.network.coverage.truncated ||
+              inventorySnapshot.network.networks.some(
+                (n) => n.energy?.powered === false || n.pathing?.booting === true
+              ))
+        );
+
         const isPartial =
           !isTotalUnreadable &&
           (cov.unloadedChunks > 0 ||
             cov.skippedCandidates > 0 ||
             unverifiedSources > 0 ||
-            truncated);
+            truncated ||
+            hasControllerOverlap ||
+            networkPartial);
 
-        const missingScopeSummary = buildMissingScopeSummary({
+        const baseMissingSummary = buildMissingScopeSummary({
           unloadedChunks: cov.unloadedChunks,
           unloadedDirections: cov.unloadedDirections,
           skippedCandidates: cov.skippedCandidates,
@@ -877,6 +1051,18 @@ export class AdvisorService {
           unverifiedSourceDetails,
           truncated,
         });
+        const overlapNote = hasControllerOverlap
+          ? inventorySnapshot.overlapReport!.potentialOverlaps.map((p) => p.message).join(" ")
+          : undefined;
+        const missingScopeSummary =
+          [baseMissingSummary, overlapNote].filter(Boolean).join(" ") || undefined;
+
+        const snapItems = inventorySnapshot.items;
+        const alreadyMergedPlayer = Boolean(inventorySnapshot.network);
+        const mergeBomPool = () =>
+          validatedScopeOptions.includePlayer === true && playerItems !== undefined && !alreadyMergedPlayer
+            ? mergeItemStacks(snapItems, playerItems)
+            : mergeItemStacks(snapItems);
 
         if (isTotalUnreadable) {
           bomInventory = null;
@@ -891,10 +1077,7 @@ export class AdvisorService {
             ...(missingScopeSummary ? { missingScopeSummary } : {}),
           };
         } else if (isPartial) {
-          bomInventory =
-            validatedScopeOptions.includePlayer === true && playerItems !== undefined
-              ? mergeItemStacks(inventorySnapshot.items, playerItems)
-              : mergeItemStacks(inventorySnapshot.items);
+          bomInventory = mergeBomPool();
           inventoryCoverage = {
             status: "partial",
             completeWithinScope: false,
@@ -906,10 +1089,7 @@ export class AdvisorService {
             ...(missingScopeSummary ? { missingScopeSummary } : {}),
           };
         } else {
-          bomInventory =
-            validatedScopeOptions.includePlayer === true && playerItems !== undefined
-              ? mergeItemStacks(inventorySnapshot.items, playerItems)
-              : mergeItemStacks(inventorySnapshot.items);
+          bomInventory = mergeBomPool();
           inventoryCoverage = {
             status: "complete",
             completeWithinScope: true,
@@ -926,14 +1106,28 @@ export class AdvisorService {
           completedAt: resolved.snapshot.sampledAt,
         };
         bomInventory = mergeItemStacks(inventorySnapshot.items);
+        const netCov = inventorySnapshot?.network?.coverage;
+        const netPartial = Boolean(
+          netCov?.partialNetworkVisibility ||
+            netCov?.truncated ||
+            inventorySnapshot?.network?.networks.some(
+              (n) => n.energy?.powered === false || n.pathing?.booting === true
+            )
+        );
         inventoryCoverage = {
-          status: "complete",
-          completeWithinScope: true,
-          unloadedChunks: 0,
+          status: netPartial ? "partial" : "complete",
+          completeWithinScope: !netPartial,
+          unloadedChunks: netCov?.unloadedChunks ?? 0,
           unloadedDirections: [],
           skippedCandidates: 0,
           unverifiedSources: 0,
           omittedScopeReasons,
+          ...(netPartial
+            ? {
+                missingScopeSummary:
+                  "Storage network visibility is partial (unloaded chunks, booting, or unpowered).",
+              }
+            : {}),
         };
       }
     } else {
@@ -962,6 +1156,42 @@ export class AdvisorService {
       stopAtItems: input.stopAtItems,
       maxSteps: input.maxSteps,
     });
+
+    if (
+      input.respectNetworkPatterns === true &&
+      profile.data.capabilities.includes("storage.patterns") &&
+      typeof this.dataSource.readNetworkPatterns === "function"
+    ) {
+      const patternCounts = new Map<string, number>();
+      let pPage = 0;
+      while (pPage < 20) {
+        const patEnv = await this.dataSource.readNetworkPatterns({
+          sessionId: profile.sessionId,
+          ...(validatedScopeOptions.networkIds ? { networkIds: validatedScopeOptions.networkIds } : {}),
+          page: pPage,
+          limit: 200,
+        });
+        this.assertEnvelopeMatches(patEnv, profile, "while checking ME patterns for respectNetworkPatterns");
+        for (const pat of patEnv.data.patterns) {
+          for (const out of pat.outputs) {
+            const key =
+              out.itemId !== undefined
+                ? makeItemKey(out.itemId, out.componentsKey)
+                : (out.fluidId ?? out.id ?? "");
+            if (key) {
+              patternCounts.set(key, (patternCounts.get(key) ?? 0) + 1);
+            }
+          }
+        }
+        if (!patEnv.data.pagination.hasMorePages) break;
+        pPage += 1;
+      }
+      for (const step of bom.steps) {
+        const count = patternCounts.get(step.outputKey) ?? 0;
+        step.craftableInNetwork = count > 0;
+        step.patternCount = count;
+      }
+    }
 
     const unresolvedRecipes = extractUnresolvedRecipes(bom, allRecipes);
     let uncertainty: BomUncertainty;
@@ -1654,5 +1884,356 @@ export class AdvisorService {
       }
       throw err;
     }
+  }
+
+  async storageNetworkList(
+    input: StorageNetworkListInput = {}
+  ): Promise<DataEnvelope<StorageNetworkListResult>> {
+    const action = input.action ?? "list";
+    if (action !== "list" && action !== "bind_alias" && action !== "delete_alias") {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Invalid action "${String(action)}". Expected "list", "bind_alias", or "delete_alias".`
+      );
+    }
+
+    const hasAnyAnchor = input.x !== undefined || input.y !== undefined || input.z !== undefined;
+    if (hasAnyAnchor) {
+      if (
+        typeof input.x !== "number" ||
+        !Number.isInteger(input.x) ||
+        typeof input.y !== "number" ||
+        !Number.isInteger(input.y) ||
+        typeof input.z !== "number" ||
+        !Number.isInteger(input.z)
+      ) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "x, y, and z must all be provided as integers for anchor discovery."
+        );
+      }
+    }
+    if (
+      input.radiusXZ !== undefined &&
+      (typeof input.radiusXZ !== "number" ||
+        !Number.isInteger(input.radiusXZ) ||
+        input.radiusXZ < 1 ||
+        input.radiusXZ > 128)
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "radiusXZ must be an integer between 1 and 128.");
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    const hasStorageCap =
+      profile.data.capabilities.includes("storage.ae2") ||
+      profile.data.capabilities.includes("storage.rs");
+    if (!hasStorageCap || typeof this.dataSource.listNetworks !== "function") {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active data source does not support storage network discovery ("storage.ae2" / "storage.rs").',
+        { requiredCapability: "storage.ae2" }
+      );
+    }
+
+    let resolvedRegions: ResolvedRegionTarget[] | undefined;
+    if (input.regionIds !== undefined) {
+      if (!Array.isArray(input.regionIds) || input.regionIds.length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", "regionIds must be a non-empty array when provided.");
+      }
+      const listed = this.regionStore.list(profile.data.world);
+      const byId = new Map(listed.regions.map((r) => [r.id, r]));
+      resolvedRegions = input.regionIds.map((rawId) => {
+        const id = rawId.trim();
+        const found = byId.get(id);
+        if (!found) {
+          throw new AdvisorError("NOT_FOUND", `Region "${id}" was not found in active world.`);
+        }
+        return {
+          id: found.id,
+          name: found.name,
+          type: found.type,
+          dimension: found.dimension,
+          geometry: found.geometry,
+          ...(found.color ? { color: found.color } : {}),
+        };
+      });
+    }
+
+    const liveRes = await this.dataSource.listNetworks({
+      sessionId: profile.sessionId,
+      ...(input.radiusXZ !== undefined ? { radiusXZ: input.radiusXZ } : {}),
+      ...(hasAnyAnchor
+        ? {
+            x: input.x,
+            y: input.y,
+            z: input.z,
+            ...(input.dimension ? { dimension: input.dimension } : {}),
+          }
+        : {}),
+      ...(resolvedRegions ? { regions: resolvedRegions } : {}),
+    });
+    const verified = await this.verifyActiveEnvelope(liveRes, "during storage_network_list");
+
+    if (action === "bind_alias") {
+      const networkId = input.networkId?.trim();
+      const aliasName = input.name?.trim();
+      if (!networkId || !aliasName) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'Both "networkId" and "name" are required when action="bind_alias".'
+        );
+      }
+      if (typeof input.expectedRevision !== "number" || !Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'Non-negative integer "expectedRevision" is required when action="bind_alias".'
+        );
+      }
+      const targetNet = verified.data.networks.find((n) => n.networkId === networkId);
+      let pivot: StorageNetworkPos | null = targetNet?.pivot ?? null;
+      let kind: StorageNetworkKind = targetNet?.networkKind ?? verified.data.networkKind;
+      if (!pivot && hasAnyAnchor && input.dimension) {
+        pivot = { dimension: input.dimension, x: input.x!, y: input.y!, z: input.z! };
+      }
+      if (!pivot) {
+        throw new AdvisorError(
+          "NOT_FOUND",
+          `Network "${networkId}" was not found in the current discovery scope to bind an alias.`
+        );
+      }
+      this.networkAliasStore.bindAlias(profile.data.world, {
+        networkId,
+        networkKind: kind,
+        name: aliasName,
+        pivot,
+        expectedRevision: input.expectedRevision,
+      });
+    } else if (action === "delete_alias") {
+      const networkId = input.networkId?.trim();
+      if (!networkId) {
+        throw new AdvisorError("INVALID_ARGUMENT", '"networkId" is required when action="delete_alias".');
+      }
+      if (typeof input.expectedRevision !== "number" || !Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          'Non-negative integer "expectedRevision" is required when action="delete_alias".'
+        );
+      }
+      this.networkAliasStore.deleteAlias(profile.data.world, {
+        networkId,
+        expectedRevision: input.expectedRevision,
+      });
+    }
+
+    const enriched = this.networkAliasStore.enrichNetworks(profile.data.world, verified.data.networks);
+    return {
+      ...verified,
+      data: {
+        worldId: enriched.worldId,
+        aliasRevision: enriched.revision,
+        action,
+        discoveryMode: verified.data.discoveryMode,
+        coverage: verified.data.coverage,
+        networks: enriched.networks,
+        aliases: enriched.aliases,
+      },
+    };
+  }
+
+  async storageNetworkPatterns(
+    input: StorageNetworkPatternsInput = {}
+  ): Promise<DataEnvelope<StorageNetworkPatternsResult>> {
+    const action = input.action ?? "list";
+    if (action !== "list" && action !== "analyze_gaps") {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Invalid action "${String(action)}". Expected "list" or "analyze_gaps".`
+      );
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (
+      !profile.data.capabilities.includes("storage.patterns") ||
+      typeof this.dataSource.readNetworkPatterns !== "function"
+    ) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active data source does not support storage network patterns ("storage.patterns").',
+        { requiredCapability: "storage.patterns" }
+      );
+    }
+    if (input.dataRevision !== undefined && input.dataRevision !== profile.dataRevision) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        `Recipe revision ${input.dataRevision} is stale; current revision is ${profile.dataRevision}.`,
+        {
+          activeWorldId: profile.worldId,
+          activeSessionId: profile.sessionId,
+          currentDataRevision: profile.dataRevision,
+        }
+      );
+    }
+
+    const networkIds =
+      input.networkIds ?? (input.networkId ? [input.networkId] : undefined);
+
+    if (action === "list") {
+      const res = await this.dataSource.readNetworkPatterns({
+        sessionId: profile.sessionId,
+        ...(networkIds ? { networkIds } : {}),
+        ...(input.outputItemId ? { outputItemId: input.outputItemId } : {}),
+        ...(input.inputItemId ? { inputItemId: input.inputItemId } : {}),
+        ...(input.patternKind ? { patternKind: input.patternKind } : {}),
+        ...(input.page !== undefined ? { page: input.page } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      });
+      const verified = await this.verifyActiveEnvelope(res, "during storage_network_patterns(list)");
+      return {
+        ...verified,
+        data: {
+          action: "list",
+          list: verified.data,
+        },
+      };
+    }
+
+    // action === "analyze_gaps"
+    if (!input.targetItemId || input.targetItemId.trim().length === 0) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'targetItemId is required when action="analyze_gaps".'
+      );
+    }
+    const quantity = input.quantity ?? 1;
+    if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'quantity must be a positive finite number when action="analyze_gaps".'
+      );
+    }
+
+    // Read all existing patterns on the target network
+    const allPatterns = [];
+    const seenDupes = [];
+    let pPage = 0;
+    let firstPatEnv: Awaited<ReturnType<NonNullable<GameDataSource["readNetworkPatterns"]>>> | null = null;
+    while (pPage < 20) {
+      const patEnv = await this.dataSource.readNetworkPatterns({
+        sessionId: profile.sessionId,
+        ...(networkIds ? { networkIds } : {}),
+        page: pPage,
+        limit: 200,
+      });
+      this.assertEnvelopeMatches(patEnv, profile, "while reading network patterns for gap analysis");
+      if (!firstPatEnv) firstPatEnv = patEnv;
+      allPatterns.push(...patEnv.data.patterns);
+      if (pPage === 0) seenDupes.push(...patEnv.data.duplicatePatterns);
+      if (!patEnv.data.pagination.hasMorePages) break;
+      pPage += 1;
+    }
+
+    // Fetch recipes
+    const allRecipes: RecipeRecord[] = [];
+    const seenRecipeIds = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.dataSource.queryRecipes({
+        sessionId: profile.sessionId,
+        dataRevision: profile.dataRevision,
+        cursor,
+        limit: 200,
+      });
+      this.assertEnvelopeMatches(page, profile, "while querying recipes for pattern gap analysis");
+      for (const r of page.data.items) {
+        if (!seenRecipeIds.has(r.recipeId)) {
+          seenRecipeIds.add(r.recipeId);
+          allRecipes.push(r);
+        }
+      }
+      cursor = page.data.nextCursor ?? undefined;
+    } while (cursor);
+
+    // Optional ME inventory snapshot for baseMaterials.inNetwork
+    let networkInventory: ItemStack[] | null = null;
+    if (typeof this.dataSource.readNetworkInventory === "function") {
+      try {
+        const invEnv = await this.dataSource.readNetworkInventory({
+          sessionId: profile.sessionId,
+          ...(networkIds ? { networkIds } : {}),
+          limit: 200,
+        });
+        this.assertEnvelopeMatches(invEnv, profile, "while reading network inventory for pattern gap analysis");
+        networkInventory = invEnv.data.items;
+      } catch (err) {
+        if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+          networkInventory = null;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const resolvedNetId =
+      input.networkId ??
+      networkIds?.[0] ??
+      allPatterns[0]?.networkId ??
+      "ae2:unknown";
+
+    const gapPlan = analyzePatternGaps({
+      networkId: resolvedNetId,
+      networkKind: firstPatEnv?.data.networkKind ?? "ae2",
+      targetItemId: input.targetItemId.trim(),
+      targetComponentsKey: input.targetComponentsKey,
+      quantity,
+      recipes: allRecipes,
+      existingPatterns: allPatterns,
+      duplicatePatterns: seenDupes,
+      networkInventory,
+      verifyExistingChain: input.verifyExistingChain,
+      preferredRecipes: input.preferredRecipes,
+      stopAtItems: input.stopAtItems,
+      extractUnresolved: extractUnresolvedRecipes,
+    });
+
+    await this.verifyActiveEnvelope(profile, "before returning PatternGapPlan");
+    return {
+      worldId: profile.worldId,
+      sessionId: profile.sessionId,
+      dataRevision: profile.dataRevision,
+      source: profile.source,
+      sampledAt: profile.sampledAt,
+      data: {
+        action: "analyze_gaps",
+        gapPlan,
+      },
+    };
+  }
+
+  async storageNetworkJobs(
+    input: StorageNetworkJobsInput = {}
+  ): Promise<DataEnvelope<NetworkJobsBridgeResult>> {
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (
+      !profile.data.capabilities.includes("storage.crafting_jobs") ||
+      typeof this.dataSource.readNetworkJobs !== "function"
+    ) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Active data source does not support crafting job diagnostics ("storage.crafting_jobs").',
+        { requiredCapability: "storage.crafting_jobs" }
+      );
+    }
+
+    const networkIds =
+      input.networkIds ?? (input.networkId ? [input.networkId] : undefined);
+    const res = await this.dataSource.readNetworkJobs({
+      sessionId: profile.sessionId,
+      ...(networkIds ? { networkIds } : {}),
+      ...(input.radiusXZ !== undefined ? { radiusXZ: input.radiusXZ } : {}),
+      ...(input.x !== undefined && input.y !== undefined && input.z !== undefined
+        ? { x: input.x, y: input.y, z: input.z, ...(input.dimension ? { dimension: input.dimension } : {}) }
+        : {}),
+    });
+    return this.verifyActiveEnvelope(res, "before returning crafting jobs");
   }
 }

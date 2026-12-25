@@ -73,7 +73,7 @@ describe("createMcpServer (MCP integration)", () => {
 
       const nameSet = new Set<string>(names);
       assert.deepEqual(names, [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
-      assert.equal(nameSet.size, 10);
+      assert.equal(nameSet.size, 13);
       assert.equal(nameSet.has("ledger_read"), false);
       assert.equal(nameSet.has("ledger_update"), false);
       assert.equal(nameSet.has("recipe_preference"), false);
@@ -119,6 +119,9 @@ describe("createMcpServer (MCP integration)", () => {
         { name: "world_inspect_block", arguments: {} },
         { name: "recipe_lookup", arguments: { itemKey: "铁板", dataRevision: expectedRevision } },
         { name: "storage_get_inventory", arguments: {} },
+        { name: "storage_network_list", arguments: {} },
+        { name: "storage_network_patterns", arguments: {} },
+        { name: "storage_network_jobs", arguments: {} },
         { name: "bom_calculate", arguments: { targetItemId: "pack:iron_plate", quantity: 10 } },
         { name: "quest_plan_path", arguments: {} },
       ];
@@ -457,6 +460,56 @@ describe("createMcpServer (MCP integration)", () => {
             page: "number",
             limit: "number",
             includePlayer: "boolean",
+            networkIds: "array",
+            includeNetworks: "boolean",
+            query: "string",
+          },
+        },
+        storage_network_list: {
+          properties: {
+            sessionId: "string",
+            action: "string",
+            regionIds: "array",
+            x: "number",
+            y: "number",
+            z: "number",
+            dimension: "string",
+            radiusXZ: "number",
+            networkId: "string",
+            name: "string",
+            expectedRevision: "number",
+          },
+        },
+        storage_network_patterns: {
+          properties: {
+            sessionId: "string",
+            dataRevision: "number",
+            action: "string",
+            networkId: "string",
+            networkIds: "array",
+            outputItemId: "string",
+            inputItemId: "string",
+            patternKind: "string",
+            page: "number",
+            limit: "number",
+            targetItemId: "string",
+            targetComponentsKey: "string",
+            quantity: "number",
+            verifyExistingChain: "boolean",
+            preferredRecipes: "object",
+            stopAtItems: "array",
+          },
+        },
+        storage_network_jobs: {
+          properties: {
+            sessionId: "string",
+            networkId: "string",
+            networkIds: "array",
+            radiusXZ: "number",
+            x: "number",
+            y: "number",
+            z: "number",
+            dimension: "string",
           },
         },
         bom_calculate: {
@@ -471,6 +524,9 @@ describe("createMcpServer (MCP integration)", () => {
             inventoryScope: "string",
             regionIds: "array",
             includePlayer: "boolean",
+            networkIds: "array",
+            includeNetworks: "boolean",
+            respectNetworkPatterns: "boolean",
             preferredRecipes: "object",
             stopAtItems: "array",
             maxSteps: "number",
@@ -561,6 +617,32 @@ describe("createMcpServer (MCP integration)", () => {
           "TIMEOUT",
         ],
         storage_get_inventory: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        storage_network_list: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "NOT_FOUND",
+          "CONFLICT",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        storage_network_patterns: [
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "CAPABILITY_UNAVAILABLE",
+          "INVALID_ARGUMENT",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        storage_network_jobs: [
           "NOT_SINGLEPLAYER",
           "SESSION_EXPIRED",
           "CAPABILITY_UNAVAILABLE",
@@ -957,7 +1039,7 @@ describe("createMcpServer (MCP integration)", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 16);
       assert.equal(tools.some((t) => t.name === "ui_jei_bookmark"), true);
       assert.equal(tools.some((t) => t.name === "ui_map_overlay"), true);
       assert.equal(tools.some((t) => t.name === "region_inspect"), true);

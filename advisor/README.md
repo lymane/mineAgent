@@ -83,8 +83,8 @@ Advisor 是 MineAgent 的 MCP 编排与算料服务层，所有游戏数据源�
 
 ~~~powershell
 cd advisor
-npm install
-npm test
+pnpm install
+pnpm test
 ~~~
 
 ### 环境变量一览

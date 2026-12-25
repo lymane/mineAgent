@@ -231,6 +231,121 @@ const TOOL_DEFINITIONS = [
           description:
             'Optional boolean for scope="nearby" or "regions" (default false); when true, returns playerItems separately from storage items. Cannot be false for "player_inventory".',
         },
+        networkIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'Optional list of storage networkId strings for scope="ae2_network" / "storage_network" or when includeNetworks=true.',
+        },
+        includeNetworks: {
+          type: "boolean",
+          description:
+            'Optional boolean for scope="nearby" or "regions" (default false); when true, merges discovered AE2/RS storage networks with Storage Bus overlap deduplication.',
+        },
+        query: {
+          type: "string",
+          description:
+            'Optional case-insensitive item/fluid ID or display name filter for scope="ae2_network" / "storage_network".',
+        },
+      },
+    },
+  },
+  {
+    name: "storage_network_list",
+    description:
+      "Discover loaded AE2/RS2 storage networks read-only (never force-loads chunks) inside DataEnvelope (worldId, sessionId, dataRevision), returning distinct networks with networkId, networkKind, pivot, energy/channel/controller health, drive/storageBus/patternProvider/CPU counts, storageBuses targets, and persistent world-isolated aliases (action=\"list\" | \"bind_alias\" | \"delete_alias\"). Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE, NOT_FOUND, CONFLICT, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description: "Active sessionId from pack_get_profile.",
+        },
+        action: {
+          type: "string",
+          description: 'Optional action: "list" (default), "bind_alias", or "delete_alias".',
+        },
+        regionIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional saved region IDs whose loaded chunks should be scanned for networks.",
+        },
+        x: {
+          type: "number",
+          description: "Optional anchor block X integer coordinate (must be provided with y and z).",
+        },
+        y: {
+          type: "number",
+          description: "Optional anchor block Y integer coordinate (must be provided with x and z).",
+        },
+        z: {
+          type: "number",
+          description: "Optional anchor block Z integer coordinate (must be provided with x and y).",
+        },
+        dimension: {
+          type: "string",
+          description: "Optional target dimension ID for anchor discovery.",
+        },
+        radiusXZ: {
+          type: "number",
+          description: "Optional nearby discovery radius in blocks (default 64, range 1..128).",
+        },
+        networkId: {
+          type: "string",
+          description: 'Target networkId when action is "bind_alias" or "delete_alias".',
+        },
+        name: {
+          type: "string",
+          description: 'Human-readable alias name when action is "bind_alias" (e.g. "主 ME 网").',
+        },
+        expectedRevision: {
+          type: "number",
+          description: 'Expected aliasRevision when action is "bind_alias" or "delete_alias".',
+        },
+      },
+    },
+  },
+  {
+    name: "storage_network_patterns",
+    description:
+      "Read encoded ME patterns with provider coordinates/targets (action=\"list\") or recursively analyze missing crafting & processing patterns into PatternGapPlan v1 (action=\"analyze_gaps\") inside DataEnvelope (worldId, sessionId, dataRevision). Never mutates or encodes patterns. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Active sessionId from pack_get_profile." },
+        dataRevision: { type: "number", description: "Optional datapack revision from pack_get_profile." },
+        action: { type: "string", description: '"list" (default) or "analyze_gaps".' },
+        networkId: { type: "string", description: "Target storage networkId." },
+        networkIds: { type: "array", items: { type: "string" }, description: "Optional list of target networkIds." },
+        outputItemId: { type: "string", description: "Filter list by output item/fluid ID." },
+        inputItemId: { type: "string", description: "Filter list by input item/fluid ID." },
+        patternKind: { type: "string", description: "Filter list: crafting | processing | smithing | stonecutting | other." },
+        page: { type: "number", description: "Zero-based page index." },
+        limit: { type: "number", description: "Page size (1..200)." },
+        targetItemId: { type: "string", description: 'Target item ID when action="analyze_gaps".' },
+        targetComponentsKey: { type: "string", description: "Optional target componentsKey." },
+        quantity: { type: "number", description: 'Target quantity when action="analyze_gaps" (default 1).' },
+        verifyExistingChain: { type: "boolean", description: "Check upstream inputs of existing patterns (default true)." },
+        preferredRecipes: { type: "object", additionalProperties: { type: "string" }, description: "Optional preferredRecipes map." },
+        stopAtItems: { type: "array", items: { type: "string" }, description: "Optional stopAtItems list." },
+      },
+    },
+  },
+  {
+    name: "storage_network_jobs",
+    description:
+      "Inspect ME crafting CPUs, active job progress, waitingFor items, cantStoreItems/suspended stall diagnostics, stalledSeconds, and suspect pattern provider coordinates (ready for ui_highlight) inside DataEnvelope (worldId, sessionId, dataRevision). Read-only; never cancels or submits jobs. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Active sessionId from pack_get_profile." },
+        networkId: { type: "string", description: "Optional target storage networkId." },
+        networkIds: { type: "array", items: { type: "string" }, description: "Optional list of target networkIds." },
+        radiusXZ: { type: "number", description: "Optional nearby discovery radius in blocks." },
+        x: { type: "number", description: "Optional anchor X coordinate." },
+        y: { type: "number", description: "Optional anchor Y coordinate." },
+        z: { type: "number", description: "Optional anchor Z coordinate." },
+        dimension: { type: "string", description: "Optional anchor dimension ID." },
       },
     },
   },
@@ -285,6 +400,22 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description:
             'Optional boolean for inventoryScope="nearby" or "regions" (default false); when true, merges player inventory once into the shared BOM stock pool. Cannot be false for "player_inventory".',
+        },
+        networkIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'Optional list of storage networkId strings for inventoryScope="ae2_network" / "storage_network" or when includeNetworks=true.',
+        },
+        includeNetworks: {
+          type: "boolean",
+          description:
+            'Optional boolean for inventoryScope="nearby" or "regions" (default false); when true, merges discovered AE2/RS networks into the shared BOM stock pool with Storage Bus deduplication.',
+        },
+        respectNetworkPatterns: {
+          type: "boolean",
+          description:
+            "Optional boolean (default false); when true and network patterns are available, annotates intermediates covered by ME patterns.",
         },
         preferredRecipes: {
           type: "object",
@@ -865,9 +996,12 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               sessionId: optionalString(args, "sessionId"),
               itemId: optionalNonEmptyString(args, "itemId"),
               componentsKey: optionalNonEmptyString(args, "componentsKey"),
+              query: optionalNonEmptyString(args, "query"),
               radiusXZ: optionalInt(args, "radiusXZ"),
               radiusY: optionalInt(args, "radiusY"),
               regionIds: optionalStringArray(args, "regionIds"),
+              networkIds: optionalStringArray(args, "networkIds"),
+              includeNetworks: optionalBoolean(args, "includeNetworks"),
               cursor: optionalNonEmptyString(args, "cursor"),
               page: optionalNonNegativeInt(args, "page"),
               limit: optionalPositiveInt(args, "limit"),
@@ -885,7 +1019,10 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               useVisibleInventory: optionalBoolean(args, "useVisibleInventory"),
               inventoryScope: optionalString(args, "inventoryScope"),
               regionIds: optionalStringArray(args, "regionIds"),
+              networkIds: optionalStringArray(args, "networkIds"),
+              includeNetworks: optionalBoolean(args, "includeNetworks"),
               includePlayer: optionalBoolean(args, "includePlayer"),
+              respectNetworkPatterns: optionalBoolean(args, "respectNetworkPatterns"),
               preferredRecipes: optionalPreferredRecipes(args, "preferredRecipes"),
               stopAtItems: optionalStringArray(args, "stopAtItems"),
               maxSteps: optionalNonNegativeInt(args, "maxSteps"),
@@ -915,6 +1052,89 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
             })
           );
         }
+        case "storage_network_list": {
+          const actionRaw = optionalNonEmptyString(args, "action");
+          if (
+            actionRaw !== undefined &&
+            actionRaw !== "list" &&
+            actionRaw !== "bind_alias" &&
+            actionRaw !== "delete_alias"
+          ) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"action" must be "list", "bind_alias", or "delete_alias".'
+            );
+          }
+          return asJsonResult(
+            await service.storageNetworkList({
+              sessionId: optionalString(args, "sessionId"),
+              action: actionRaw,
+              regionIds: optionalStringArray(args, "regionIds"),
+              x: optionalInt(args, "x"),
+              y: optionalInt(args, "y"),
+              z: optionalInt(args, "z"),
+              dimension: optionalNonEmptyString(args, "dimension"),
+              radiusXZ: optionalPositiveInt(args, "radiusXZ"),
+              networkId: optionalNonEmptyString(args, "networkId"),
+              name: optionalNonEmptyString(args, "name"),
+              expectedRevision: optionalNonNegativeInt(args, "expectedRevision"),
+            })
+          );
+        }
+        case "storage_network_patterns": {
+          const actionRaw = optionalNonEmptyString(args, "action");
+          if (actionRaw !== undefined && actionRaw !== "list" && actionRaw !== "analyze_gaps") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"action" must be "list" or "analyze_gaps".');
+          }
+          const kindRaw = optionalNonEmptyString(args, "patternKind");
+          if (
+            kindRaw !== undefined &&
+            kindRaw !== "crafting" &&
+            kindRaw !== "processing" &&
+            kindRaw !== "smithing" &&
+            kindRaw !== "stonecutting" &&
+            kindRaw !== "other"
+          ) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"patternKind" must be crafting, processing, smithing, stonecutting, or other.'
+            );
+          }
+          return asJsonResult(
+            await service.storageNetworkPatterns({
+              sessionId: optionalString(args, "sessionId"),
+              dataRevision: optionalNonNegativeInt(args, "dataRevision"),
+              action: actionRaw,
+              networkId: optionalNonEmptyString(args, "networkId"),
+              networkIds: optionalStringArray(args, "networkIds"),
+              outputItemId: optionalNonEmptyString(args, "outputItemId"),
+              inputItemId: optionalNonEmptyString(args, "inputItemId"),
+              patternKind: kindRaw,
+              page: optionalNonNegativeInt(args, "page"),
+              limit: optionalPositiveInt(args, "limit"),
+              targetItemId: optionalNonEmptyString(args, "targetItemId"),
+              targetComponentsKey: optionalNonEmptyString(args, "targetComponentsKey"),
+              quantity:
+                args.quantity !== undefined ? requiredNonNegativeNumber(args, "quantity") : undefined,
+              verifyExistingChain: optionalBoolean(args, "verifyExistingChain"),
+              preferredRecipes: optionalPreferredRecipes(args, "preferredRecipes"),
+              stopAtItems: optionalStringArray(args, "stopAtItems"),
+            })
+          );
+        }
+        case "storage_network_jobs":
+          return asJsonResult(
+            await service.storageNetworkJobs({
+              sessionId: optionalString(args, "sessionId"),
+              networkId: optionalNonEmptyString(args, "networkId"),
+              networkIds: optionalStringArray(args, "networkIds"),
+              radiusXZ: optionalPositiveInt(args, "radiusXZ"),
+              x: optionalInt(args, "x"),
+              y: optionalInt(args, "y"),
+              z: optionalInt(args, "z"),
+              dimension: optionalNonEmptyString(args, "dimension"),
+            })
+          );
         case "region_inspect": {
           const regionIds = optionalStringArray(args, "regionIds");
           if (!regionIds || regionIds.length === 0) {

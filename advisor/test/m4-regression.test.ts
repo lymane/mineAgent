@@ -559,7 +559,7 @@ describe("M4.2 inventory scope validation and capability dispatch", () => {
     assert.equal((await defaultSvc.storageGetInventory()).data.scope, "player_inventory");
     assert.equal((await defaultSvc.storageGetInventory("player_inventory")).data.scope, "player_inventory");
     assert.equal((await defaultSvc.storageGetInventory("nearby")).data.scope, "nearby");
-    for (const unsupported of ["base_chests", "ae2_network"]) {
+    for (const unsupported of ["base_chests", "rs_network"]) {
       await assert.rejects(
         () => defaultSvc.storageGetInventory(unsupported),
         (err: unknown) => err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE"

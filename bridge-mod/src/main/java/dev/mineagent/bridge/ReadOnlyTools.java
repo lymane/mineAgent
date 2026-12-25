@@ -8,6 +8,7 @@ import dev.mineagent.bridge.jei.JeiApi;
 import dev.mineagent.bridge.map.MapFrontiersApi;
 import dev.mineagent.bridge.map.MapOverlayApi;
 import dev.mineagent.bridge.quests.QuestApi;
+import dev.mineagent.bridge.storage.StorageNetworkApi;
 import dev.mineagent.bridge.util.Dist2;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -74,6 +75,10 @@ public final class ReadOnlyTools {
         registerJeiBookmark(registry);
         registerMapOverlay(registry);
         registerMapImportFrontiers(registry);
+        registerNetworkList(registry);
+        registerNetworkInventory(registry);
+        registerNetworkPatterns(registry);
+        registerNetworkJobs(registry);
     }
 
     private static void registerStatus(ToolRegistry registry) {
@@ -106,6 +111,12 @@ public final class ReadOnlyTools {
                     map.addProperty("mapfrontiersInstalled", MapSupport.hasMapFrontiers());
                     map.addProperty("mapfrontiersReady", MapSupport.isMapFrontiersReady());
                     bridge.add("map", map);
+                    JsonObject storage = Json.obj();
+                    storage.addProperty("ae2Installed", StorageNetworkSupport.hasAe2());
+                    storage.addProperty("ae2Ready", StorageNetworkSupport.isAe2Ready());
+                    storage.addProperty("rs2Installed", StorageNetworkSupport.hasRs2());
+                    storage.addProperty("rs2Ready", StorageNetworkSupport.isRs2Ready());
+                    bridge.add("storage", storage);
                     snap.add("bridge", bridge);
                     return McpResult.text(Json.GSON.toJson(snap));
                 });
@@ -428,6 +439,138 @@ public final class ReadOnlyTools {
                     }
                     return McpResult.text(Json.GSON_WITH_NULLS.toJson(
                             api.listFrontiers(Json.str(args, "dimension", null))));
+                });
+    }
+
+    private static void registerNetworkList(ToolRegistry registry) {
+        if (!StorageNetworkSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] no supported storage network mod active; mc_network_list not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Optional player name used for nearby discovery origin and default dimension.");
+        ToolRegistry.intProp(schema, "radiusXZ", "Optional nearby discovery radius in blocks (default 64, range 1..128).");
+        ToolRegistry.intProp(schema, "x", "Optional anchor block X coordinate (must be provided with y and z).");
+        ToolRegistry.intProp(schema, "y", "Optional anchor block Y coordinate (must be provided with x and z).");
+        ToolRegistry.intProp(schema, "z", "Optional anchor block Z coordinate (must be provided with x and y).");
+        ToolRegistry.strProp(schema, "dimension", "Optional target dimension id for anchor discovery.");
+        ToolRegistry.arrProp(schema, "regions", "Optional array of resolved regions { id, name?, type?, dimension, geometry } to scan loaded chunks for storage networks.");
+
+        reg(registry, "mc_network_list",
+                "Discover loaded AE2/RS2 storage networks read-only (never force-loads chunks) and return health, energy, channel, and storage bus summaries.",
+                schema,
+                args -> {
+                    StorageNetworkApi api = StorageNetworkSupport.ae2Api();
+                    if (api == null || !api.available()) {
+                        api = StorageNetworkSupport.rs2Api();
+                    }
+                    if (api == null || !api.available()) {
+                        return McpResult.error("storage network bridge is unavailable");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.listNetworks(args)));
+                });
+    }
+
+    private static void registerNetworkInventory(ToolRegistry registry) {
+        if (!StorageNetworkSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] no supported storage network mod active; mc_network_inventory not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Optional player name used for nearby discovery origin and default dimension.");
+        ToolRegistry.arrProp(schema, "networkIds", "Optional array of networkId strings to read; omits to read all discovered networks.");
+        ToolRegistry.strProp(schema, "networkId", "Optional single networkId string to read.");
+        ToolRegistry.intProp(schema, "radiusXZ", "Optional nearby discovery radius in blocks (default 64, range 1..128).");
+        ToolRegistry.intProp(schema, "x", "Optional anchor block X coordinate (must be provided with y and z).");
+        ToolRegistry.intProp(schema, "y", "Optional anchor block Y coordinate (must be provided with x and z).");
+        ToolRegistry.intProp(schema, "z", "Optional anchor block Z coordinate (must be provided with x and y).");
+        ToolRegistry.strProp(schema, "dimension", "Optional target dimension id for anchor discovery.");
+        ToolRegistry.arrProp(schema, "regions", "Optional array of resolved regions to locate storage networks.");
+        ToolRegistry.strProp(schema, "itemId", "Optional exact item registry ID filter.");
+        ToolRegistry.strProp(schema, "componentsKey", "Optional component hash filter matching item variants.");
+        ToolRegistry.strProp(schema, "query", "Optional case-insensitive item/fluid ID or display name substring filter.");
+        ToolRegistry.intProp(schema, "page", "Optional zero-based page index (default 0).");
+        ToolRegistry.intProp(schema, "limit", "Optional items per page (default 50, range 1..200).");
+
+        reg(registry, "mc_network_inventory",
+                "Read cached AE2/RS2 storage network inventory read-only with 64-bit counts, fluid stacks, extended key summaries, and storage bus targets.",
+                schema,
+                args -> {
+                    StorageNetworkApi api = StorageNetworkSupport.ae2Api();
+                    if (api == null || !api.available()) {
+                        api = StorageNetworkSupport.rs2Api();
+                    }
+                    if (api == null || !api.available()) {
+                        return McpResult.error("storage network bridge is unavailable");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.readNetworkInventory(args)));
+                });
+    }
+
+    private static void registerNetworkPatterns(ToolRegistry registry) {
+        if (!StorageNetworkSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] no supported storage network mod active; mc_network_patterns not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Optional player name used for discovery origin.");
+        ToolRegistry.arrProp(schema, "networkIds", "Optional array of networkId strings to read.");
+        ToolRegistry.strProp(schema, "networkId", "Optional single networkId string to read.");
+        ToolRegistry.intProp(schema, "radiusXZ", "Optional nearby discovery radius in blocks (default 64, range 1..128).");
+        ToolRegistry.intProp(schema, "x", "Optional anchor or provider X coordinate.");
+        ToolRegistry.intProp(schema, "y", "Optional anchor or provider Y coordinate.");
+        ToolRegistry.intProp(schema, "z", "Optional anchor or provider Z coordinate.");
+        ToolRegistry.strProp(schema, "dimension", "Optional target dimension id.");
+        ToolRegistry.arrProp(schema, "regions", "Optional array of resolved regions.");
+        ToolRegistry.strProp(schema, "outputItemId", "Optional filter by pattern output item/fluid ID.");
+        ToolRegistry.strProp(schema, "inputItemId", "Optional filter by pattern input item/fluid ID.");
+        ToolRegistry.strProp(schema, "patternKind", "Optional filter: crafting | processing | smithing | stonecutting | other.");
+        ToolRegistry.intProp(schema, "page", "Optional zero-based page index (default 0).");
+        ToolRegistry.intProp(schema, "limit", "Optional patterns per page (default 50, range 1..200).");
+
+        reg(registry, "mc_network_patterns",
+                "Read encoded AE2/RS2 crafting and processing patterns with pattern provider positions and target machine summaries read-only.",
+                schema,
+                args -> {
+                    StorageNetworkApi api = StorageNetworkSupport.ae2Api();
+                    if (api == null || !api.available()) {
+                        api = StorageNetworkSupport.rs2Api();
+                    }
+                    if (api == null || !api.available()) {
+                        return McpResult.error("storage network bridge is unavailable");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.readNetworkPatterns(args)));
+                });
+    }
+
+    private static void registerNetworkJobs(ToolRegistry registry) {
+        if (!StorageNetworkSupport.installed()) {
+            MineAgentBridge.LOG.info("[mineagent] no supported storage network mod active; mc_network_jobs not registered");
+            return;
+        }
+        JsonObject schema = ToolRegistry.schema();
+        ToolRegistry.strProp(schema, "player", "Optional player name used for discovery origin.");
+        ToolRegistry.arrProp(schema, "networkIds", "Optional array of networkId strings to read.");
+        ToolRegistry.strProp(schema, "networkId", "Optional single networkId string to read.");
+        ToolRegistry.intProp(schema, "radiusXZ", "Optional nearby discovery radius in blocks (default 64, range 1..128).");
+        ToolRegistry.intProp(schema, "x", "Optional anchor X coordinate.");
+        ToolRegistry.intProp(schema, "y", "Optional anchor Y coordinate.");
+        ToolRegistry.intProp(schema, "z", "Optional anchor Z coordinate.");
+        ToolRegistry.strProp(schema, "dimension", "Optional target dimension id.");
+        ToolRegistry.arrProp(schema, "regions", "Optional array of resolved regions.");
+
+        reg(registry, "mc_network_jobs",
+                "Read AE2/RS2 crafting CPUs, active job progress, waitingFor items, cantStoreItems/suspended stall diagnostics, and suspect pattern provider positions read-only.",
+                schema,
+                args -> {
+                    StorageNetworkApi api = StorageNetworkSupport.ae2Api();
+                    if (api == null || !api.available()) {
+                        api = StorageNetworkSupport.rs2Api();
+                    }
+                    if (api == null || !api.available()) {
+                        return McpResult.error("storage network bridge is unavailable");
+                    }
+                    return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.readNetworkJobs(args)));
                 });
     }
 

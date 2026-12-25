@@ -11,6 +11,10 @@ export type Capability =
   | "storage.snapshot"
   | "storage.nearby"
   | "storage.regions"
+  | "storage.ae2"
+  | "storage.rs"
+  | "storage.patterns"
+  | "storage.crafting_jobs"
   | "quests.progress"
   | "world.inspect_block"
   | "world.inspect_area"
@@ -247,6 +251,7 @@ export interface BlockInspectResult {
   fluidViews: BlockFluidView[];
   energyViews: BlockEnergyView[];
   machine: BlockMachineDetails | null;
+  ae2?: Record<string, unknown>;
   warnings?: string[];
 }
 
@@ -322,6 +327,7 @@ export const KNOWN_INVENTORY_SCOPES = [
   "base_chests",
   "containers",
   "ae2_network",
+  "storage_network",
   "rs_network",
   "backpacks",
 ] as const;
@@ -331,11 +337,14 @@ export type KnownInventoryScope = (typeof KNOWN_INVENTORY_SCOPES)[number];
 export interface InventoryQueryOptions {
   itemId?: string;
   componentsKey?: string;
+  query?: string;
   radiusXZ?: number;
   radiusY?: number;
   regionIds?: string[];
   regionsRevision?: number;
   resolvedRegions?: ResolvedRegionTarget[];
+  networkIds?: string[];
+  includeNetworks?: boolean;
   cursor?: string;
   page?: number;
   limit?: number;
@@ -475,14 +484,85 @@ export interface BomUncertainty {
   unresolvedRecipes: UnresolvedRecipeDetail[];
 }
 
+export interface NetworkFluidStack {
+  fluidId: string;
+  amount: number;
+  amountExact?: string;
+  displayName?: string;
+}
+
+export interface NetworkOtherStackSummary {
+  keyType: string;
+  distinctKeys: number;
+  samples: string[];
+}
+
+export interface NetworkDeduplicatedSource {
+  sourceId: string;
+  blockId: string;
+  positions: BlockPos3[];
+  networkId: string;
+  busPos: StorageNetworkPos;
+  targetPos: StorageNetworkPos;
+  reason: "exact_target_match";
+}
+
+export interface NetworkPotentialOverlap {
+  busPos: StorageNetworkPos;
+  targetPos: StorageNetworkPos;
+  targetBlockId: string | null;
+  networkId: string;
+  reason: "potential_controller_overlap";
+  candidatePhysicalSourceIds: string[];
+  message: string;
+}
+
+export interface NetworkOverlapReport {
+  deduplicatedSources: NetworkDeduplicatedSource[];
+  potentialOverlaps: NetworkPotentialOverlap[];
+  hasPotentialControllerOverlap: boolean;
+}
+
+export interface NetworkInventoryDetails {
+  networkKind: StorageNetworkKind;
+  networkIds: string[];
+  networks: StorageNetworkEntry[];
+  items: Array<ItemStack & { countExact?: string }>;
+  fluids: NetworkFluidStack[];
+  otherStacksSummary: NetworkOtherStackSummary[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    hasMorePages: boolean;
+  };
+  coverage: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+    truncated: boolean;
+    snapshotEntryCount: number;
+    snapshotCap: number;
+  };
+  stats?: {
+    snapshotMs: number;
+    totalMs: number;
+  };
+}
+
 export interface InventorySnapshot {
   scope: string; // e.g. "player_inventory", "nearby", "regions", "base_chests", "ae2_network"
-  items: ItemStack[];
+  items: Array<ItemStack & { countExact?: string }>;
+  fluids?: NetworkFluidStack[];
+  otherStacksSummary?: NetworkOtherStackSummary[];
   omittedScopes: string[];
   omittedScopeReasons?: OmittedScopeReason[];
   complete: boolean;
   nearby?: NearbyInventoryDetails;
   regions?: RegionInventoryDetails;
+  network?: NetworkInventoryDetails;
+  overlapReport?: NetworkOverlapReport;
 }
 
 export interface HighlightInvalidPosition {
@@ -933,6 +1013,365 @@ export interface RegionInspectResult {
   warnings?: string[];
 }
 
+export type StorageNetworkKind = "ae2" | "rs2";
+
+export interface StorageNetworkPos extends BlockPos3 {
+  dimension: string;
+}
+
+export interface StorageNetworkBusSummary {
+  busPos: StorageNetworkPos;
+  side: string;
+  online: boolean;
+  priority?: number;
+  accessMode?: string;
+  targetPos?: StorageNetworkPos;
+  targetBlockId?: string | null;
+  targetLoaded?: boolean;
+  targetIsProxyController?: boolean;
+}
+
+export interface StorageNetworkEntry {
+  networkId: string;
+  networkKind: StorageNetworkKind;
+  name?: string;
+  aliasMatchedBy?: "networkId" | "pivot";
+  pivotChanged?: boolean;
+  pivot: StorageNetworkPos | null;
+  energy: {
+    powered?: boolean;
+    storedPower?: number;
+    maxStoredPower?: number;
+    avgPowerUsage?: number;
+    avgPowerInjection?: number;
+    idlePowerUsage?: number;
+  };
+  pathing: {
+    booting?: boolean;
+    controllerState?: string;
+    channelMode?: string;
+    usedChannels?: number;
+  };
+  summary: {
+    nodeCount: number;
+    unloadedNodes: number;
+    driveCount: number;
+    storageBusCount: number;
+    patternProviderCount: number;
+    craftingCpuCount: number;
+  };
+  storageBuses: StorageNetworkBusSummary[];
+  discoverySources: string[];
+  partialNetworkVisibility: boolean;
+}
+
+export interface StorageNetworkBridgeInput {
+  sessionId?: string;
+  radiusXZ?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+  dimension?: string;
+  regions?: ResolvedRegionTarget[];
+}
+
+export interface StorageNetworkBridgeResult {
+  networkKind: StorageNetworkKind;
+  discoveryMode: "anchor" | "regions" | "nearby";
+  coverage: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+  };
+  networks: StorageNetworkEntry[];
+}
+
+export interface StorageNetworkAliasRecord {
+  networkId: string;
+  networkKind: StorageNetworkKind;
+  name: string;
+  pivot: StorageNetworkPos;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorldNetworkAliasArchive {
+  schemaVersion: 1;
+  worldId: string;
+  revision: number;
+  updatedAt: string;
+  aliases: StorageNetworkAliasRecord[];
+}
+
+export interface StorageNetworkListInput {
+  sessionId?: string;
+  action?: "list" | "bind_alias" | "delete_alias";
+  regionIds?: string[];
+  x?: number;
+  y?: number;
+  z?: number;
+  dimension?: string;
+  radiusXZ?: number;
+  networkId?: string;
+  name?: string;
+  expectedRevision?: number;
+}
+
+export interface StorageNetworkListResult {
+  worldId: string;
+  aliasRevision: number;
+  action: "list" | "bind_alias" | "delete_alias";
+  discoveryMode?: "anchor" | "regions" | "nearby";
+  coverage?: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+  };
+  networks: StorageNetworkEntry[];
+  aliases: StorageNetworkAliasRecord[];
+}
+
+export interface NetworkInventoryBridgeInput extends StorageNetworkBridgeInput {
+  networkIds?: string[];
+  itemId?: string;
+  componentsKey?: string;
+  query?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface NetworkInventoryBridgeResult {
+  networkKind: StorageNetworkKind;
+  discoveryMode: "anchor" | "regions" | "nearby";
+  dataRevision?: number;
+  networks: StorageNetworkEntry[];
+  items: Array<ItemStack & { countExact?: string }>;
+  fluids: NetworkFluidStack[];
+  otherStacksSummary: NetworkOtherStackSummary[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    hasMorePages: boolean;
+  };
+  coverage: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+    truncated: boolean;
+    snapshotEntryCount: number;
+    snapshotCap: number;
+  };
+  stats?: {
+    snapshotMs: number;
+    totalMs: number;
+  };
+}
+
+export type NetworkPatternKind = "crafting" | "processing" | "smithing" | "stonecutting" | "other";
+
+export interface NetworkPatternStack {
+  kind: string;
+  itemId?: string;
+  fluidId?: string;
+  id?: string;
+  componentsKey?: string;
+  count: number;
+  countExact?: string;
+  displayName?: string;
+  candidates?: string[];
+}
+
+export interface NetworkPatternTarget {
+  dimension: string;
+  x: number;
+  y: number;
+  z: number;
+  side: string;
+  targetLoaded?: boolean;
+  targetBlockId?: string;
+  targetTotalSlots?: number;
+  targetOccupiedSlots?: number;
+}
+
+export interface NetworkPatternEntry {
+  networkId: string;
+  patternKind: NetworkPatternKind;
+  patternClass?: string;
+  canSubstitute?: boolean;
+  canSubstituteFluids?: boolean;
+  primaryOutputKey?: string;
+  inputs: NetworkPatternStack[];
+  outputs: NetworkPatternStack[];
+  providerPos: StorageNetworkPos | null;
+  providerName?: string;
+  providerBlockId?: string;
+  priority: number;
+  blockingMode: boolean;
+  targets: NetworkPatternTarget[];
+}
+
+export interface NetworkDuplicatePattern {
+  outputKey: string;
+  count: number;
+  providerPositions: StorageNetworkPos[];
+}
+
+export interface NetworkPatternsBridgeInput extends StorageNetworkBridgeInput {
+  networkIds?: string[];
+  outputItemId?: string;
+  inputItemId?: string;
+  patternKind?: NetworkPatternKind;
+  page?: number;
+  limit?: number;
+}
+
+export interface NetworkPatternsBridgeResult {
+  networkKind: StorageNetworkKind;
+  discoveryMode: "anchor" | "regions" | "nearby";
+  dataRevision?: number;
+  patterns: NetworkPatternEntry[];
+  duplicatePatterns: NetworkDuplicatePattern[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalPatterns: number;
+    hasMorePages: boolean;
+  };
+  coverage: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+  };
+  patternsMs?: number;
+}
+
+export interface PatternGapCoveredEntry {
+  itemKey: string;
+  patternKind: NetworkPatternKind;
+  providerPositions: StorageNetworkPos[];
+}
+
+export interface PatternGapMissingEntry {
+  order: number;
+  patternKind: "crafting" | "processing";
+  recipeId: string;
+  process: string;
+  machineHint?: string;
+  inputs: Array<{ itemId: string; componentsKey?: string; count: number }>;
+  outputs: Array<{ itemId: string; componentsKey?: string; count: number }>;
+  dedupStatus: "missing" | "duplicate_conflict" | "covered";
+}
+
+export interface PatternGapBaseMaterial {
+  itemKey: string;
+  required: number;
+  inNetwork: number | null;
+}
+
+export interface PatternGapPlan {
+  schemaVersion: 1;
+  networkId: string;
+  networkKind: StorageNetworkKind;
+  target: {
+    itemId: string;
+    componentsKey?: string;
+    quantity: number;
+  };
+  coveredByExistingPatterns: PatternGapCoveredEntry[];
+  missingPatterns: PatternGapMissingEntry[];
+  unresolvedRecipes: UnresolvedRecipeDetail[];
+  baseMaterials: PatternGapBaseMaterial[];
+  duplicatePatterns: NetworkDuplicatePattern[];
+}
+
+export interface StorageNetworkPatternsInput {
+  sessionId?: string;
+  dataRevision?: number;
+  action?: "list" | "analyze_gaps";
+  networkId?: string;
+  networkIds?: string[];
+  outputItemId?: string;
+  inputItemId?: string;
+  patternKind?: NetworkPatternKind;
+  page?: number;
+  limit?: number;
+  targetItemId?: string;
+  targetComponentsKey?: string;
+  quantity?: number;
+  verifyExistingChain?: boolean;
+  preferredRecipes?: Record<string, string>;
+  stopAtItems?: string[];
+}
+
+export interface StorageNetworkPatternsResult {
+  action: "list" | "analyze_gaps";
+  list?: NetworkPatternsBridgeResult;
+  gapPlan?: PatternGapPlan;
+}
+
+export interface NetworkJobWaitingItem extends NetworkPatternStack {
+  providers: Array<{
+    providerPos?: StorageNetworkPos;
+    providerName?: string;
+    targets: NetworkPatternTarget[];
+  }>;
+}
+
+export interface NetworkCraftingCpuEntry {
+  networkId: string;
+  cpuIndex: number;
+  name: string;
+  availableStorage: number;
+  coProcessors: number;
+  selectionMode: string;
+  busy: boolean;
+  job: {
+    target: NetworkPatternStack;
+    totalItems: number;
+    progress: number;
+    elapsedSeconds: number;
+  } | null;
+  cantStoreItems: boolean;
+  suspended: boolean;
+  stalledSeconds: number;
+  waitingFor: NetworkJobWaitingItem[];
+  pendingOutputs: NetworkPatternStack[];
+}
+
+export interface NetworkJobsBridgeInput extends StorageNetworkBridgeInput {
+  networkIds?: string[];
+}
+
+export interface NetworkJobsBridgeResult {
+  networkKind: StorageNetworkKind;
+  discoveryMode: "anchor" | "regions" | "nearby";
+  dataRevision?: number;
+  cpus: NetworkCraftingCpuEntry[];
+  suspectPositions: Array<StorageNetworkPos & { reason: string; label?: string }>;
+  coverage: {
+    requestedChunks: number;
+    loadedChunks: number;
+    unloadedChunks: number;
+    partialNetworkVisibility: boolean;
+  };
+}
+
+export interface StorageNetworkJobsInput {
+  sessionId?: string;
+  networkId?: string;
+  networkIds?: string[];
+  radiusXZ?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+  dimension?: string;
+}
+
 export interface GameDataSource {
   readonly kind: DataSourceKind;
 
@@ -951,6 +1390,16 @@ export interface GameDataSource {
   mapOverlay?(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>>;
   importMapFrontiers?(input: MapImportFrontiersInput): Promise<DataEnvelope<MapImportFrontiersResult>>;
   scanRegion?(input: ScanRegionInput): Promise<DataEnvelope<RegionScanResult>>;
+  listNetworks?(input: StorageNetworkBridgeInput): Promise<DataEnvelope<StorageNetworkBridgeResult>>;
+  readNetworkInventory?(
+    input: NetworkInventoryBridgeInput
+  ): Promise<DataEnvelope<NetworkInventoryBridgeResult>>;
+  readNetworkPatterns?(
+    input: NetworkPatternsBridgeInput
+  ): Promise<DataEnvelope<NetworkPatternsBridgeResult>>;
+  readNetworkJobs?(
+    input: NetworkJobsBridgeInput
+  ): Promise<DataEnvelope<NetworkJobsBridgeResult>>;
 }
 
 /** Strict allow-list of read-only MCP tool names exposed by MineAgent. */
@@ -960,6 +1409,9 @@ export const READ_ONLY_TOOL_NAMES = [
   "world_inspect_block",
   "recipe_lookup",
   "storage_get_inventory",
+  "storage_network_list",
+  "storage_network_patterns",
+  "storage_network_jobs",
   "bom_calculate",
   "quest_plan_path",
   "region_list",

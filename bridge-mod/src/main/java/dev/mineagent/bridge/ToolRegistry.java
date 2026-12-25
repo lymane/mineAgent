@@ -16,7 +16,8 @@ public final class ToolRegistry {
     private static final Set<String> READ_ONLY = Set.of(
             "mc_status", "mc_inventory", "mc_recipe", "mc_quests", "mc_knowledge",
             "mc_inspect_block", "mc_equipment", "mc_scan_nearby",
-            "mc_scan_region", "mc_map_import_frontiers");
+            "mc_scan_region", "mc_map_import_frontiers", "mc_network_list",
+            "mc_network_inventory", "mc_network_patterns", "mc_network_jobs");
 
     static boolean readsOnly(String name) {
         return READ_ONLY.contains(name);

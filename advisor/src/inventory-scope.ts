@@ -3,7 +3,12 @@ import {
   type InventoryQueryOptions,
   type ItemStack,
   type KnownInventoryScope,
+  type NearbyContainerSource,
+  type NetworkDeduplicatedSource,
+  type NetworkOverlapReport,
+  type NetworkPotentialOverlap,
   type OmittedScopeReason,
+  type StorageNetworkEntry,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
 
@@ -93,12 +98,16 @@ export interface ScopedOptionValidationInput {
   scopeFieldName?: string;
   regionIds?: unknown;
   includePlayer?: unknown;
+  networkIds?: unknown;
+  includeNetworks?: unknown;
 }
 
 export interface ValidatedScopedOptions {
   scope: KnownInventoryScope | undefined;
   regionIds: string[] | undefined;
   includePlayer: boolean | undefined;
+  networkIds: string[] | undefined;
+  includeNetworks: boolean | undefined;
 }
 
 /**
@@ -110,6 +119,7 @@ export function validateScopedInventoryOptions(
 ): ValidatedScopedOptions {
   const scope = normalizeInventoryScope(input.scope, input.scopeFieldName ?? "scope");
   const regionIds = validateRegionIdsShape(input.regionIds, "regionIds");
+  const networkIds = validateRegionIdsShape(input.networkIds, "networkIds");
 
   let includePlayer: boolean | undefined;
   if (input.includePlayer !== undefined) {
@@ -117,6 +127,14 @@ export function validateScopedInventoryOptions(
       throw new AdvisorError("INVALID_ARGUMENT", "includePlayer must be a boolean.");
     }
     includePlayer = input.includePlayer;
+  }
+
+  let includeNetworks: boolean | undefined;
+  if (input.includeNetworks !== undefined) {
+    if (typeof input.includeNetworks !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "includeNetworks must be a boolean.");
+    }
+    includeNetworks = input.includeNetworks;
   }
 
   if (scope !== "regions" && regionIds !== undefined) {
@@ -134,7 +152,7 @@ export function validateScopedInventoryOptions(
     );
   }
 
-  return { scope, regionIds, includePlayer };
+  return { scope, regionIds, includePlayer, networkIds, includeNetworks };
 }
 
 export function normalizeQueryOptionsForScope(
@@ -214,6 +232,24 @@ export function normalizeQueryOptionsForScope(
       options.regionIds = validatedIds;
     }
   }
+  if (rawOptions.networkIds !== undefined) {
+    const validatedNets = validateRegionIdsShape(rawOptions.networkIds, "networkIds");
+    if (validatedNets !== undefined) {
+      options.networkIds = validatedNets;
+    }
+  }
+  if (rawOptions.includeNetworks !== undefined) {
+    if (typeof rawOptions.includeNetworks !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "includeNetworks must be a boolean.");
+    }
+    options.includeNetworks = rawOptions.includeNetworks;
+  }
+  if (rawOptions.query !== undefined) {
+    if (typeof rawOptions.query !== "string" || rawOptions.query.trim().length === 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", "query must be a non-empty string.");
+    }
+    options.query = rawOptions.query.trim();
+  }
   return options;
 }
 
@@ -252,4 +288,85 @@ export function buildOmittedScopeReasons(
       DEFAULT_OMITTED_SCOPE_REASONS[scope] ??
       `Scope "${scope}" is excluded from this inventory snapshot.`,
   }));
+}
+
+/**
+ * Tiered Storage Bus vs. Physical Container overlap deduplication (M11.2):
+ * 1. exact_target_match: physical container (including either half of a double chest)
+ *    matches an online non-proxy storage bus targetPos -> exclude physical container
+ *    from physical tally and record evidence.
+ * 2. potential_controller_overlap: storage bus points to a proxy/drawer controller ->
+ *    never silently merge; flag potential overlap and keep containers visible separately.
+ */
+export function deduplicateNetworkAndContainerSources(params: {
+  dimension?: string;
+  physicalSources: ReadonlyArray<NearbyContainerSource>;
+  proxySources?: ReadonlyArray<NearbyContainerSource>;
+  networks: ReadonlyArray<StorageNetworkEntry>;
+}): {
+  keptPhysicalSources: NearbyContainerSource[];
+  deduplicatedPhysicalItems: ItemStack[];
+  overlapReport: NetworkOverlapReport;
+} {
+  const deduplicatedSources: NetworkDeduplicatedSource[] = [];
+  const potentialOverlaps: NetworkPotentialOverlap[] = [];
+  const excludedSourceIds = new Set<string>();
+
+  for (const net of params.networks) {
+    for (const bus of net.storageBuses ?? []) {
+      if (!bus.online || bus.targetLoaded === false || !bus.targetPos) continue;
+      if (params.dimension && bus.targetPos.dimension !== params.dimension) continue;
+
+      if (bus.targetIsProxyController) {
+        const candidateIds = params.physicalSources.map((s) => s.sourceId);
+        potentialOverlaps.push({
+          busPos: bus.busPos,
+          targetPos: bus.targetPos,
+          targetBlockId: bus.targetBlockId ?? null,
+          networkId: net.networkId,
+          reason: "potential_controller_overlap",
+          candidatePhysicalSourceIds: candidateIds,
+          message:
+            `Storage bus at (${bus.busPos.x}, ${bus.busPos.y}, ${bus.busPos.z}) targets proxy controller ` +
+            `"${bus.targetBlockId ?? "unknown"}" at (${bus.targetPos.x}, ${bus.targetPos.y}, ${bus.targetPos.z}); ` +
+            `cannot prove which nearby/region containers belong to it—totals are kept separate to avoid blind double-counting.`,
+        });
+        continue;
+      }
+
+      for (const src of params.physicalSources) {
+        const matchesPos = src.positions.some(
+          (p) =>
+            p.x === bus.targetPos!.x &&
+            p.y === bus.targetPos!.y &&
+            p.z === bus.targetPos!.z
+        );
+        if (matchesPos && !excludedSourceIds.has(src.sourceId)) {
+          excludedSourceIds.add(src.sourceId);
+          deduplicatedSources.push({
+            sourceId: src.sourceId,
+            blockId: src.blockId,
+            positions: [...src.positions],
+            networkId: net.networkId,
+            busPos: bus.busPos,
+            targetPos: bus.targetPos,
+            reason: "exact_target_match",
+          });
+        }
+      }
+    }
+  }
+
+  const keptPhysicalSources = params.physicalSources.filter((s) => !excludedSourceIds.has(s.sourceId));
+  const deduplicatedPhysicalItems = mergeItemStacks(...keptPhysicalSources.map((s) => s.items));
+
+  return {
+    keptPhysicalSources,
+    deduplicatedPhysicalItems,
+    overlapReport: {
+      deduplicatedSources,
+      potentialOverlaps,
+      hasPotentialControllerOverlap: potentialOverlaps.length > 0,
+    },
+  };
 }
