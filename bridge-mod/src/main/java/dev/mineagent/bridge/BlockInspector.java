@@ -909,6 +909,10 @@ public final class BlockInspector {
     ) {
         JsonObject m = Json.obj();
 
+        if (be instanceof dev.mineagent.bridge.pattern.PatternOutputterEntity outputter) {
+            return outputter.status();
+        }
+
         if (be instanceof AbstractFurnaceBlockEntity furnace) {
             String kind = be instanceof BlastFurnaceBlockEntity ? "blast_furnace"
                     : (be instanceof SmokerBlockEntity ? "smoker" : "furnace");

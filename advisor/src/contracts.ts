@@ -15,6 +15,7 @@ export type Capability =
   | "storage.rs"
   | "storage.patterns"
   | "storage.crafting_jobs"
+  | "storage.pattern_outputter"
   | "quests.progress"
   | "world.inspect_block"
   | "world.inspect_area"
@@ -203,7 +204,12 @@ export interface BlockMachineDetails {
     | "dropper"
     | "lever"
     | "generic_container"
-    | "generic_block";
+    | "generic_block"
+    | "pattern_outputter";
+  instanceId?: string;
+  blankPatterns?: number;
+  status?: string;
+  batch?: PatternOutputterBatchStatus;
   facing?: string | null;
   powered?: boolean | null;
   attachFace?: string | null;
@@ -355,6 +361,10 @@ export interface InventoryQueryOptions {
   includePlayer?: boolean;
 }
 
+export interface InventoryReadOptions extends InventoryQueryOptions {
+  drainNetworkPages?: boolean;
+}
+
 export interface InventoryQueryInput extends InventoryQueryOptions {
   scope?: string;
   sessionId?: string;
@@ -474,12 +484,13 @@ export interface InventoryCoverageSummary {
   missingScopeSummary?: string;
 }
 
-export interface UnresolvedRecipeDetail {
+export type UnresolvedRecipeDetail = {
   itemKey: string;
-  recipeId: string;
-  reason: "unparsed_recipe" | "invalid_output" | "cycle_external";
   verificationSteps: string[];
-}
+} & (
+  | { recipeId: string; reason: "unparsed_recipe" | "invalid_output" | "cycle_external" }
+  | { recipeId: null; reason: "recipe_lookup_incomplete" }
+);
 
 export interface BomUncertainty {
   mode: "exact" | "provisional_partial" | "unknown_inventory" | "unresolved_recipes";
@@ -548,6 +559,7 @@ export interface NetworkInventoryDetails {
     truncated: boolean;
     snapshotEntryCount: number;
     snapshotCap: number;
+    pageReadIncomplete?: string;
   };
   stats?: {
     snapshotMs: number;
@@ -1170,6 +1182,7 @@ export interface NetworkInventoryBridgeResult {
     truncated: boolean;
     snapshotEntryCount: number;
     snapshotCap: number;
+    pageReadIncomplete?: string;
   };
   stats?: {
     snapshotMs: number;
@@ -1277,6 +1290,7 @@ export interface PatternGapBaseMaterial {
   itemKey: string;
   required: number;
   inNetwork: number | null;
+  observedInNetwork?: number;
 }
 
 export interface PatternGapPlan {
@@ -1293,6 +1307,13 @@ export interface PatternGapPlan {
   unresolvedRecipes: UnresolvedRecipeDetail[];
   baseMaterials: PatternGapBaseMaterial[];
   duplicatePatterns: NetworkDuplicatePattern[];
+  inventoryIncompleteReason?: string;
+  patternsIncompleteReason?: string;
+  routeChoices?: Array<{
+    itemKey: string;
+    recommendedRecipeId: string;
+    options: Array<Pick<RecipeRecord, "recipeId" | "process" | "inputs" | "outputs" | "machine">>;
+  }>;
 }
 
 export interface StorageNetworkPatternsInput {
@@ -1312,6 +1333,7 @@ export interface StorageNetworkPatternsInput {
   verifyExistingChain?: boolean;
   preferredRecipes?: Record<string, string>;
   stopAtItems?: string[];
+  reviewRoutes?: boolean;
 }
 
 export interface StorageNetworkPatternsResult {
@@ -1410,6 +1432,103 @@ export interface RunCommandResult {
   message: string;
 }
 
+export type PatternOutputterAction = "list" | "status" | "preview" | "confirm" | "stop";
+
+export interface PatternOutputterCandidate {
+  recipeId: string;
+  outputs?: PatternGapMissingEntry["outputs"];
+  patternKind?: "crafting" | "processing";
+  machineHint?: string;
+}
+
+export interface PatternOutputterInput {
+  action: PatternOutputterAction;
+  sessionId?: string;
+  dataRevision?: number;
+  dimension?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  networkId?: string;
+  instanceId?: string;
+  previewId?: string;
+  batchId?: string;
+  radiusXZ?: number;
+  targetItemId?: string;
+  targetComponentsKey?: string;
+  quantity?: number;
+  preferredRecipes?: Record<string, string>;
+  selectedRecipeIds?: string[];
+  includePreviouslyEmitted?: boolean;
+}
+
+export interface PatternOutputterBridgeInput {
+  action: PatternOutputterAction;
+  sessionId?: string;
+  dataRevision?: number;
+  dimension?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  networkId?: string;
+  instanceId?: string;
+  previewId?: string;
+  batchId?: string;
+  radiusXZ?: number;
+  candidates?: PatternOutputterCandidate[];
+  selectedRecipeIds?: string[];
+  includePreviouslyEmitted?: boolean;
+}
+
+export interface PatternOutputterBatchStatus {
+  batchId: string;
+  playerId: string;
+  networkId: string;
+  status: string;
+  processed: number;
+  total: number;
+  emitted: number;
+  alreadyAvailable: number;
+}
+
+export interface PatternOutputterMachineStatus {
+  kind: string;
+  instanceId: string;
+  blankPatterns: number;
+  occupiedOutputSlots: number;
+  status: string;
+  dimension?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  batch?: PatternOutputterBatchStatus;
+  receipt?: PatternOutputterBatchStatus;
+}
+
+export interface PatternOutputterResult {
+  gapPlan?: PatternGapPlan;
+  machines?: PatternOutputterMachineStatus[];
+  kind?: string;
+  instanceId?: string;
+  blankPatterns?: number;
+  occupiedOutputSlots?: number;
+  status?: string;
+  dimension?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  batch?: PatternOutputterBatchStatus;
+  receipt?: PatternOutputterBatchStatus;
+  previewId?: string;
+  networkId?: string;
+  requiredBlankPatterns?: number;
+  toEmit?: Array<Record<string, unknown>>;
+  covered?: Array<{ recipeId: string; reason: string }>;
+  skipped?: Array<{ recipeId: string; reason: string }>;
+  duplicate?: boolean;
+  stopped?: boolean;
+}
+
 export interface GameDataSource {
   readonly kind: DataSourceKind;
 
@@ -1420,7 +1539,7 @@ export interface GameDataSource {
   getInventory(
     scope?: string,
     sessionId?: string,
-    options?: InventoryQueryOptions
+    options?: InventoryReadOptions
   ): Promise<DataEnvelope<InventorySnapshot>>;
   getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>>;
   pushJeiBookmark?(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>>;
@@ -1439,6 +1558,9 @@ export interface GameDataSource {
     input: NetworkJobsBridgeInput
   ): Promise<DataEnvelope<NetworkJobsBridgeResult>>;
   runCommand?(input: RunCommandBridgeInput): Promise<DataEnvelope<RunCommandResult>>;
+  patternOutputter?(
+    input: PatternOutputterBridgeInput
+  ): Promise<DataEnvelope<PatternOutputterResult>>;
 }
 
 /** Strict allow-list of read-only MCP tool names exposed by MineAgent. */
@@ -1478,8 +1600,14 @@ export const COMMAND_TOOL_NAMES = ["world_run_command"] as const;
 
 export type CommandToolName = (typeof COMMAND_TOOL_NAMES)[number];
 
+/** Optional singleplayer-only ME Pattern Outputter tool names. */
+export const PATTERN_OUTPUTTER_TOOL_NAMES = ["pattern_outputter"] as const;
+
+export type PatternOutputterToolName = (typeof PATTERN_OUTPUTTER_TOOL_NAMES)[number];
+
 export type ExposedToolName =
   | ReadOnlyToolName
   | LocalArchiveToolName
   | ClientUiToolName
-  | CommandToolName;
+  | CommandToolName
+  | PatternOutputterToolName;

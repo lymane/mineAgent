@@ -2,6 +2,8 @@
 package dev.mineagent.bridge;
 
 import dev.mineagent.bridge.client.ClientApi;
+import dev.mineagent.bridge.pattern.PatternOutputter;
+import dev.mineagent.bridge.client.PatternOutputterScreen;
 import dev.mineagent.bridge.util.Dist2;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -15,6 +17,8 @@ import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 @Mod(MineAgentBridge.MOD_ID)
 public final class MineAgentMod {
     public MineAgentMod(IEventBus modEventBus, ModContainer container) {
+        PatternOutputter.register(modEventBus);
+        if (Dist2.isClient()) PatternOutputterScreen.register(modEventBus);
         try {
             BridgeConfig.load(Dist2.configDir());
             MineAgentBridge.LOG.info("[mineagent] v{} starting on {}", MineAgentBridge.VERSION, Dist2.string());

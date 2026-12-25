@@ -3,6 +3,7 @@ package dev.mineagent.bridge.storage;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.item.crafting.Recipe;
 
 /**
  * Platform-neutral read-only contract for optional storage network integrations
@@ -23,4 +24,8 @@ public interface StorageNetworkApi {
     JsonObject readNetworkJobs(JsonObject args);
 
     JsonObject inspectBlock(ServerLevel level, BlockPos pos);
+
+    default boolean isEquipmentIngredient(Recipe<?> recipe, int slot) {
+        return false;
+    }
 }

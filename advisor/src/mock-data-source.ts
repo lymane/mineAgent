@@ -11,7 +11,7 @@ import type {
   HighlightInput,
   HighlightResult,
   ImportedFrontierEntry,
-  InventoryQueryOptions,
+  InventoryReadOptions,
   InventorySnapshot,
   ItemStack,
   MapImportFrontiersInput,
@@ -50,7 +50,12 @@ import type {
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { mergeItemStacks, normalizeInventoryScope } from "./inventory-scope.js";
+import {
+  mergeItemStacks,
+  networkInventoryIncompleteReasons,
+  normalizeInventoryScope,
+  readAllNetworkInventoryPages,
+} from "./inventory-scope.js";
 import { isBlockInGeometry, isBlockInPolygonXZ } from "./regions.js";
 import { computeWorkspaceId } from "./workspace.js";
 
@@ -1150,14 +1155,14 @@ export class MockDataSource implements GameDataSource {
   async getInventory(
     scope?: string,
     sessionId?: string,
-    options?: InventoryQueryOptions
+    options?: InventoryReadOptions
   ): Promise<DataEnvelope<InventorySnapshot>> {
     const requestedScope = normalizeInventoryScope(scope, "scope");
     this.assertSession(sessionId);
     this.assertCapability("storage.snapshot");
 
     if (requestedScope === "ae2_network" || requestedScope === "storage_network") {
-      const netEnvelope = await this.readNetworkInventory({
+      const networkInput: NetworkInventoryBridgeInput = {
         sessionId,
         ...(options?.networkIds ? { networkIds: options.networkIds } : {}),
         ...(options?.itemId ? { itemId: options.itemId } : {}),
@@ -1165,7 +1170,10 @@ export class MockDataSource implements GameDataSource {
         ...(options?.query ? { query: options.query } : {}),
         ...(options?.page !== undefined ? { page: options.page } : {}),
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-      });
+      };
+      const netEnvelope = options?.drainNetworkPages
+        ? await readAllNetworkInventoryPages((page, limit) => this.readNetworkInventory({ ...networkInput, page, limit }))
+        : await this.readNetworkInventory(networkInput);
       const net = netEnvelope.data;
       const playerItems =
         options?.includePlayer === true
@@ -1193,6 +1201,10 @@ export class MockDataSource implements GameDataSource {
         coverage: net.coverage,
         ...(net.stats ? { stats: net.stats } : {}),
       };
+      const networkIncompleteReasons = networkInventoryIncompleteReasons(net);
+      if (networkIncompleteReasons.length > 0) {
+        omittedScopeReasons.push({ scope: "ae2_network", reason: networkIncompleteReasons.join(" ") });
+      }
       return this.wrap({
         scope: requestedScope,
         items: mergeItemStacks(net.items, playerItems),
@@ -1200,7 +1212,7 @@ export class MockDataSource implements GameDataSource {
         otherStacksSummary: net.otherStacksSummary,
         omittedScopes: omittedScopeReasons.map((r) => r.scope),
         omittedScopeReasons,
-        complete: true,
+        complete: networkIncompleteReasons.length === 0,
         network: details,
       });
     }
@@ -1383,12 +1395,12 @@ export class MockDataSource implements GameDataSource {
 
       const start = Math.min(displayPage * displayLimit, allStorage.length);
       const end = Math.min(start + displayLimit, allStorage.length);
-      const displaySources = drainAll ? allStorage.slice(start, end) : allStorage;
+      const displaySources = drainAll && !options?.includeNetworks ? allStorage.slice(start, end) : allStorage;
       const totalSources = drainAll
         ? allStorage.length
         : (firstScan?.pagination.totalSources ?? allStorage.length);
       const hasMorePages = drainAll
-        ? end < allStorage.length
+        ? !options?.includeNetworks && end < allStorage.length
         : Boolean(firstScan?.pagination.hasMorePages);
 
       const samplingWindow = {
@@ -1641,7 +1653,7 @@ export class MockDataSource implements GameDataSource {
             samplingWindow: { startedAt: now, completedAt: now },
             stats: { slices: 1, maxSliceMs: 0.42, totalMs: 0.85 },
           },
-          sources: storageSources.slice(start, end),
+          sources: options?.includeNetworks ? storageSources : storageSources.slice(start, end),
           machineSources,
           proxySources,
           ...(options?.includePlayer
@@ -1651,7 +1663,7 @@ export class MockDataSource implements GameDataSource {
             page,
             pageSize: limit,
             totalSources: storageSources.length,
-            hasMorePages: end < storageSources.length,
+            hasMorePages: !options?.includeNetworks && end < storageSources.length,
           },
           scanCursor: null,
           hasMoreBatches: false,

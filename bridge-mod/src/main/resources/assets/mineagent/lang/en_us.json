@@ -1,0 +1,14 @@
+{
+  "block.mineagent.pattern_outputter": "ME Pattern Outputter",
+  "gui.mineagent.pattern_outputter.input": "Blank",
+  "gui.mineagent.pattern_outputter.stop": "Stop",
+  "gui.mineagent.pattern_outputter.status.0": "Idle",
+  "gui.mineagent.pattern_outputter.status.1": "Working %s/%s",
+  "gui.mineagent.pattern_outputter.status.2": "Needs blank patterns %s/%s",
+  "gui.mineagent.pattern_outputter.status.3": "Output full %s/%s",
+  "gui.mineagent.pattern_outputter.status.4": "Network unavailable %s/%s",
+  "gui.mineagent.pattern_outputter.status.5": "Open the world in private singleplayer %s/%s",
+  "gui.mineagent.pattern_outputter.status.6": "Needs a new preview %s/%s",
+  "gui.mineagent.pattern_outputter.status.7": "Finished %s/%s",
+  "gui.mineagent.pattern_outputter.status.8": "Stopped %s/%s"
+}

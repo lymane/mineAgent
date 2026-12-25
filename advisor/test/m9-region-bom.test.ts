@@ -1298,7 +1298,7 @@ describe("M9.3 Uncertainty Expression & B5 Invalidation", () => {
     );
     assert.ok(cycleDetail);
     assert.equal(cycleDetail.itemKey, "pack:cycle_a");
-    assert.ok(cycleDetail.recipeId.length > 0);
+    assert.ok(cycleDetail.recipeId);
     assert.ok(cycleDetail.verificationSteps.some((s) => s.includes("recipe_lookup")));
 
     // Unparsed intermediate recipe via Bridge fixture:

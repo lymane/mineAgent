@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "mineagent:block/pattern_outputter"
+    }
+  }
+}

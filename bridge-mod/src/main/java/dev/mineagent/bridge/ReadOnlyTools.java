@@ -678,10 +678,16 @@ public final class ReadOnlyTools {
 
     private static String describeRecipe(RecipeHolder<?> holder, ItemStack out) {
         StringBuilder sb = new StringBuilder();
-        sb.append(holder.id()).append("  -> ").append(out.getCount()).append("x ").append(itemId(out));
+        var recipe = holder.value();
+        sb.append(holder.id()).append(" [").append(BuiltInRegistries.RECIPE_TYPE.getKey(recipe.getType()))
+                .append("]  -> ").append(out.getCount()).append("x ").append(recipeItemKey(out));
         List<String> parts = new ArrayList<>();
-        for (Ingredient ingredient : holder.value().getIngredients()) {
-            parts.add(describeIngredient(ingredient));
+        StorageNetworkApi ae2 = StorageNetworkSupport.ae2Api();
+        List<Ingredient> ingredients = recipe.getIngredients();
+        for (int slot = 0; slot < ingredients.size(); slot++) {
+            Ingredient ingredient = ingredients.get(slot);
+            boolean catalyst = ae2 != null && !ingredient.isEmpty() && ae2.isEquipmentIngredient(recipe, slot);
+            parts.add((catalyst ? "catalyst " : "") + describeIngredient(ingredient));
         }
         if (!parts.isEmpty()) sb.append("  <- ").append(String.join(" + ", parts));
         return sb.toString();
@@ -691,12 +697,17 @@ public final class ReadOnlyTools {
         ItemStack[] items = ingredient.getItems();
         if (items.length == 0) return "(empty)";
         ItemStack first = items[0];
-        String name = first.getCount() + "x " + itemId(first);
+        String name = first.getCount() + "x " + recipeItemKey(first);
         return items.length == 1 ? name : name + " (1 of " + items.length + ")";
     }
 
     private static String itemId(ItemStack stack) {
         return String.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem()));
+    }
+
+    private static String recipeItemKey(ItemStack stack) {
+        String components = BlockInspector.componentsKey(stack);
+        return components == null ? itemId(stack) : itemId(stack) + "#" + components;
     }
 
     private static Item resolveItem(String id) {

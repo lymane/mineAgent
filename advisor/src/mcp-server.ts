@@ -308,7 +308,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "storage_network_patterns",
     description:
-      "Read encoded ME patterns with provider coordinates/targets (action=\"list\") or recursively analyze missing crafting & processing patterns into PatternGapPlan v1 (action=\"analyze_gaps\") inside DataEnvelope (worldId, sessionId, dataRevision). Never mutates or encodes patterns. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Read encoded ME patterns with provider coordinates/targets (action=\"list\") or recursively analyze missing crafting & processing patterns into PatternGapPlan v1 (action=\"analyze_gaps\") inside DataEnvelope (worldId, sessionId, dataRevision). Check unresolvedRecipes, patternsIncompleteReason, and inventoryIncompleteReason before relying on the plan. Base material inNetwork is null for incomplete inventory. Never mutates or encodes patterns. Fails with NOT_SINGLEPLAYER, SESSION_EXPIRED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
@@ -352,7 +352,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "bom_calculate",
     description:
-      "Calculate recursive read-only bill of materials (steps, batch surplus, non-consumed catalysts, probabilistic byproducts, leaf materials, pendingConfirmation, recipeSelections with usedPreferred/fallbackReason, samplingWindow, inventoryCoverage, and uncertainty) bound to worldId, sessionId, and dataRevision. Shares inventory selection/deduplication with storage_get_inventory (supports inventoryScope=\"regions\" with regionIds and optional includePlayer=true into one shared stock pool across all branches). When inventory is unreadable or useVisibleInventory is false, inventory and netDeficit remain null; partial coverage yields provisional trial deficits; unresolved recipes report exact itemKey, recipeId, and verificationSteps. Fails with INVALID_ARGUMENT, SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight world/reload change; re-call pack_get_profile and re-verify recipes with recipe_lookup), NOT_FOUND, CONFLICT, NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Calculate recursive read-only bill of materials (steps, batch surplus, non-consumed catalysts, probabilistic byproducts, leaf materials, pendingConfirmation, recipeSelections with usedPreferred/fallbackReason, samplingWindow, inventoryCoverage, and uncertainty) bound to worldId, sessionId, and dataRevision. Shares inventory selection/deduplication with storage_get_inventory (supports inventoryScope=\"regions\" with regionIds and optional includePlayer=true into one shared stock pool across all branches). When inventory is unreadable or useVisibleInventory is false, inventory and netDeficit remain null; truncated or interrupted ME reads retain observed inventory with null netDeficit. Other partial coverage can yield provisional trial deficits. Unresolved recipes report itemKey, recipeId when known, and verificationSteps. Fails with INVALID_ARGUMENT, SESSION_EXPIRED (stale sessionId/dataRevision or mid-flight world/reload change; re-call pack_get_profile and re-verify recipes with recipe_lookup), NOT_FOUND, CONFLICT, NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       required: ["targetItemId", "quantity"],
@@ -983,6 +983,36 @@ export interface CreateMcpServerOptions {
   enableCommandTools?: boolean;
 }
 
+const PATTERN_OUTPUTTER_TOOL = {
+  name: "pattern_outputter",
+  description: "Find an ME Pattern Outputter, preview a production chain from live recipes, confirm the exact preview after the player approves it, check progress, or stop a batch. Use the dimension, coordinates and instanceId shown in the preview when confirming. Reuse the previewId to check a repeated confirmation.",
+  annotations: { readOnlyHint: false },
+  inputSchema: {
+    type: "object",
+    required: ["action"],
+    properties: {
+      action: { enum: ["list", "status", "preview", "confirm", "stop"], type: "string" },
+      sessionId: { type: "string" },
+      dataRevision: { type: "integer" },
+      dimension: { type: "string" },
+      x: { type: "integer" },
+      y: { type: "integer" },
+      z: { type: "integer" },
+      radiusXZ: { type: "integer" },
+      instanceId: { type: "string" },
+      previewId: { type: "string" },
+      batchId: { type: "string" },
+      networkId: { type: "string" },
+      targetItemId: { type: "string" },
+      targetComponentsKey: { type: "string" },
+      quantity: { type: "integer", minimum: 1 },
+      preferredRecipes: { type: "object", additionalProperties: { type: "string" } },
+      selectedRecipeIds: { type: "array", items: { type: "string" } },
+      includePreviouslyEmitted: { type: "boolean" },
+    },
+  },
+};
+
 export function createMcpServer(service: AdvisorService, options?: CreateMcpServerOptions): Server {
   const enableClientUiTools = options?.enableClientUiTools ?? false;
   const enableCommandTools = options?.enableCommandTools ?? false;
@@ -997,6 +1027,7 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
       ...baseTools,
       ...(enableClientUiTools ? UI_TOOL_DEFINITIONS : []),
       ...(enableCommandTools ? COMMAND_TOOL_DEFINITIONS : []),
+      ...(service.isToolAllowed("pattern_outputter") ? [PATTERN_OUTPUTTER_TOOL] : []),
     ],
   }));
 
@@ -1320,6 +1351,32 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
             })
           );
         }
+        case "pattern_outputter": {
+          const action = requiredNonEmptyString(args, "action");
+          if (action !== "list" && action !== "status" && action !== "preview" && action !== "confirm" && action !== "stop") {
+            throw new AdvisorError("INVALID_ARGUMENT", "Unknown pattern outputter action.");
+          }
+          return asJsonResult(await service.patternOutputter({
+            action,
+            sessionId: optionalString(args, "sessionId"),
+            dataRevision: optionalNonNegativeInt(args, "dataRevision"),
+            dimension: optionalNonEmptyString(args, "dimension"),
+            x: optionalInt(args, "x"),
+            y: optionalInt(args, "y"),
+            z: optionalInt(args, "z"),
+            radiusXZ: optionalPositiveInt(args, "radiusXZ"),
+            instanceId: optionalNonEmptyString(args, "instanceId"),
+            previewId: optionalNonEmptyString(args, "previewId"),
+            batchId: optionalNonEmptyString(args, "batchId"),
+            networkId: optionalNonEmptyString(args, "networkId"),
+            targetItemId: optionalNonEmptyString(args, "targetItemId"),
+            targetComponentsKey: optionalNonEmptyString(args, "targetComponentsKey"),
+            quantity: optionalPositiveInt(args, "quantity"),
+            preferredRecipes: optionalPreferredRecipes(args, "preferredRecipes"),
+            selectedRecipeIds: optionalStringArray(args, "selectedRecipeIds"),
+            includePreviouslyEmitted: optionalBoolean(args, "includePreviouslyEmitted"),
+          }));
+        }
         case "world_run_command": {
           return asJsonResult(
             await service.worldRunCommand({
@@ -1432,6 +1489,7 @@ if (isMain) {
   const service = new AdvisorService(source, undefined, {
     enableClientUiTools,
     enableCommandTools,
+    enablePatternOutputterTools: mode === "bridge",
   });
   const server = createMcpServer(service, {
     enableClientUiTools,

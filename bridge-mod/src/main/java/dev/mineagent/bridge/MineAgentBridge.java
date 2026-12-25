@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Static facade owning the loopback HTTP server and MCP endpoint. */
 public final class MineAgentBridge {
     public static final String MOD_ID = "mineagent";
-    public static final String VERSION = "0.2.0";
+    public static final String VERSION = "0.6.0";
     public static final Logger LOG = LoggerFactory.getLogger("mineagent");
 
     public static final ToolRegistry TOOLS = new ToolRegistry();
@@ -33,6 +33,7 @@ public final class MineAgentBridge {
         if (!toolsRegistered) {
             ReadOnlyTools.registerAll(TOOLS);
             CommandTools.registerAll(TOOLS);
+            dev.mineagent.bridge.pattern.PatternOutputterTools.registerAll(TOOLS);
             toolsRegistered = true;
         }
     }

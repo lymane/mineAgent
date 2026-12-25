@@ -4,6 +4,7 @@ import {
   CLIENT_UI_TOOL_NAMES,
   COMMAND_TOOL_NAMES,
   LOCAL_ARCHIVE_TOOL_NAMES,
+  PATTERN_OUTPUTTER_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
   type BlockInspectInput,
   type BlockInspectResult,
@@ -19,6 +20,7 @@ import {
   type InventoryCoverageSummary,
   type InventoryQueryInput,
   type InventoryQueryOptions,
+  type InventoryReadOptions,
   type InventorySnapshot,
   type ItemStack,
   type JeiBookmarkInput,
@@ -27,8 +29,13 @@ import {
   type MapImportFrontiersResult,
   type MapOverlayResult,
   type NetworkInventoryDetails,
+  type NetworkInventoryBridgeInput,
   type NetworkJobsBridgeResult,
   type PackProfile,
+  type PatternOutputterAction,
+  type PatternOutputterInput,
+  type PatternOutputterResult,
+  type PatternGapPlan,
   type PlayerContext,
   type QuestNode,
   type QuestPlanFilters,
@@ -65,8 +72,11 @@ import { AdvisorError } from "./errors.js";
 import {
   buildOmittedScopeReasons,
   deduplicateNetworkAndContainerSources,
+  isRecoverableReadError,
   mergeItemStacks,
+  networkInventoryIncompleteReasons,
   normalizeQueryOptionsForScope,
+  readAllNetworkInventoryPages,
   validateScopedInventoryOptions,
 } from "./inventory-scope.js";
 import { NetworkAliasStore } from "./networks.js";
@@ -108,6 +118,7 @@ export interface BomToolOutput {
 const TOOL_ALLOW_LIST = new Set<string>([...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
 const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
 const COMMAND_TOOL_ALLOW_LIST = new Set<string>(COMMAND_TOOL_NAMES);
+const PATTERN_OUTPUTTER_TOOL_ALLOW_LIST = new Set<string>(PATTERN_OUTPUTTER_TOOL_NAMES);
 
 const COMMAND_CONFIRMATION_TTL_MS = 120_000;
 const COMMAND_MAX_LENGTH = 1024;
@@ -274,9 +285,16 @@ function buildCommandImpactSummary(
 export interface AdvisorServiceOptions {
   enableClientUiTools?: boolean;
   enableCommandTools?: boolean;
+  enablePatternOutputterTools?: boolean;
   regionStore?: RegionStore;
   networkAliasStore?: NetworkAliasStore;
   workspaceDir?: string;
+}
+
+function parseAe2NetworkAnchor(networkId: string | undefined): StorageNetworkPos | undefined {
+  const match = /^ae2:(.+):(-?\d+),(-?\d+),(-?\d+)$/.exec(networkId ?? "");
+  if (!match) return undefined;
+  return { dimension: match[1]!, x: Number(match[2]), y: Number(match[3]), z: Number(match[4]) };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -371,7 +389,9 @@ function buildMissingScopeSummary(details: {
 
 function extractUnresolvedRecipes(
   bom: BomResult,
-  allRecipes: ReadonlyArray<RecipeRecord>
+  allRecipes: ReadonlyArray<RecipeRecord>,
+  lookupIssues: ReadonlyMap<string, string>,
+  queriedItemIds?: ReadonlySet<string>
 ): UnresolvedRecipeDetail[] {
   const details: UnresolvedRecipeDetail[] = [];
   const seen = new Set<string>();
@@ -436,6 +456,34 @@ function extractUnresolvedRecipes(
     }
   }
 
+  const rawKeys = new Set(bom.materials.filter((m) => m.reason === "raw_material").map((m) => m.itemKey));
+  const expandedKeys = new Set([...bom.steps.map((s) => s.outputKey), ...bom.materials
+    .filter((m) => m.reason !== "automated_stop")
+    .map((m) => m.itemKey)]);
+  for (const itemKey of expandedKeys) {
+    const itemId = itemKey.split("#", 1)[0]!;
+    const issue = lookupIssues.get(itemId) ?? (
+      rawKeys.has(itemKey) && queriedItemIds && !queriedItemIds.has(itemId)
+        ? "This ingredient was outside the recipe routes queried during expansion."
+        : undefined
+    );
+    if (!issue) continue;
+    details.push({
+      itemKey,
+      recipeId: null,
+      reason: "recipe_lookup_incomplete",
+      verificationSteps: [issue, `Check the production recipes for "${itemId}" in JEI.`],
+    });
+  }
+  for (const material of bom.materials.filter((m) => m.reason === "budget_limit")) {
+    if (details.some((detail) => detail.itemKey === material.itemKey)) continue;
+    details.push({
+      itemKey: material.itemKey,
+      recipeId: null,
+      reason: "recipe_lookup_incomplete",
+      verificationSteps: ["Recipe expansion reached its step limit. Check this item in JEI or analyze it separately."],
+    });
+  }
   return details;
 }
 
@@ -446,6 +494,7 @@ export class AdvisorService {
   private readonly networkAliasStore: NetworkAliasStore;
   private readonly enableClientUiTools: boolean;
   private readonly enableCommandTools: boolean;
+  private readonly enablePatternOutputterTools: boolean;
   private readonly pendingCommandConfirmations = new Map<string, PendingCommandConfirmation>();
 
   constructor(
@@ -463,6 +512,7 @@ export class AdvisorService {
       new NetworkAliasStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
     this.enableCommandTools = options?.enableCommandTools ?? false;
+    this.enablePatternOutputterTools = options?.enablePatternOutputterTools ?? false;
   }
 
   getRegionStore(): RegionStore {
@@ -484,13 +534,17 @@ export class AdvisorService {
     if (this.enableCommandTools) {
       names.push(...COMMAND_TOOL_NAMES);
     }
+    if (this.enablePatternOutputterTools) {
+      names.push(...PATTERN_OUTPUTTER_TOOL_NAMES);
+    }
     return names;
   }
 
   isToolAllowed(name: string): name is ExposedToolName {
     if (TOOL_ALLOW_LIST.has(name)) return true;
     if (this.enableClientUiTools && UI_TOOL_ALLOW_LIST.has(name)) return true;
-    return this.enableCommandTools && COMMAND_TOOL_ALLOW_LIST.has(name);
+    if (this.enableCommandTools && COMMAND_TOOL_ALLOW_LIST.has(name)) return true;
+    return this.enablePatternOutputterTools && PATTERN_OUTPUTTER_TOOL_ALLOW_LIST.has(name);
   }
 
   assertToolAllowed(name: string): asserts name is ExposedToolName {
@@ -641,6 +695,7 @@ export class AdvisorService {
     sessionId?: string;
     options?: InventoryQueryOptions;
     existingProfile?: DataEnvelope<PackProfile>;
+    drainNetworkPages?: boolean;
     verifyProfileContext?: string;
   }): Promise<{
     profile: DataEnvelope<PackProfile>;
@@ -656,7 +711,7 @@ export class AdvisorService {
       networkIds: params.options?.networkIds,
       includeNetworks: params.options?.includeNetworks,
     });
-    const normalizedOptions = normalizeQueryOptionsForScope(params.options ?? {});
+    const normalizedOptions: InventoryReadOptions = normalizeQueryOptionsForScope(params.options ?? {});
     if (validated.regionIds !== undefined) {
       normalizedOptions.regionIds = validated.regionIds;
     }
@@ -665,6 +720,7 @@ export class AdvisorService {
     let expectedRegionsRevision: number | undefined;
 
     if (validated.scope === "ae2_network" || validated.scope === "storage_network") {
+      if (params.drainNetworkPages) normalizedOptions.drainNetworkPages = true;
       const hasStorageCap =
         profile.data.capabilities.includes("storage.ae2") ||
         profile.data.capabilities.includes("storage.rs");
@@ -751,18 +807,7 @@ export class AdvisorService {
       ? await this.dataSource.getInventory(validated.scope, effectiveSessionId, normalizedOptions)
       : await this.dataSource.getInventory(validated.scope, effectiveSessionId);
 
-    if (params.existingProfile) {
-      this.assertEnvelopeMatches(
-        snapshot,
-        profile,
-        params.verifyProfileContext ?? "while reading scoped inventory"
-      );
-    } else {
-      await this.verifyActiveEnvelope(
-        snapshot,
-        params.verifyProfileContext ?? "before returning inventory snapshot"
-      );
-    }
+    this.assertEnvelopeMatches(snapshot, profile, params.verifyProfileContext ?? "while reading scoped inventory");
 
     // M11.2 / M11.3: When includeNetworks=true is combined with physical scopes (regions / nearby),
     // fetch AE2/RS network cached inventory and apply tiered Storage Bus deduplication.
@@ -772,14 +817,17 @@ export class AdvisorService {
       validated.scope !== "storage_network" &&
       typeof this.dataSource.readNetworkInventory === "function"
     ) {
-      const netEnv = await this.dataSource.readNetworkInventory({
+      const networkInput: NetworkInventoryBridgeInput = {
         sessionId: profile.sessionId,
         ...(normalizedOptions.networkIds ? { networkIds: normalizedOptions.networkIds } : {}),
         ...(normalizedOptions.itemId ? { itemId: normalizedOptions.itemId } : {}),
         ...(normalizedOptions.componentsKey ? { componentsKey: normalizedOptions.componentsKey } : {}),
         ...(normalizedOptions.query ? { query: normalizedOptions.query } : {}),
         ...(normalizedOptions.resolvedRegions ? { regions: normalizedOptions.resolvedRegions } : {}),
-      });
+      };
+      const netEnv = await readAllNetworkInventoryPages((page, limit) =>
+        this.dataSource.readNetworkInventory!({ ...networkInput, page, limit })
+      );
       this.assertEnvelopeMatches(
         netEnv,
         profile,
@@ -805,27 +853,25 @@ export class AdvisorService {
         validated.includePlayer === true ? playerItems : undefined
       );
 
-      const hasUnpoweredOrBooting = netData.networks.some(
-        (n) => n.energy?.powered === false || n.pathing?.booting === true
-      );
-      const networkIncomplete =
-        netData.coverage.partialNetworkVisibility ||
-        netData.coverage.truncated ||
-        hasUnpoweredOrBooting ||
-        dedup.overlapReport.hasPotentialControllerOverlap;
+      const networkIncompleteReasons = networkInventoryIncompleteReasons(netData);
 
       const existingReasons = buildOmittedScopeReasons(
         snapshot.data.omittedScopes,
         snapshot.data.omittedScopeReasons
       ).filter((r) => r.scope !== "ae2_network");
 
-      if (hasUnpoweredOrBooting || netData.coverage.partialNetworkVisibility) {
+      if (networkIncompleteReasons.length > 0) {
         existingReasons.push({
           scope: "ae2_network",
-          reason: hasUnpoweredOrBooting
-            ? "One or more combined storage networks are unpowered or currently booting."
-            : "Some storage network nodes reside in unloaded chunks (partialNetworkVisibility=true).",
+          reason: networkIncompleteReasons.join(" "),
         });
+      }
+      const physicalCoverage = details?.coverage;
+      const physicalIncomplete = !physicalCoverage?.completeWithinScope || physicalCoverage.truncated ||
+        details?.hasMoreBatches || details?.pagination.hasMorePages ||
+        (validated.includePlayer === true && playerItems === undefined);
+      if (details?.pagination.hasMorePages) {
+        existingReasons.push({ scope: snapshot.data.scope, reason: "Only the requested page of physical containers was read." });
       }
       if (dedup.overlapReport.hasPotentialControllerOverlap) {
         existingReasons.push({
@@ -854,10 +900,15 @@ export class AdvisorService {
         otherStacksSummary: netData.otherStacksSummary,
         omittedScopes: existingReasons.map((r) => r.scope),
         omittedScopeReasons: existingReasons,
-        complete: snapshot.data.complete && !networkIncomplete,
+        complete: !physicalIncomplete && networkIncompleteReasons.length === 0 &&
+          !dedup.overlapReport.hasPotentialControllerOverlap,
         network: networkDetails,
         overlapReport: dedup.overlapReport,
       };
+    }
+
+    if (!params.existingProfile) {
+      await this.verifyActiveEnvelope(snapshot, params.verifyProfileContext ?? "before returning inventory snapshot");
     }
 
     if (expectedRegionsRevision !== undefined) {
@@ -1014,6 +1065,85 @@ export class AdvisorService {
     };
   }
 
+  private async loadExpansionRecipes(
+    profile: DataEnvelope<PackProfile>,
+    options: Pick<BomToolInput, "targetItemId" | "targetComponentsKey" | "stopAtItems" | "preferredRecipes">,
+    allowPartialLookup = false
+  ): Promise<{ recipes: RecipeRecord[]; lookupIssues: Map<string, string>; queriedItemIds?: Set<string> }> {
+    const recipes = new Map<string, RecipeRecord>();
+    const lookupIssues = new Map<string, string>();
+    const query = async (itemId?: string): Promise<RecipeRecord[]> => {
+      const matches: RecipeRecord[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await this.dataSource.queryRecipes({
+          sessionId: profile.sessionId,
+          dataRevision: profile.dataRevision,
+          itemKey: itemId,
+          cursor,
+          limit: 200,
+        });
+        this.assertEnvelopeMatches(page, profile, "while reading recipes for expansion");
+        for (const recipe of page.data.items) recipes.set(recipe.recipeId, recipe);
+        matches.push(...page.data.items);
+        if (itemId && page.data.unparsedCount > page.data.items.filter((r) => r.incomplete).length) {
+          lookupIssues.set(itemId, "Some matching recipes could not be read or parsed.");
+        }
+        cursor = page.data.nextCursor ?? undefined;
+      } while (cursor);
+      return matches;
+    };
+
+    if (this.dataSource.kind === "mock") {
+      await query();
+      return { recipes: [...recipes.values()], lookupIssues };
+    }
+
+    const targetId = options.targetItemId.trim();
+    const targetKey = makeItemKey(targetId, options.targetComponentsKey);
+    const queue = [{ itemId: targetId, itemKey: targetKey }];
+    const queued = new Set([targetKey]);
+    const stopSet = new Set(options.stopAtItems);
+    const queried = new Map<string, RecipeRecord[]>();
+    const maxOnDemandItems = 25;
+
+    for (const { itemId, itemKey } of queue) {
+      let matches = queried.get(itemId);
+      if (!matches) {
+        if (queried.size >= maxOnDemandItems) {
+          lookupIssues.set(itemId, `Recipe lookup reached the ${maxOnDemandItems}-item limit.`);
+          continue;
+        }
+        try {
+          matches = await query(itemId);
+        } catch (error) {
+          if (!allowPartialLookup || !isRecoverableReadError(error)) throw error;
+          lookupIssues.set(itemId, `Recipe lookup failed (${error.code}).`);
+          matches = [];
+        }
+        queried.set(itemId, matches);
+      }
+
+      const candidates = matches.filter((recipe) => !recipe.incomplete && recipe.outputs.some((output) =>
+        makeItemKey(output.itemId, output.componentsKey) === itemKey && (output.chance ?? 1) >= 1 && output.amount > 0
+      ));
+      const preferredId = options.preferredRecipes?.[itemKey];
+      const selected = candidates.find((recipe) => recipe.recipeId === preferredId) ??
+        rankBomRecipes(candidates, itemKey).find((recipe) => classifyRecipeTier(recipe) <= 2);
+      if (!selected) continue;
+
+      for (const ingredient of selected.inputs) {
+        const childId = ingredient.itemId ?? ingredient.candidates[0];
+        if (!childId || ingredient.catalyst) continue;
+        const childKey = makeItemKey(childId, ingredient.componentsKey);
+        if (queued.has(childKey) || stopSet.has(childKey)) continue;
+        queued.add(childKey);
+        queue.push({ itemId: childId, itemKey: childKey });
+      }
+    }
+    return { recipes: [...recipes.values()], lookupIssues, queriedItemIds: new Set(queried.keys()) };
+  }
+
   async bomCalculate(input: BomToolInput): Promise<DataEnvelope<BomToolOutput>> {
     if (!isPlainObject(input)) {
       throw new AdvisorError("INVALID_ARGUMENT", "bom_calculate input must be a plain object.");
@@ -1090,108 +1220,10 @@ export class AdvisorService {
         ? { ...storedPreferred, ...oneShotPreferred }
         : undefined;
 
-    // Fetch all recipe pages bound to the same worldId, sessionId, and dataRevision.
-    const allRecipes = [];
-    const seenRecipeIds = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      const page = await this.dataSource.queryRecipes({
-        sessionId: profile.sessionId,
-        dataRevision: profile.dataRevision,
-        cursor,
-        limit: 200,
-      });
-      this.assertEnvelopeMatches(page, profile, "while querying recipes for BOM calculation");
-      for (const r of page.data.items) {
-        if (!seenRecipeIds.has(r.recipeId)) {
-          seenRecipeIds.add(r.recipeId);
-          allRecipes.push(r);
-        }
-      }
-      cursor = page.data.nextCursor ?? undefined;
-    } while (cursor);
-
-    // For live data sources that only query recipes on demand by itemKey (e.g. AIM),
-    // perform a bounded BFS fetch starting from targetItemId, seeding any uncached
-    // dependencies even if targetItemId was already cached in allRecipes.
-    const targetTrimmed = input.targetItemId.trim();
-    if (this.dataSource.kind !== "mock") {
-      const stopSet = new Set(input.stopAtItems ?? []);
-      const processedItems = new Set<string>();
-      const queuedItems = new Set<string>([targetTrimmed]);
-      const queue: string[] = [targetTrimmed];
-      const maxOnDemandItems = 25;
-      let queriedItemsCount = 0;
-
-      const enqueueRecipeInputs = (recipe: RecipeRecord): void => {
-        if (recipe.incomplete) return;
-        for (const ing of recipe.inputs) {
-          const childId = ing.itemId ?? ing.candidates[0];
-          if (childId && !processedItems.has(childId) && !queuedItems.has(childId) && !stopSet.has(childId)) {
-            queuedItems.add(childId);
-            queue.push(childId);
-          }
-        }
-      };
-
-      const selectBfsRecipe = (itemKey: string, recipes: ReadonlyArray<RecipeRecord>): RecipeRecord | undefined => {
-        const completeCandidates = recipes.filter(
-          (r) =>
-            !r.incomplete &&
-            r.outputs.some((o) => o.itemId === itemKey && (o.chance ?? 1) >= 1 && o.amount > 0)
-        );
-        if (completeCandidates.length === 0) return undefined;
-
-        const preferredId =
-          mergedPreferred?.[itemKey] ??
-          (itemKey === targetTrimmed && input.targetComponentsKey
-            ? mergedPreferred?.[makeItemKey(itemKey, input.targetComponentsKey)]
-            : undefined);
-        if (preferredId !== undefined) {
-          const preferredMatch = completeCandidates.find((r) => r.recipeId === preferredId);
-          if (preferredMatch) return preferredMatch;
-        }
-
-        const ranked = rankBomRecipes(completeCandidates, itemKey);
-        return ranked.find((r) => classifyRecipeTier(r) <= 2);
-      };
-
-      while (queue.length > 0) {
-        const nextItem = queue.shift()!;
-        if (processedItems.has(nextItem) || stopSet.has(nextItem)) continue;
-        processedItems.add(nextItem);
-
-        let recipesForItem = allRecipes.filter((r) =>
-          r.outputs.some((o) => o.itemId === nextItem && (o.chance ?? 1) >= 1 && o.amount > 0)
-        );
-
-        if (recipesForItem.length === 0) {
-          if (queriedItemsCount >= maxOnDemandItems) {
-            continue;
-          }
-          queriedItemsCount += 1;
-          const itemPage = await this.dataSource.queryRecipes({
-            sessionId: profile.sessionId,
-            dataRevision: profile.dataRevision,
-            itemKey: nextItem,
-            limit: 50,
-          });
-          this.assertEnvelopeMatches(itemPage, profile, "while querying on-demand recipes for BOM calculation");
-          for (const r of itemPage.data.items) {
-            if (!seenRecipeIds.has(r.recipeId)) {
-              seenRecipeIds.add(r.recipeId);
-              allRecipes.push(r);
-            }
-          }
-          recipesForItem = itemPage.data.items;
-        }
-
-        const selected = selectBfsRecipe(nextItem, recipesForItem);
-        if (selected) {
-          enqueueRecipeInputs(selected);
-        }
-      }
-    }
+    const { recipes: allRecipes, lookupIssues } = await this.loadExpansionRecipes(profile, {
+      ...input,
+      preferredRecipes: mergedPreferred,
+    });
 
     const useInventory = input.useVisibleInventory ?? true;
     let inventorySnapshot: InventorySnapshot | null = null;
@@ -1221,6 +1253,7 @@ export class AdvisorService {
         sessionId: profile.sessionId,
         options: scopedOptions,
         existingProfile: profile,
+        drainNetworkPages: true,
         verifyProfileContext: "while reading inventory for BOM calculation",
       });
       inventorySnapshot = resolved.snapshot.data;
@@ -1240,29 +1273,24 @@ export class AdvisorService {
         const unverifiedSources = "unverifiedSources" in cov ? cov.unverifiedSources : 0;
         const unverifiedSourceDetails =
           "unverifiedSourceDetails" in cov ? cov.unverifiedSourceDetails : undefined;
-        const truncated = Boolean(cov.truncated || details.hasMoreBatches);
+        const truncated = Boolean(cov.truncated || details.hasMoreBatches ||
+          (inventorySnapshot.network && details.pagination.hasMorePages));
         const playerItems = details.playerItems;
         const playerInventoryReadable = Boolean(
           validatedScopeOptions.includePlayer === true && playerItems !== undefined
         );
 
+        const hasControllerOverlap = Boolean(inventorySnapshot.overlapReport?.hasPotentialControllerOverlap);
+        const networkReasons = inventorySnapshot.network
+          ? networkInventoryIncompleteReasons(inventorySnapshot.network)
+          : [];
         const isTotalUnreadable =
           !playerInventoryReadable &&
           details.sources.length === 0 &&
-          ((cov.loadedChunks === 0 && cov.unloadedChunks > 0) ||
-            cov.skippedCandidates > 0 ||
-            unverifiedSources > 0);
+          !(inventorySnapshot.network && (inventorySnapshot.network.items.length > 0 || networkReasons.length === 0)) &&
+          ((cov.loadedChunks === 0 && cov.unloadedChunks > 0) || cov.skippedCandidates > 0 || unverifiedSources > 0);
 
-        const hasControllerOverlap = Boolean(inventorySnapshot.overlapReport?.hasPotentialControllerOverlap);
-        const networkPartial = Boolean(
-          inventorySnapshot.network &&
-            (inventorySnapshot.network.coverage.partialNetworkVisibility ||
-              inventorySnapshot.network.coverage.truncated ||
-              inventorySnapshot.network.networks.some(
-                (n) => n.energy?.powered === false || n.pathing?.booting === true
-              ))
-        );
-
+        const playerMissing = validatedScopeOptions.includePlayer === true && !playerInventoryReadable;
         const isPartial =
           !isTotalUnreadable &&
           (cov.unloadedChunks > 0 ||
@@ -1270,7 +1298,8 @@ export class AdvisorService {
             unverifiedSources > 0 ||
             truncated ||
             hasControllerOverlap ||
-            networkPartial);
+            networkReasons.length > 0 ||
+            playerMissing);
 
         const baseMissingSummary = buildMissingScopeSummary({
           unloadedChunks: cov.unloadedChunks,
@@ -1285,7 +1314,8 @@ export class AdvisorService {
           ? inventorySnapshot.overlapReport!.potentialOverlaps.map((p) => p.message).join(" ")
           : undefined;
         const missingScopeSummary =
-          [baseMissingSummary, overlapNote].filter(Boolean).join(" ") || undefined;
+          [baseMissingSummary, overlapNote, ...networkReasons, playerMissing ? "Player inventory could not be read." : undefined]
+            .filter(Boolean).join(" ") || undefined;
 
         const snapItems = inventorySnapshot.items;
         const alreadyMergedPlayer = Boolean(inventorySnapshot.network);
@@ -1337,13 +1367,7 @@ export class AdvisorService {
         };
         bomInventory = mergeItemStacks(inventorySnapshot.items);
         const netCov = inventorySnapshot?.network?.coverage;
-        const netPartial = Boolean(
-          netCov?.partialNetworkVisibility ||
-            netCov?.truncated ||
-            inventorySnapshot?.network?.networks.some(
-              (n) => n.energy?.powered === false || n.pathing?.booting === true
-            )
-        );
+        const netPartial = Boolean(inventorySnapshot.network && !inventorySnapshot.complete);
         inventoryCoverage = {
           status: netPartial ? "partial" : "complete",
           completeWithinScope: !netPartial,
@@ -1354,8 +1378,8 @@ export class AdvisorService {
           omittedScopeReasons,
           ...(netPartial
             ? {
-                missingScopeSummary:
-                  "Storage network visibility is partial (unloaded chunks, booting, or unpowered).",
+                missingScopeSummary: omittedScopeReasons.find((reason) => reason.scope === "ae2_network")?.reason ??
+                  "Some requested inventory could not be read.",
               }
             : {}),
         };
@@ -1386,6 +1410,11 @@ export class AdvisorService {
       stopAtItems: input.stopAtItems,
       maxSteps: input.maxSteps,
     });
+    const networkCoverage = inventorySnapshot?.network?.coverage;
+    const networkCountsIncomplete = Boolean(networkCoverage?.truncated || networkCoverage?.pageReadIncomplete);
+    if (networkCountsIncomplete) {
+      for (const material of bom.materials) material.netDeficit = null;
+    }
 
     if (
       input.respectNetworkPatterns === true &&
@@ -1423,7 +1452,7 @@ export class AdvisorService {
       }
     }
 
-    const unresolvedRecipes = extractUnresolvedRecipes(bom, allRecipes);
+    const unresolvedRecipes = extractUnresolvedRecipes(bom, allRecipes, lookupIssues);
     let uncertainty: BomUncertainty;
     if (inventoryCoverage.status === "unreadable") {
       uncertainty = {
@@ -1441,8 +1470,8 @@ export class AdvisorService {
         isProvisional: true,
         message:
           unresolvedRecipes.length > 0
-            ? `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}); ${unresolvedRecipes.length} recipe(s) also require verification.`
-            : `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}).`,
+            ? `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}). ${unresolvedRecipes.length} recipe(s) also require verification.${networkCountsIncomplete ? " Net deficits are unknown." : ""}`
+            : `Provisional trial calculation using observed partial inventory (${inventoryCoverage.missingScopeSummary ?? "partial coverage"}).${networkCountsIncomplete ? " Net deficits are unknown." : ""}`,
         unresolvedRecipes,
       };
     } else if (unresolvedRecipes.length > 0) {
@@ -2351,62 +2380,54 @@ export class AdvisorService {
     // Read all existing patterns on the target network
     const allPatterns = [];
     const seenDupes = [];
+    const anchor = input.reviewRoutes ? parseAe2NetworkAnchor(input.networkId) : undefined;
     let pPage = 0;
+    let patternsIncompleteReason: string | undefined;
     let firstPatEnv: Awaited<ReturnType<NonNullable<GameDataSource["readNetworkPatterns"]>>> | null = null;
-    while (pPage < 20) {
+    const maxPatternPages = input.reviewRoutes ? 100 : 20;
+    while (pPage < maxPatternPages) {
       const patEnv = await this.dataSource.readNetworkPatterns({
         sessionId: profile.sessionId,
         ...(networkIds ? { networkIds } : {}),
+        ...anchor,
         page: pPage,
         limit: 200,
       });
       this.assertEnvelopeMatches(patEnv, profile, "while reading network patterns for gap analysis");
       if (!firstPatEnv) firstPatEnv = patEnv;
+      if (patEnv.data.coverage.partialNetworkVisibility) {
+        patternsIncompleteReason = "Some pattern providers may be in unloaded chunks.";
+      }
       allPatterns.push(...patEnv.data.patterns);
       if (pPage === 0) seenDupes.push(...patEnv.data.duplicatePatterns);
       if (!patEnv.data.pagination.hasMorePages) break;
       pPage += 1;
     }
+    if (pPage === maxPatternPages) {
+      patternsIncompleteReason = [patternsIncompleteReason, `Pattern lookup reached the ${maxPatternPages}-page limit.`].filter(Boolean).join(" ");
+    }
 
-    // Fetch recipes
-    const allRecipes: RecipeRecord[] = [];
-    const seenRecipeIds = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      const page = await this.dataSource.queryRecipes({
-        sessionId: profile.sessionId,
-        dataRevision: profile.dataRevision,
-        cursor,
-        limit: 200,
-      });
-      this.assertEnvelopeMatches(page, profile, "while querying recipes for pattern gap analysis");
-      for (const r of page.data.items) {
-        if (!seenRecipeIds.has(r.recipeId)) {
-          seenRecipeIds.add(r.recipeId);
-          allRecipes.push(r);
-        }
-      }
-      cursor = page.data.nextCursor ?? undefined;
-    } while (cursor);
+    const { recipes: allRecipes, lookupIssues, queriedItemIds } = await this.loadExpansionRecipes(profile, {
+      ...input,
+      targetItemId: input.targetItemId,
+    }, true);
 
-    // Optional ME inventory snapshot for baseMaterials.inNetwork
     let networkInventory: ItemStack[] | null = null;
+    let inventoryIncompleteReason: string | undefined;
     if (typeof this.dataSource.readNetworkInventory === "function") {
       try {
-        const invEnv = await this.dataSource.readNetworkInventory({
-          sessionId: profile.sessionId,
-          ...(networkIds ? { networkIds } : {}),
-          limit: 200,
-        });
+        const invEnv = await readAllNetworkInventoryPages((page, limit) =>
+          this.dataSource.readNetworkInventory!({ sessionId: profile.sessionId, networkIds, page, limit })
+        );
         this.assertEnvelopeMatches(invEnv, profile, "while reading network inventory for pattern gap analysis");
         networkInventory = invEnv.data.items;
-      } catch (err) {
-        if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
-          networkInventory = null;
-        } else {
-          throw err;
-        }
+        inventoryIncompleteReason = networkInventoryIncompleteReasons(invEnv.data).join(" ") || undefined;
+      } catch (error) {
+        if (!isRecoverableReadError(error)) throw error;
+        inventoryIncompleteReason = `Storage network inventory could not be read (${error.code}).`;
       }
+    } else {
+      inventoryIncompleteReason = "Storage network inventory is unavailable.";
     }
 
     const resolvedNetId =
@@ -2426,9 +2447,12 @@ export class AdvisorService {
       duplicatePatterns: seenDupes,
       networkInventory,
       verifyExistingChain: input.verifyExistingChain,
+      reviewRoutes: input.reviewRoutes,
       preferredRecipes: input.preferredRecipes,
       stopAtItems: input.stopAtItems,
-      extractUnresolved: extractUnresolvedRecipes,
+      inventoryIncompleteReason,
+      patternsIncompleteReason,
+      extractUnresolved: (bom, recipes) => extractUnresolvedRecipes(bom, recipes, lookupIssues, queriedItemIds),
     });
 
     await this.verifyActiveEnvelope(profile, "before returning PatternGapPlan");
@@ -2698,5 +2722,137 @@ export class AdvisorService {
     }
 
     return result;
+  }
+
+  async patternOutputter(
+    input: PatternOutputterInput
+  ): Promise<DataEnvelope<PatternOutputterResult>> {
+    if (!this.enablePatternOutputterTools) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Tool "pattern_outputter" is disabled (enablePatternOutputterTools=false).'
+      );
+    }
+    if (typeof this.dataSource.patternOutputter !== "function") {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'The active data source does not support "storage.pattern_outputter".',
+        { requiredCapability: "storage.pattern_outputter" }
+      );
+    }
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "pattern_outputter input must be a plain object.");
+    }
+    const validActions = new Set<PatternOutputterAction>(["list", "status", "preview", "confirm", "stop"]);
+    if (!validActions.has(input.action)) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'action must be one of "list", "status", "preview", "confirm", or "stop".'
+      );
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.action !== "list") {
+      if (
+        typeof input.x !== "number" ||
+        !Number.isInteger(input.x) ||
+        typeof input.y !== "number" ||
+        !Number.isInteger(input.y) ||
+        typeof input.z !== "number" ||
+        !Number.isInteger(input.z)
+      ) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `Integer x, y, and z coordinates are required for action="${input.action}".`
+        );
+      }
+    }
+    if (input.action === "preview") {
+      if (typeof input.networkId !== "string" || input.networkId.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", 'networkId is required for action="preview".');
+      }
+      if (typeof input.targetItemId !== "string" || !input.targetItemId.trim()) {
+        throw new AdvisorError("INVALID_ARGUMENT", 'targetItemId is required for action="preview".');
+      }
+    }
+    if (input.action === "confirm") {
+      if (typeof input.previewId !== "string" || input.previewId.trim().length === 0) {
+        throw new AdvisorError("INVALID_ARGUMENT", 'previewId is required for action="confirm".');
+      }
+    }
+    if ((input.action === "confirm" || input.action === "stop") && !input.instanceId?.trim()) {
+      throw new AdvisorError("INVALID_ARGUMENT", "instanceId is required to confirm or stop a batch.");
+    }
+    if (input.action === "stop" && !input.batchId?.trim()) {
+      throw new AdvisorError("INVALID_ARGUMENT", "batchId is required to stop a batch.");
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (!profile.data.world.isSingleplayer || profile.data.world.openToLan) {
+      throw new AdvisorError(
+        "NOT_SINGLEPLAYER",
+        "ME Pattern Outputter is disabled outside private singleplayer worlds."
+      );
+    }
+    if (!profile.data.capabilities.includes("storage.pattern_outputter")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'The active data source does not expose "storage.pattern_outputter".',
+        { requiredCapability: "storage.pattern_outputter" }
+      );
+    }
+    if (input.dataRevision !== undefined && input.dataRevision !== profile.dataRevision) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        `Recipe revision ${input.dataRevision} is stale; current revision is ${profile.dataRevision}.`,
+        {
+          activeWorldId: profile.worldId,
+          activeSessionId: profile.sessionId,
+          currentDataRevision: profile.dataRevision,
+        }
+      );
+    }
+
+    let gapPlan: PatternGapPlan | undefined;
+    if (input.action === "preview") {
+      const analysis = await this.storageNetworkPatterns({
+        action: "analyze_gaps",
+        sessionId: profile.sessionId,
+        dataRevision: profile.dataRevision,
+        networkId: input.networkId,
+        targetItemId: input.targetItemId,
+        targetComponentsKey: input.targetComponentsKey,
+        quantity: input.quantity,
+        preferredRecipes: validatePreferredRecipes(input.preferredRecipes),
+        reviewRoutes: true,
+      });
+      gapPlan = analysis.data.gapPlan;
+      if (!gapPlan || gapPlan.patternsIncompleteReason) {
+        throw new AdvisorError("CONFLICT", gapPlan?.patternsIncompleteReason ?? "Pattern analysis is unavailable.");
+      }
+    }
+    const result = await this.dataSource.patternOutputter({
+      action: input.action,
+      sessionId: profile.sessionId,
+      dataRevision: profile.dataRevision,
+      ...(input.dimension !== undefined ? { dimension: input.dimension } : {}),
+      ...(input.x !== undefined ? { x: input.x } : {}),
+      ...(input.y !== undefined ? { y: input.y } : {}),
+      ...(input.z !== undefined ? { z: input.z } : {}),
+      ...(input.networkId !== undefined ? { networkId: input.networkId } : {}),
+      ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+      ...(input.previewId !== undefined ? { previewId: input.previewId } : {}),
+      ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+      ...(input.radiusXZ !== undefined ? { radiusXZ: input.radiusXZ } : {}),
+      ...(gapPlan ? { candidates: gapPlan.missingPatterns } : {}),
+      ...(input.selectedRecipeIds !== undefined ? { selectedRecipeIds: input.selectedRecipeIds } : {}),
+      ...(input.includePreviouslyEmitted !== undefined
+        ? { includePreviouslyEmitted: input.includePreviouslyEmitted }
+        : {}),
+    });
+    this.assertEnvelopeMatches(result, profile, `during pattern_outputter(${input.action})`);
+    const verified = await this.verifyActiveEnvelope(result, `during pattern_outputter(${input.action})`);
+    return gapPlan ? { ...verified, data: { ...verified.data, gapPlan } } : verified;
   }
 }

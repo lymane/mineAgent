@@ -16,6 +16,7 @@ import type {
 function isCraftingProcess(process: string): boolean {
   const lower = process.toLowerCase();
   return (
+    lower === "minecraft:crafting" ||
     lower === "minecraft:crafting_shaped" ||
     lower === "minecraft:crafting_shapeless" ||
     lower === "minecraft:crafting_special"
@@ -32,7 +33,10 @@ export function analyzePatternGaps(params: {
   existingPatterns: NetworkPatternEntry[];
   duplicatePatterns: NetworkDuplicatePattern[];
   networkInventory: ItemStack[] | null;
+  inventoryIncompleteReason?: string;
+  patternsIncompleteReason?: string;
   verifyExistingChain?: boolean;
+  reviewRoutes?: boolean;
   preferredRecipes?: Record<string, string>;
   stopAtItems?: string[];
   extractUnresolved: (
@@ -59,7 +63,7 @@ export function analyzePatternGaps(params: {
   const coveredKeys = [...patternsByOutput.keys()];
   const effectiveStopAt = verifyExistingChain
     ? (params.stopAtItems ?? [])
-    : [...new Set([...(params.stopAtItems ?? []), ...coveredKeys])];
+    : [...new Set([...(params.stopAtItems ?? []), ...coveredKeys.filter((key) => !params.preferredRecipes?.[key])])];
 
   // Expand BOM with inventory=null so all needed intermediate recipes are visited regardless of current stock
   const bom = calculateBom({
@@ -104,16 +108,56 @@ export function analyzePatternGaps(params: {
     return true;
   };
 
-  // bom.steps is in top-down expansion order; reverse for bottom-up topological coding order
-  const bottomUpSteps = [...bom.steps].reverse();
+  const stepsByOutput = new Map(bom.steps.map((step) => [step.outputKey, step]));
+  const visited = new Set<string>();
+  const bottomUpSteps: typeof bom.steps = [];
+  const visit = (step: (typeof bom.steps)[number]) => {
+    if (visited.has(step.outputKey)) return;
+    visited.add(step.outputKey);
+    for (const ingredient of recipeById.get(step.recipeId)?.inputs ?? []) {
+      const id = ingredient.itemId ?? ingredient.candidates[0];
+      if (!id || ingredient.catalyst) continue;
+      const dependency = stepsByOutput.get(makeItemKey(id, ingredient.componentsKey));
+      if (dependency) visit(dependency);
+    }
+    bottomUpSteps.push(step);
+  };
+  bom.steps.forEach(visit);
+  const routeChoices: NonNullable<PatternGapPlan["routeChoices"]> = [];
+  const deferredItems = new Set<string>();
+  const usedPreferences = new Set(bom.recipeSelections.filter((selection) => selection.usedPreferred).map((selection) => selection.itemKey));
+  const existingProcesses = new Set(params.existingPatterns.flatMap((pattern) =>
+    pattern.targets.filter((target) => target.targetLoaded).map((target) => target.targetBlockId)
+  ));
+  const machineFor = (recipe: RecipeRecord) => recipe.machine ?? ({
+    "minecraft:smelting": "minecraft:furnace",
+    "minecraft:blasting": "minecraft:blast_furnace",
+    "ae2:inscriber": "ae2:inscriber",
+  } as Record<string, string>)[recipe.process];
   let order = 1;
   for (const step of bottomUpSteps) {
-    if (inspectCandidateKey(step.outputKey)) {
-      continue;
-    }
+    const covered = inspectCandidateKey(step.outputKey);
+    if (covered && !usedPreferences.has(step.outputKey)) continue;
     if (seenMissingRecipe.has(step.recipeId)) continue;
     const recipe = recipeById.get(step.recipeId);
     if (!recipe || recipe.incomplete) continue;
+    if (params.reviewRoutes && !usedPreferences.has(step.outputKey)) {
+      const options = params.recipes.filter((option) => !option.incomplete && option.outputs.some((output) =>
+        makeItemKey(output.itemId, output.componentsKey) === step.outputKey && (output.chance ?? 1) >= 1
+      ));
+      if (options.length > 1) {
+        const recommended = options.find((option) => existingProcesses.has(machineFor(option))) ?? recipe;
+        routeChoices.push({
+          itemKey: step.outputKey,
+          recommendedRecipeId: recommended.recipeId,
+          options: options.map((option) => ({
+            recipeId: option.recipeId, process: option.process, inputs: option.inputs,
+            outputs: option.outputs, machine: machineFor(option),
+          })),
+        });
+        deferredItems.add(step.outputKey);
+      }
+    }
     seenMissingRecipe.add(step.recipeId);
 
     const inputs = recipe.inputs
@@ -141,6 +185,21 @@ export function analyzePatternGaps(params: {
     });
   }
 
+  const neededRecipes = new Set<string>();
+  const neededItems = new Set<string>();
+  const collectNeeded = (itemKey: string) => {
+    if (neededItems.has(itemKey) || deferredItems.has(itemKey)) return;
+    neededItems.add(itemKey);
+    const step = stepsByOutput.get(itemKey);
+    if (!step) return;
+    neededRecipes.add(step.recipeId);
+    for (const ingredient of recipeById.get(step.recipeId)?.inputs ?? []) {
+      const id = ingredient.itemId ?? ingredient.candidates[0];
+      if (id && !ingredient.catalyst) collectNeeded(makeItemKey(id, ingredient.componentsKey));
+    }
+  };
+  if (deferredItems.size) collectNeeded(makeItemKey(params.targetItemId, params.targetComponentsKey));
+
   // Also check any stopAtItems / target stopped directly at covered pattern boundary
   for (const mat of bom.materials) {
     if (mat.reason === "automated_stop") {
@@ -156,15 +215,19 @@ export function analyzePatternGaps(params: {
     }
   }
 
+  const unresolvedRecipes = params.extractUnresolved(bom, params.recipes);
+  const unresolvedKeys = new Set(unresolvedRecipes.map((recipe) => recipe.itemKey));
   const baseMaterials: PatternGapBaseMaterial[] = bom.materials
-    .filter((m) => m.reason !== "unparsed_recipe" && m.reason !== "cycle_external")
+    .filter((m) => m.reason !== "unparsed_recipe" && m.reason !== "cycle_external" &&
+      m.reason !== "budget_limit" && !unresolvedKeys.has(m.itemKey))
     .map((m) => ({
       itemKey: m.itemKey,
       required: m.grossRequired,
-      inNetwork: params.networkInventory ? (netInvMap.get(m.itemKey) ?? 0) : null,
+      inNetwork: params.networkInventory && !params.inventoryIncompleteReason ? (netInvMap.get(m.itemKey) ?? 0) : null,
+      ...(params.inventoryIncompleteReason && netInvMap.has(m.itemKey)
+        ? { observedInNetwork: netInvMap.get(m.itemKey)! }
+        : {}),
     }));
-
-  const unresolvedRecipes = params.extractUnresolved(bom, params.recipes);
 
   return {
     schemaVersion: 1,
@@ -176,9 +239,14 @@ export function analyzePatternGaps(params: {
       quantity: params.quantity,
     },
     coveredByExistingPatterns,
-    missingPatterns,
+    missingPatterns: deferredItems.size
+      ? missingPatterns.filter((entry) => neededRecipes.has(entry.recipeId)).map((entry, index) => ({ ...entry, order: index + 1 }))
+      : missingPatterns,
+    ...(routeChoices.length ? { routeChoices } : {}),
     unresolvedRecipes,
     baseMaterials,
     duplicatePatterns: params.duplicatePatterns,
+    ...(params.inventoryIncompleteReason ? { inventoryIncompleteReason: params.inventoryIncompleteReason } : {}),
+    ...(params.patternsIncompleteReason ? { patternsIncompleteReason: params.patternsIncompleteReason } : {}),
   };
 }

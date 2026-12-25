@@ -14,7 +14,7 @@ import type {
   GameDataSource,
   HighlightInput,
   HighlightResult,
-  InventoryQueryOptions,
+  InventoryReadOptions,
   InventorySnapshot,
   ItemStack,
   JeiBookmarkInput,
@@ -48,6 +48,8 @@ import type {
   RegionInspectRegionMeta,
   RegionInventoryDetails,
   RegionScanResult,
+  PatternOutputterBridgeInput,
+  PatternOutputterResult,
   RunCommandBridgeInput,
   RunCommandResult,
   ScanRegionInput,
@@ -57,7 +59,12 @@ import type {
   WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
-import { mergeItemStacks, normalizeInventoryScope } from "./inventory-scope.js";
+import {
+  mergeItemStacks,
+  networkInventoryIncompleteReasons,
+  normalizeInventoryScope,
+  readAllNetworkInventoryPages,
+} from "./inventory-scope.js";
 import { computeWorkspaceId } from "./workspace.js";
 
 /** Strict read-only allow-list of upstream AIM/bridge MCP tool names. */
@@ -116,6 +123,9 @@ export const AIM_CLIENT_UI_TOOLS = new Set<string>([
 
 /** Optional singleplayer-only command execution tool names. */
 export const AIM_COMMAND_TOOLS = new Set<string>(["mc_run_command"]);
+
+/** Optional singleplayer-only ME Pattern Outputter tool names. */
+export const AIM_PATTERN_OUTPUTTER_TOOLS = new Set<string>(["mc_pattern_outputter"]);
 
 export type BridgeMode = "auto" | "bridge" | "aim";
 
@@ -505,20 +515,23 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
     }
     if (!inProducedBy) continue;
     if (trimmed === "(none)") continue;
+    if (trimmed.startsWith("note:")) continue;
 
     // Example:
     // allthemods:universal_press  -> 1x kubejs:universal_press  <- 1x megacells:sky_steel_ingot + ...
     // extendedae:slicing/universal_press  -> 1x kubejs:universal_press
-    const lineMatch = /^(\S+)\s+->\s+(\d+)x\s+(\S+)(?:\s+<-\s+(.+))?$/.exec(trimmed);
-    if (!lineMatch || !lineMatch[1] || !lineMatch[2] || !lineMatch[3]) {
+    const lineMatch = /^(\S+)(?:\s+\[([^\]]+)\])?\s+->\s+(\d+)x\s+(\S+)(?:\s+<-\s+(.+))?$/.exec(trimmed);
+    if (!lineMatch || !lineMatch[1] || !lineMatch[3] || !lineMatch[4]) {
       unparsedCount += 1;
       continue;
     }
 
     const recipeId = lineMatch[1];
-    const outAmount = Number.parseInt(lineMatch[2], 10);
-    const outItemId = lineMatch[3];
-    const rawInputs = lineMatch[4];
+    const process = lineMatch[2] ?? inferProcessFromRecipeId(recipeId);
+    const outAmount = Number.parseInt(lineMatch[3], 10);
+    const [outItemId, outComponentsKey] = lineMatch[4].split("#", 2) as [string, string?];
+    const outputs = [{ itemId: outItemId, amount: outAmount, ...(outComponentsKey ? { componentsKey: outComponentsKey } : {}) }];
+    const rawInputs = lineMatch[5];
 
     const isModpackOverride =
       recipeId.startsWith("kubejs:") ||
@@ -532,9 +545,9 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
       unparsedCount += 1;
       recipes.push({
         recipeId,
-        process: inferProcessFromRecipeId(recipeId),
+        process,
         inputs: [],
-        outputs: [{ itemId: outItemId, amount: outAmount }],
+        outputs,
         source,
         sourceNotes: "Upstream AIM could not inspect inputs for this modded recipe type.",
         incomplete: true,
@@ -544,38 +557,49 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
 
     const mergedInputs = new Map<string, RecipeIngredient>();
     let hasTagAlternatives = false;
+    let incomplete = false;
 
     for (const part of rawInputs.split(/\s+\+\s+/)) {
       const token = part.trim();
       if (!token || token === "(empty)") continue;
-      const inMatch = /^(\d+)x\s+(\S+)(?:\s+\(1 of (\d+)\))?$/.exec(token);
-      if (!inMatch || !inMatch[1] || !inMatch[2]) continue;
+      const catalyst = token.startsWith("catalyst ");
+      const inMatch = /^(\d+)x\s+(\S+)(?:\s+\(1 of (\d+)\))?$/.exec(catalyst ? token.slice(9) : token);
+      if (!inMatch || !inMatch[1] || !inMatch[2]) {
+        incomplete = true;
+        continue;
+      }
       const qty = Number.parseInt(inMatch[1], 10);
-      const itemId = inMatch[2];
+      const [itemId, componentsKey] = inMatch[2].split("#", 2) as [string, string?];
+      const inputKey = (catalyst ? "catalyst " : "") + inMatch[2];
       const altCount = inMatch[3] ? Number.parseInt(inMatch[3], 10) : 1;
       if (altCount > 1) hasTagAlternatives = true;
 
-      const existing = mergedInputs.get(itemId);
+      const existing = mergedInputs.get(inputKey);
       if (existing) {
         existing.amount += qty;
       } else {
-        mergedInputs.set(itemId, {
+        mergedInputs.set(inputKey, {
           itemId,
           candidates: [itemId],
           amount: qty,
+          ...(componentsKey ? { componentsKey } : {}),
+          ...(catalyst ? { catalyst } : {}),
         });
       }
     }
 
+    if (incomplete) unparsedCount += 1;
     recipes.push({
       recipeId,
-      process: inferProcessFromRecipeId(recipeId),
+      process,
       inputs: [...mergedInputs.values()],
-      outputs: [{ itemId: outItemId, amount: outAmount }],
+      outputs,
       source,
-      ...(hasTagAlternatives
-        ? { sourceNotes: "Some ingredients have multiple tag candidates; AIM reports the primary representative item." }
-        : {}),
+      ...(incomplete
+        ? { incomplete, sourceNotes: "One or more recipe ingredients could not be parsed." }
+        : hasTagAlternatives
+          ? { sourceNotes: "Some ingredients have multiple tag candidates; AIM reports the primary representative item." }
+          : {}),
     });
   }
 
@@ -866,7 +890,7 @@ export class AimMcpDataSource implements GameDataSource {
   private cachedKnowledge: { sessionId: string; payload: AimKnowledgePayload; toolNames: Set<string> } | null = null;
   private cachedSnbtMeta: { instancePath: string; meta: Map<string, ParsedSnbtQuestMeta> } | null = null;
   private recipeCacheKey = "";
-  private recipeCache = new Map<string, RecipeRecord[]>();
+  private recipeCache = new Map<string, ReturnType<typeof parseAimRecipeText>>();
   private displayNameToItemId = new Map<string, string>();
 
   constructor(options: AimMcpOptions = {}) {
@@ -1079,6 +1103,7 @@ export class AimMcpDataSource implements GameDataSource {
       if (
         msg.includes("session expired") ||
         msg.includes("world session changed") ||
+        msg.includes("data revision mismatch") ||
         msg.includes("stale session")
       ) {
         throw new AdvisorError("SESSION_EXPIRED", err.message);
@@ -1117,6 +1142,24 @@ export class AimMcpDataSource implements GameDataSource {
       throw new AdvisorError(
         "CAPABILITY_UNAVAILABLE",
         `Upstream tool "${toolName}" is not in the command allow-list.`
+      );
+    }
+    try {
+      return await this.callAllowedUpstreamTool(endpoint, toolName, args);
+    } catch (err) {
+      return this.mapClientOrCommandError(err);
+    }
+  }
+
+  private async callPatternOutputterTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
+    if (!AIM_PATTERN_OUTPUTTER_TOOLS.has(toolName)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Upstream tool "${toolName}" is not in the pattern outputter allow-list.`
       );
     }
     try {
@@ -1423,6 +1466,9 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_network_jobs")) {
       capabilities.push("storage.crafting_jobs");
     }
+    if (live.source === "native_bridge" && toolNames.has("mc_pattern_outputter") && !live.status.openToLan) {
+      capabilities.push("storage.pattern_outputter");
+    }
     const commandExecutionActive =
       toolNames.has("mc_run_command") &&
       live.status.bridge?.allowCommands === true &&
@@ -1645,7 +1691,7 @@ export class AimMcpDataSource implements GameDataSource {
   async getInventory(
     scope?: string,
     sessionId?: string,
-    options?: InventoryQueryOptions
+    options?: InventoryReadOptions
   ): Promise<DataEnvelope<InventorySnapshot>> {
     const requestedScope = normalizeInventoryScope(scope, "scope") ?? "player_inventory";
     const live = await this.getLiveContext(sessionId);
@@ -1667,7 +1713,7 @@ export class AimMcpDataSource implements GameDataSource {
         );
       }
 
-      const netEnvelope = await this.readNetworkInventory({
+      const networkInput: NetworkInventoryBridgeInput = {
         sessionId: live.sessionId,
         ...(options?.networkIds ? { networkIds: options.networkIds } : {}),
         ...(options?.itemId ? { itemId: options.itemId } : {}),
@@ -1675,7 +1721,10 @@ export class AimMcpDataSource implements GameDataSource {
         ...(options?.query ? { query: options.query } : {}),
         ...(options?.page !== undefined ? { page: options.page } : {}),
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-      });
+      };
+      const netEnvelope = options?.drainNetworkPages
+        ? await readAllNetworkInventoryPages((page, limit) => this.readNetworkInventory({ ...networkInput, page, limit }))
+        : await this.readNetworkInventory(networkInput);
       const net = netEnvelope.data;
       const player = live.status.players?.[0];
       let playerItems: ItemStack[] | undefined;
@@ -1691,14 +1740,7 @@ export class AimMcpDataSource implements GameDataSource {
         });
       }
 
-      const hasUnpoweredOrBooting = net.networks.some(
-        (n) => n.energy?.powered === false || n.pathing?.booting === true
-      );
-      const incompleteNetwork =
-        net.coverage.partialNetworkVisibility ||
-        net.coverage.truncated ||
-        hasUnpoweredOrBooting ||
-        net.networks.length === 0;
+      const networkIncompleteReasons = networkInventoryIncompleteReasons(net);
 
       const omittedScopeReasons: OmittedScopeReason[] = [
         { scope: "containers", reason: "Physical world containers outside AE2/RS storage network are not scanned in ae2_network scope." },
@@ -1707,13 +1749,8 @@ export class AimMcpDataSource implements GameDataSource {
       if (!options?.includePlayer) {
         omittedScopeReasons.push({ scope: "player_inventory", reason: "Player inventory was not requested (includePlayer=false)." });
       }
-      if (net.coverage.partialNetworkVisibility || hasUnpoweredOrBooting) {
-        omittedScopeReasons.push({
-          scope: "ae2_network",
-          reason: hasUnpoweredOrBooting
-            ? "One or more discovered storage networks are unpowered or currently booting."
-            : "Some storage network nodes reside in unloaded chunks (partialNetworkVisibility=true).",
-        });
+      if (networkIncompleteReasons.length > 0) {
+        omittedScopeReasons.push({ scope: "ae2_network", reason: networkIncompleteReasons.join(" ") });
       }
 
       const combinedItems = mergeItemStacks(net.items, playerItems);
@@ -1742,7 +1779,7 @@ export class AimMcpDataSource implements GameDataSource {
           otherStacksSummary: net.otherStacksSummary,
           omittedScopes: omittedScopeReasons.map((r) => r.scope),
           omittedScopeReasons,
-          complete: !incompleteNetwork && (!options?.includePlayer || toolNames.has("mc_inventory")),
+          complete: networkIncompleteReasons.length === 0 && (!options?.includePlayer || toolNames.has("mc_inventory")),
           network: networkDetails,
         },
       };
@@ -1775,7 +1812,7 @@ export class AimMcpDataSource implements GameDataSource {
         ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
         ...(options?.page !== undefined ? { page: options.page } : {}),
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-      });
+      }, options?.includeNetworks === true);
 
       const scan = scanEnvelope.data;
       const player = live.status.players?.[0];
@@ -2052,12 +2089,12 @@ export class AimMcpDataSource implements GameDataSource {
 
       const pageStart = Math.min(displayPage * displayLimit, allStorage.length);
       const pageEnd = Math.min(pageStart + displayLimit, allStorage.length);
-      const displaySources = drainAll ? allStorage.slice(pageStart, pageEnd) : allStorage;
+      const displaySources = drainAll && !options?.includeNetworks ? allStorage.slice(pageStart, pageEnd) : allStorage;
       const totalSources = drainAll
         ? allStorage.length
         : (firstPayload?.pagination?.totalSources ?? allStorage.length);
       const hasMorePages = drainAll
-        ? pageEnd < allStorage.length
+        ? !options?.includeNetworks && pageEnd < allStorage.length
         : Boolean(firstPayload?.pagination?.hasMorePages);
 
       return {
@@ -2173,7 +2210,7 @@ export class AimMcpDataSource implements GameDataSource {
       // Return recipes cached in the current (worldId, sessionId, dataRevision).
       const cachedAll: RecipeRecord[] = [];
       const seen = new Set<string>();
-      for (const list of this.recipeCache.values()) {
+      for (const { recipes: list } of this.recipeCache.values()) {
         for (const r of list) {
           if (!seen.has(r.recipeId)) {
             seen.add(r.recipeId);
@@ -2222,9 +2259,8 @@ export class AimMcpDataSource implements GameDataSource {
       resolvedItemId = mapped;
     }
 
-    let recipes = this.recipeCache.get(resolvedItemId);
-    let unparsedCount = 0;
-    if (!recipes) {
+    let cached = this.recipeCache.get(resolvedItemId);
+    if (!cached) {
       const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
       if (!toolNames.has("mc_recipe")) {
         throw new AdvisorError(
@@ -2235,16 +2271,13 @@ export class AimMcpDataSource implements GameDataSource {
       const text = await this.callReadOnlyTool(live.endpoint, "mc_recipe", {
         item: resolvedItemId,
         usage: false,
-        limit: Math.max(limit, 50),
+        limit: 200,
       });
-      const parsed = parseAimRecipeText(text);
-      recipes = parsed.recipes;
-      unparsedCount = parsed.unparsedCount;
-      this.recipeCache.set(resolvedItemId, recipes);
-    } else {
-      unparsedCount = recipes.filter((r) => r.incomplete).length;
+      cached = parseAimRecipeText(text);
+      this.recipeCache.set(resolvedItemId, cached);
     }
 
+    const { recipes, unparsedCount } = cached;
     const page = recipes.slice(offset, offset + limit);
     const nextCursor = offset + limit < recipes.length ? String(offset + limit) : null;
     return {
@@ -2257,7 +2290,8 @@ export class AimMcpDataSource implements GameDataSource {
         items: page,
         nextCursor,
         coverage: "partial_modded",
-        unparsedCount,
+        unparsedCount: page.filter((r) => r.incomplete).length +
+          (offset === 0 ? unparsedCount - recipes.filter((r) => r.incomplete).length : 0),
       },
     };
   }
@@ -2545,7 +2579,8 @@ export class AimMcpDataSource implements GameDataSource {
   private async scanRegionInternal(
     live: Awaited<ReturnType<AimMcpDataSource["getLiveContext"]>>,
     toolNames: Set<string>,
-    input: ScanRegionInput
+    input: ScanRegionInput,
+    includeAllSources = false
   ): Promise<DataEnvelope<RegionScanResult>> {
     if (!toolNames.has("mc_scan_region")) {
       throw new AdvisorError(
@@ -2830,7 +2865,7 @@ export class AimMcpDataSource implements GameDataSource {
 
     const srcStart = Math.min(displayPage * displayLimit, allStorage.length);
     const srcEnd = Math.min(srcStart + displayLimit, allStorage.length);
-    const displaySources = drainAll ? allStorage.slice(srcStart, srcEnd) : allStorage;
+    const displaySources = drainAll && !includeAllSources ? allStorage.slice(srcStart, srcEnd) : allStorage;
     const totalSources = drainAll
       ? allStorage.length
       : (firstPayload?.pagination?.totalSources ?? allStorage.length);
@@ -2838,7 +2873,7 @@ export class AimMcpDataSource implements GameDataSource {
     const hasMorePages = drainAll
       ? input.mode === "devices"
         ? devEnd < allDevices.length
-        : srcEnd < allStorage.length
+        : !includeAllSources && srcEnd < allStorage.length
       : Boolean(firstPayload?.pagination?.hasMorePages);
 
     const ordinaryBlocksNote =
@@ -3022,7 +3057,9 @@ export class AimMcpDataSource implements GameDataSource {
     }
 
     const after = await this.getLiveContext(live.sessionId);
-    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId ||
+        after.dataRevision !== live.dataRevision ||
+        (parsed.dataRevision !== undefined && parsed.dataRevision !== live.dataRevision)) {
       throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network inventory read.");
     }
 
@@ -3187,6 +3224,70 @@ export class AimMcpDataSource implements GameDataSource {
     const after = await this.getLiveContext(live.sessionId);
     if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
       throw new AdvisorError("SESSION_EXPIRED", "World or session changed during command execution.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async patternOutputter(
+    input: PatternOutputterBridgeInput
+  ): Promise<DataEnvelope<PatternOutputterResult>> {
+    const live = await this.getLiveContext(input.sessionId, input.dataRevision);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (live.source !== "native_bridge" || !toolNames.has("mc_pattern_outputter")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_pattern_outputter". Install MineAgent Bridge v0.6+ with AE2 loaded.'
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const args: Record<string, unknown> = {
+      action: input.action, worldSessionId: live.sessionId, dataRevision: live.dataRevision,
+    };
+    if (player?.name) args.player = player.name;
+    if (input.dimension !== undefined) args.dimension = input.dimension;
+    if (input.x !== undefined) args.x = input.x;
+    if (input.y !== undefined) args.y = input.y;
+    if (input.z !== undefined) args.z = input.z;
+    if (input.networkId !== undefined) args.networkId = input.networkId;
+    if (input.instanceId !== undefined) args.instanceId = input.instanceId;
+    if (input.previewId !== undefined) args.previewId = input.previewId;
+    if (input.batchId !== undefined) args.batchId = input.batchId;
+    if (input.radiusXZ !== undefined) args.radiusXZ = input.radiusXZ;
+    if (input.candidates !== undefined) args.candidates = input.candidates;
+    if (input.selectedRecipeIds !== undefined) args.selectedRecipeIds = input.selectedRecipeIds;
+    if (input.includePreviouslyEmitted !== undefined) {
+      args.includePreviouslyEmitted = input.includePreviouslyEmitted;
+    }
+
+    const rawText = await this.callPatternOutputterTool(live.endpoint, "mc_pattern_outputter", args);
+    let parsed: PatternOutputterResult;
+    try {
+      parsed = JSON.parse(rawText) as PatternOutputterResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_pattern_outputter response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "mc_pattern_outputter returned non-object JSON payload"
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "World or session changed during pattern outputter call.");
     }
 
     return {

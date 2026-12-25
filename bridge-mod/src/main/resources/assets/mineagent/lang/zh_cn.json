@@ -1,0 +1,14 @@
+{
+  "block.mineagent.pattern_outputter": "ME 样板输出器",
+  "gui.mineagent.pattern_outputter.input": "空白样板",
+  "gui.mineagent.pattern_outputter.stop": "停止",
+  "gui.mineagent.pattern_outputter.status.0": "空闲",
+  "gui.mineagent.pattern_outputter.status.1": "正在制作 %s/%s",
+  "gui.mineagent.pattern_outputter.status.2": "等待空白样板 %s/%s",
+  "gui.mineagent.pattern_outputter.status.3": "输出已满 %s/%s",
+  "gui.mineagent.pattern_outputter.status.4": "ME 网络暂不可用 %s/%s",
+  "gui.mineagent.pattern_outputter.status.5": "需要在私人单机存档中运行 %s/%s",
+  "gui.mineagent.pattern_outputter.status.6": "需要重新预览 %s/%s",
+  "gui.mineagent.pattern_outputter.status.7": "完成 %s/%s",
+  "gui.mineagent.pattern_outputter.status.8": "已停止 %s/%s"
+}

@@ -7,6 +7,7 @@ import { AdvisorService } from "../src/advisor-service.js";
 import { AimMcpDataSource } from "../src/aim-mcp-data-source.js";
 import { MockDataSource } from "../src/mock-data-source.js";
 import { analyzePatternGaps } from "../src/pattern-gaps.js";
+import { AdvisorError } from "../src/errors.js";
 import type { RecipeRecord } from "../src/contracts.js";
 
 function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -15,6 +16,42 @@ function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 }
 
 describe("M12 Pattern Gap Analysis (PatternGapPlan v1) & Crafting CPU Diagnostics", () => {
+  it("orders shared ingredients before every consumer and recalculates a chosen alternative route", () => {
+    const recipe = (name: string, output: string, ...inputs: string[]): RecipeRecord => ({
+      recipeId: "test:" + name,
+      process: "minecraft:crafting",
+      inputs: inputs.map((id) => ({ itemId: "test:" + id, candidates: ["test:" + id], amount: 1 })),
+      outputs: [{ itemId: "test:" + output, amount: 1 }],
+      source: "runtime:RecipeManager",
+    });
+    const request = {
+      networkId: "ae2:minecraft:overworld:0,64,0",
+      networkKind: "ae2" as const,
+      targetItemId: "test:final",
+      quantity: 8,
+      recipes: [
+        recipe("final", "final", "first", "second"),
+        recipe("first", "first", "shared"),
+        recipe("second", "second", "shared"),
+        recipe("shared", "shared", "ore"),
+        recipe("shared_from_dust", "shared", "dust"),
+        recipe("dust", "dust", "sand"),
+      ],
+      existingPatterns: [],
+      duplicatePatterns: [],
+      networkInventory: [],
+      reviewRoutes: true,
+      extractUnresolved: () => [],
+    };
+    const unresolved = analyzePatternGaps(request);
+    assert.deepEqual(unresolved.routeChoices?.map((route) => route.itemKey), ["test:shared"]);
+    assert.ok(!unresolved.missingPatterns.some((entry) => entry.outputs[0]?.itemId === "test:shared"));
+    const plan = analyzePatternGaps({ ...request, preferredRecipes: { "test:shared": "test:shared_from_dust" } });
+    assert.deepEqual(plan.missingPatterns.map((entry) => entry.recipeId), [
+      "test:dust", "test:shared_from_dust", "test:first", "test:second", "test:final",
+    ]);
+    assert.equal(plan.baseMaterials.find((item) => item.itemKey === "test:sand")?.required, 16);
+  });
   it("lists ME patterns and builds topological PatternGapPlan v1 distinguishing crafting vs processing & unresolved recipes", () => {
     const recipes: RecipeRecord[] = [
       {
@@ -177,7 +214,7 @@ describe("M12 Pattern Gap Analysis (PatternGapPlan v1) & Crafting CPU Diagnostic
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             id?: number;
             method?: string;
-            params?: { name?: string };
+            params?: { name?: string; arguments?: { item?: string } };
           };
           if (body.method === "initialize") {
             return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: {} }), {
@@ -199,6 +236,7 @@ describe("M12 Pattern Gap Analysis (PatternGapPlan v1) & Crafting CPU Diagnostic
                     { name: "mc_knowledge" },
                     { name: "mc_recipe" },
                     { name: "mc_network_list" },
+                    { name: "mc_network_inventory" },
                     { name: "mc_network_patterns" },
                     { name: "mc_network_jobs" },
                   ],
@@ -208,6 +246,25 @@ describe("M12 Pattern Gap Analysis (PatternGapPlan v1) & Crafting CPU Diagnostic
             );
           }
           const name = body.params?.name;
+          if (name === "mc_recipe" || name === "mc_network_patterns" || name === "mc_network_inventory") {
+            const item = body.params?.arguments?.item;
+            const recipeLines: Record<string, string[]> = {
+              "ae2:cell_component_64k": [
+                "ae2:cells/64k -> 1x ae2:cell_component_64k <- 3x ae2:cell_component_16k + 1x ae2:engineering_processor + 1x minecraft:quartz + 1x pack:unreadable_component",
+              ],
+              "ae2:cell_component_16k": ["ae2:cells/16k -> 1x ae2:cell_component_16k <- 1x minecraft:redstone"],
+              "ae2:engineering_processor": ["ae2:inscriber/engineering -> 1x ae2:engineering_processor"],
+              "pack:unreadable_component": ["unreadable recipe line"],
+            };
+            const lines = recipeLines[item ?? ""] ?? [];
+            const mock = new MockDataSource("default");
+            const text = name === "mc_recipe"
+              ? ["== produced by (" + lines.length + ") ==", ...lines].join("\n")
+              : name === "mc_network_patterns"
+                ? JSON.stringify({ ...(await mock.readNetworkPatterns({})).data, patterns: [], dataRevision: 1 })
+                : JSON.stringify({ ...(await mock.readNetworkInventory({ networkIds: ["ae2:minecraft:overworld:112,66,-20"] })).data, dataRevision: 1 });
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } }));
+          }
           if (name === "mc_status") {
             return new Response(
               JSON.stringify({
@@ -333,9 +390,81 @@ describe("M12 Pattern Gap Analysis (PatternGapPlan v1) & Crafting CPU Diagnostic
 
         const jobs = await service.storageNetworkJobs({});
         assert.equal(jobs.data.cpus[0]!.cantStoreItems, true);
+
+        const input = { action: "analyze_gaps", targetItemId: "ae2:cell_component_64k" } as const;
+        const cold = (await service.storageNetworkPatterns(input)).data.gapPlan;
+        assert.deepEqual(cold?.missingPatterns.map((p) => [p.recipeId, p.patternKind]), [
+          ["ae2:cells/16k", "crafting"],
+          ["ae2:cells/64k", "crafting"],
+        ]);
+        assert.equal(cold?.unresolvedRecipes[0]?.recipeId, "ae2:inscriber/engineering");
+        assert.ok(cold?.unresolvedRecipes.some((u) => u.itemKey === "pack:unreadable_component" && u.reason === "recipe_lookup_incomplete"));
+        assert.equal(cold?.baseMaterials.some((m) => m.itemKey === "pack:unreadable_component"), false);
+        assert.equal(cold?.baseMaterials.find((m) => m.itemKey === "minecraft:quartz")?.inNetwork, 0);
+
+        const warmSource = new AimMcpDataSource({ url: "http://127.0.0.1:38121/mcp", instancePath: instanceDir, fetchFn: fakeFetch, bridgeMode: "bridge" });
+        const warmService = new AdvisorService(warmSource, undefined, { workspaceDir });
+        await warmService.recipeLookup({ itemKey: input.targetItemId, limit: 1 });
+        await warmService.recipeLookup({ itemKey: "pack:unreadable_component", limit: 1 });
+        const warm = (await warmService.storageNetworkPatterns(input)).data.gapPlan;
+        assert.deepEqual(warm, cold);
       } finally {
         rmSync(instanceDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  it("reports later-page bottom materials and preserves unknown counts when inventory is incomplete", async () => {
+    await withTempDir(async (workspaceDir) => {
+      const source = new MockDataSource("default");
+      const read = source.readNetworkInventory.bind(source);
+      const firstPage = Array.from({ length: 200 }, (_, index) => ({ itemId: "pack:filler_" + index, count: 500 - index }));
+      let state: "complete" | "truncated" | "timeout" = "complete";
+      source.readNetworkInventory = async (input) => {
+        const page = input.page ?? 0;
+        if (page === 1 && state === "timeout") throw new AdvisorError("TIMEOUT", "Test timeout");
+        const result = await read(input);
+        result.data.items = page === 0 ? firstPage : [{ itemId: "minecraft:iron_ingot", count: 160 }];
+        result.data.pagination = { page, pageSize: 200, totalItems: 201, hasMorePages: page === 0 };
+        result.data.coverage.truncated = state === "truncated";
+        return result;
+      };
+
+      const service = new AdvisorService(source, undefined, { workspaceDir });
+      const input = {
+        action: "analyze_gaps", targetItemId: "pack:iron_plate",
+        networkId: "ae2:minecraft:overworld:112,66,-20",
+      } as const;
+      const complete = (await service.storageNetworkPatterns(input)).data.gapPlan;
+      assert.equal(complete?.baseMaterials.find((m) => m.itemKey === "minecraft:iron_ingot")?.inNetwork, 160);
+      assert.equal(complete?.inventoryIncompleteReason, undefined);
+
+      for (const [mode, expected, observed] of [["truncated", /5000/, 160], ["timeout", /page 2.*TIMEOUT/, undefined]] as const) {
+        state = mode;
+        const partial = (await service.storageNetworkPatterns(input)).data.gapPlan;
+        const material = partial?.baseMaterials.find((m) => m.itemKey === "minecraft:iron_ingot");
+        assert.equal(material?.inNetwork, null);
+        assert.equal(material?.observedInNetwork, observed);
+        assert.match(partial?.inventoryIncompleteReason ?? "", expected);
+      }
+    });
+  });
+
+  it("flags a pattern list that still has pages after the gap analysis limit", async () => {
+    await withTempDir(async (workspaceDir) => {
+      const source = new MockDataSource("default");
+      const read = source.readNetworkPatterns.bind(source);
+      const pages: number[] = [];
+      source.readNetworkPatterns = async (input) => {
+        pages.push(input.page ?? 0);
+        const result = await read(input);
+        result.data.pagination.hasMorePages = true;
+        return result;
+      };
+      const service = new AdvisorService(source, undefined, { workspaceDir });
+      const result = await service.storageNetworkPatterns({ action: "analyze_gaps", targetItemId: "pack:iron_gear" });
+      assert.deepEqual(pages, Array.from({ length: 20 }, (_, index) => index));
+      assert.match(result.data.gapPlan?.patternsIncompleteReason ?? "", /20-page limit/);
     });
   });
 });

@@ -1,10 +1,12 @@
 import {
   KNOWN_INVENTORY_SCOPES,
+  type DataEnvelope,
   type InventoryQueryOptions,
   type ItemStack,
   type KnownInventoryScope,
   type NearbyContainerSource,
   type NetworkDeduplicatedSource,
+  type NetworkInventoryBridgeResult,
   type NetworkOverlapReport,
   type NetworkPotentialOverlap,
   type OmittedScopeReason,
@@ -288,6 +290,104 @@ export function buildOmittedScopeReasons(
       DEFAULT_OMITTED_SCOPE_REASONS[scope] ??
       `Scope "${scope}" is excluded from this inventory snapshot.`,
   }));
+}
+
+export function networkInventoryIncompleteReasons(
+  inventory: Pick<NetworkInventoryBridgeResult, "coverage" | "networks">
+): string[] {
+  const { coverage, networks } = inventory;
+  const reasons: string[] = [];
+  if (coverage.pageReadIncomplete) reasons.push(coverage.pageReadIncomplete);
+  if (coverage.truncated) reasons.push(
+    `Storage network inventory exceeded the snapshot cap of ${coverage.snapshotCap} entries.`
+  );
+  if (coverage.partialNetworkVisibility) reasons.push("Some storage network nodes are in unloaded chunks.");
+  if (networks.length === 0) reasons.push("No storage network was found.");
+  if (networks.some((n) => n.energy?.powered === false || n.pathing?.booting === true)) {
+    reasons.push("One or more storage networks are unpowered or booting.");
+  }
+  return reasons;
+}
+
+export function isRecoverableReadError(error: unknown): error is AdvisorError {
+  return error instanceof AdvisorError && (
+    error.code === "TIMEOUT" || error.code === "BRIDGE_OFFLINE" || error.code === "CAPABILITY_UNAVAILABLE"
+  );
+}
+
+export async function readAllNetworkInventoryPages(
+  readPage: (page: number, limit: number) => Promise<DataEnvelope<NetworkInventoryBridgeResult>>
+): Promise<DataEnvelope<NetworkInventoryBridgeResult>> {
+  const first = await readPage(0, 200);
+  const initial = first.data;
+  const items = [...initial.items];
+  const stackKey = (item: ItemStack) => JSON.stringify([item.itemId, item.componentsKey ?? ""]);
+  const seen = new Set(items.map(stackKey));
+  const networkKey = (data: NetworkInventoryBridgeResult) =>
+    JSON.stringify(data.networks.map((network) => network.networkId).sort());
+  const initialNetworks = networkKey(initial);
+  const coverage = { ...initial.coverage };
+  let pagination = initial.pagination;
+
+  for (let page = 1; pagination.hasMorePages; page += 1) {
+    if (page * initial.pagination.pageSize >= coverage.snapshotCap || initial.pagination.pageSize <= 0) {
+      coverage.pageReadIncomplete = "Storage network inventory pagination exceeded the snapshot limit.";
+      break;
+    }
+
+    let next: DataEnvelope<NetworkInventoryBridgeResult>;
+    try {
+      next = await readPage(page, initial.pagination.pageSize);
+    } catch (error) {
+      if (!isRecoverableReadError(error)) throw error;
+      coverage.pageReadIncomplete = `Storage network inventory page ${page + 1} could not be read (${error.code}).`;
+      break;
+    }
+
+    if (next.worldId !== first.worldId || next.sessionId !== first.sessionId || next.dataRevision !== first.dataRevision) {
+      throw new AdvisorError("SESSION_EXPIRED", "World, session, or recipe revision changed while paging storage network inventory.");
+    }
+
+    const data = next.data;
+    coverage.partialNetworkVisibility ||= data.coverage.partialNetworkVisibility;
+    coverage.truncated ||= data.coverage.truncated;
+    coverage.unloadedChunks = Math.max(coverage.unloadedChunks, data.coverage.unloadedChunks);
+    const changed = data.pagination.page !== page || data.pagination.pageSize !== initial.pagination.pageSize ||
+      data.pagination.totalItems !== initial.pagination.totalItems || networkKey(data) !== initialNetworks;
+    if (changed) {
+      coverage.pageReadIncomplete = "Storage network inventory or its pagination changed while reading pages.";
+      break;
+    }
+    if (data.networks.some((n) => n.energy?.powered === false || n.pathing?.booting === true)) {
+      coverage.pageReadIncomplete ??= "A storage network was unpowered or booting during pagination.";
+    }
+
+    for (const item of data.items) {
+      const key = stackKey(item);
+      if (seen.has(key)) {
+        coverage.pageReadIncomplete ??= "Storage network item order changed while reading pages.";
+      } else {
+        seen.add(key);
+        items.push(item);
+      }
+    }
+    pagination = data.pagination;
+  }
+
+  if (!pagination.hasMorePages && items.length !== pagination.totalItems) {
+    coverage.pageReadIncomplete ??= "Storage network inventory returned fewer item types than reported.";
+  }
+
+  return {
+    ...first,
+    data: {
+      ...initial,
+      items,
+      coverage,
+      // Bridge returns fluids and other stacks in full on each item page.
+      pagination: { ...initial.pagination, hasMorePages: pagination.hasMorePages },
+    },
+  };
 }
 
 /**

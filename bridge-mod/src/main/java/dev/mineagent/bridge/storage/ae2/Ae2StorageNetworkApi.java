@@ -76,7 +76,7 @@ import java.util.regex.Pattern;
  * AE2 read-only implementation of {@link StorageNetworkApi} (M10 discovery + M11 inventory snapshot).
  * Never force-loads chunks or invokes any AE2 write/crafting-submission APIs.
  */
-public final class Ae2StorageNetworkApi implements StorageNetworkApi {
+public final class Ae2StorageNetworkApi implements StorageNetworkApi, dev.mineagent.bridge.pattern.PatternPlan.Backend {
     private static final int DEFAULT_NEARBY_RADIUS_XZ = 64;
     private static final int MAX_NEARBY_RADIUS_XZ = 128;
     private static final int MAX_SNAPSHOT_ENTRIES = 5000;
@@ -133,6 +133,36 @@ public final class Ae2StorageNetworkApi implements StorageNetworkApi {
     @Override
     public boolean available() {
         return ModList.get().isLoaded("ae2");
+    }
+
+    @Override
+    public boolean isEquipmentIngredient(net.minecraft.world.item.crafting.Recipe<?> recipe, int slot) {
+        return recipe instanceof appeng.recipes.handlers.InscriberRecipe inscriber
+                && inscriber.getProcessType() == appeng.recipes.handlers.InscriberProcessType.INSCRIBE
+                && (slot == 0 || slot == 2);
+    }
+
+    @Override
+    public dev.mineagent.bridge.pattern.PatternPlan plan(
+            ServerPlayer player,
+            dev.mineagent.bridge.pattern.PatternOutputterEntity machine,
+            JsonObject request
+    ) {
+        return Ae2PatternBackend.INSTANCE.plan(player, machine, request);
+    }
+
+    @Override
+    public dev.mineagent.bridge.pattern.PatternPlan.Check check(
+            ServerPlayer player,
+            String networkId,
+            dev.mineagent.bridge.pattern.PatternPlan.Step step
+    ) {
+        return Ae2PatternBackend.INSTANCE.check(player, networkId, step);
+    }
+
+    @Override
+    public boolean samePattern(net.minecraft.world.item.ItemStack first, net.minecraft.world.item.ItemStack second, Level level) {
+        return Ae2PatternBackend.INSTANCE.samePattern(first, second, level);
     }
 
     @Override
@@ -1154,6 +1184,12 @@ public final class Ae2StorageNetworkApi implements StorageNetworkApi {
     }
 
     private record NetworkEntryResult(JsonObject json, boolean partialVisibility) {}
+
+    static String currentNetworkId(IGrid grid) {
+        NodeLocation pivot = resolveNodeLocation(grid.getPivot());
+        if (pivot == null) return null;
+        return "ae2:" + pivot.dimension() + ":" + pivot.pos().getX() + "," + pivot.pos().getY() + "," + pivot.pos().getZ();
+    }
 
     private static NetworkEntryResult describeGrid(IGrid grid, DiscoveredGrid meta) {
         NodeLocation pivotLoc = resolveNodeLocation(grid.getPivot());

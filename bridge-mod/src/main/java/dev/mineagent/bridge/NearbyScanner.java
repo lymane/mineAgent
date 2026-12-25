@@ -621,7 +621,8 @@ public final class NearbyScanner {
         if (PROXY_ID_PATTERN.matcher(safeId).find() || totalSlots > PROXY_SLOT_THRESHOLD) {
             return "proxy_controller";
         }
-        if (be instanceof AbstractFurnaceBlockEntity
+        if (be instanceof dev.mineagent.bridge.pattern.PatternOutputterEntity
+                || be instanceof AbstractFurnaceBlockEntity
                 || be instanceof HopperBlockEntity
                 || be instanceof DispenserBlockEntity
                 || be instanceof DropperBlockEntity
@@ -647,6 +648,7 @@ public final class NearbyScanner {
 
     static String classifyKind(String blockId, BlockEntity be) {
         String safeId = blockId == null ? "" : blockId;
+        if (be instanceof dev.mineagent.bridge.pattern.PatternOutputterEntity) return "pattern_outputter";
         if (be instanceof ChestBlockEntity) return "chest";
         if (be instanceof BarrelBlockEntity) return "barrel";
         if (be instanceof ShulkerBoxBlockEntity) return "shulker_box";
