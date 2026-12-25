@@ -23,6 +23,7 @@ import net.minecraft.world.item.crafting.RecipeHolder;
 import net.neoforged.fml.ModList;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -102,7 +103,7 @@ public final class ReadOnlyTools {
                     bridge.addProperty("mod", MineAgentBridge.VERSION);
                     bridge.addProperty("port", MineAgentBridge.port());
                     bridge.addProperty("dist", Dist2.string());
-                    bridge.addProperty("allowCommands", false);
+                    bridge.addProperty("allowCommands", BridgeConfig.get().allowCommands);
                     bridge.addProperty("allowWrite", false);
                     bridge.addProperty("allowJeiBookmarks", BridgeConfig.get().allowJeiBookmarks);
                     JsonObject map = Json.obj();
@@ -167,7 +168,7 @@ public final class ReadOnlyTools {
                         ItemStack probe = new ItemStack(item);
                         HolderLookup.Provider registries = server.registryAccess();
 
-                        List<String> producers = new ArrayList<>();
+                        List<ProducerEntry> producers = new ArrayList<>();
                         List<String> consumers = new ArrayList<>();
                         Map<String, Integer> typeCounts = new TreeMap<>();
                         int uninspectable = 0;
@@ -178,7 +179,13 @@ public final class ReadOnlyTools {
                             try {
                                 ItemStack out = holder.value().getResultItem(registries);
                                 if (!out.isEmpty() && out.getItem() == item) {
-                                    producers.add(describeRecipe(holder, out));
+                                    String line = describeRecipe(holder, out);
+                                    int priority = producerPriority(
+                                            holder.id().toString(),
+                                            type,
+                                            holder.value().getIngredients().isEmpty(),
+                                            line);
+                                    producers.add(new ProducerEntry(priority, holder.id().toString(), line));
                                 }
                                 if (usage) {
                                     for (Ingredient ingredient : holder.value().getIngredients()) {
@@ -194,10 +201,19 @@ public final class ReadOnlyTools {
                             }
                         }
 
+                        producers.sort(Comparator.comparingInt(ProducerEntry::priority)
+                                .thenComparing(ProducerEntry::recipeId)
+                                .thenComparing(ProducerEntry::line));
+                        List<String> producerLines = new ArrayList<>(producers.size());
+                        for (ProducerEntry entry : producers) {
+                            producerLines.add(entry.line());
+                        }
+                        consumers.sort(String::compareTo);
+
                         StringBuilder sb = new StringBuilder();
                         sb.append("item: ").append(id).append('\n');
-                        sb.append("== produced by (").append(producers.size()).append(") ==\n");
-                        appendCapped(sb, producers, limit);
+                        sb.append("== produced by (").append(producerLines.size()).append(") ==\n");
+                        appendCapped(sb, producerLines, limit);
                         if (usage) {
                             sb.append("== used as ingredient by (").append(consumers.size()).append(") ==\n");
                             appendCapped(sb, consumers, limit);
@@ -227,7 +243,7 @@ public final class ReadOnlyTools {
                     JsonObject out = Json.obj();
                     out.addProperty("minecraft", server.getServerVersion());
                     out.addProperty("bridgeVersion", MineAgentBridge.VERSION);
-                    out.addProperty("allowCommands", false);
+                    out.addProperty("allowCommands", BridgeConfig.get().allowCommands);
                     out.addProperty("allowWrite", false);
                     out.addProperty("allowJeiBookmarks", BridgeConfig.get().allowJeiBookmarks);
                     String filter = Json.str(args, "filter", "").toLowerCase(Locale.ROOT);
@@ -358,6 +374,7 @@ public final class ReadOnlyTools {
         ToolRegistry.strProp(schema, "label", "Optional human-readable label for the highlight.");
         ToolRegistry.strProp(schema, "color", "Optional #RRGGBB outline color (default #38BDF8).");
         ToolRegistry.strProp(schema, "expectedBlockId", "Optional expected block registry ID to reject stale or replaced targets.");
+        ToolRegistry.boolProp(schema, "seeThrough", "Optional boolean to render wireframe through walls (default true).");
         reg(registry, "mc_highlight",
                 "Display or clear a timed client-side wireframe outline around target block positions (UI only; never modifies world state).",
                 schema,
@@ -595,6 +612,68 @@ public final class ReadOnlyTools {
         if (lines.size() > limit) {
             sb.append("  … ").append(lines.size() - limit).append(" more\n");
         }
+    }
+
+    private record ProducerEntry(int priority, String recipeId, String line) {}
+
+    private static int producerPriority(String recipeId, String recipeType, boolean noIngredients, String line) {
+        int arrowIdx = line.indexOf("  <- ");
+        if (noIngredients || arrowIdx < 0) return 90;
+
+        String id = recipeId.toLowerCase(Locale.ROOT);
+        String type = recipeType.toLowerCase(Locale.ROOT);
+        String ingredientsLower = line.substring(arrowIdx + 5).toLowerCase(Locale.ROOT);
+
+        if (id.startsWith("occultism:miner")
+                || id.contains("miner_foliot")
+                || id.contains("miner_djinni")
+                || id.contains("miner_afrit")
+                || id.contains("miner_marid")
+                || (id.startsWith("exdeorum:") && id.contains("sieve"))
+                || type.contains("sieve")
+                || id.startsWith("productivebees:")
+                || id.startsWith("mysticalagriculture:")
+                || id.startsWith("industrialforegoing:laser_drill")
+                || id.startsWith("botanypots:")) {
+            return 60;
+        }
+        if (id.contains("decompress")
+                || id.contains("uncompress")
+                || id.contains("uncraft")
+                || id.contains("recycling")
+                || id.contains("transmutation")
+                || id.contains("_from_compressed")
+                || id.startsWith("allthecompressed:")
+                || id.startsWith("exdeorum:compressed_")
+                || ingredientsLower.contains("allthecompressed:")
+                || ingredientsLower.contains("exdeorum:compressed_")) {
+            return 50;
+        }
+        if ((id.contains("deepslate_") && id.contains("_ore"))
+                || (ingredientsLower.contains("deepslate_") && ingredientsLower.contains("_ore"))
+                || id.contains("_from_nuggets")
+                || (id.startsWith("minecraft:") && id.contains("_from_") && id.endsWith("_block"))) {
+            return 40;
+        }
+        if (id.startsWith("allthemods:") || id.startsWith("kubejs:") || id.startsWith("atm:")) {
+            return 5;
+        }
+        if (id.startsWith("minecraft:") && !id.contains("_from_")) {
+            return 10;
+        }
+        if (id.startsWith("minecraft:") && (id.contains("_from_raw_") || ingredientsLower.contains("raw_"))) {
+            return 15;
+        }
+        if (id.startsWith("minecraft:")) {
+            return 20;
+        }
+        if ("minecraft:crafting".equals(type)
+                || "minecraft:smelting".equals(type)
+                || "minecraft:blasting".equals(type)
+                || "minecraft:stonecutting".equals(type)) {
+            return 25;
+        }
+        return 30;
     }
 
     private static String describeRecipe(RecipeHolder<?> holder, ItemStack out) {

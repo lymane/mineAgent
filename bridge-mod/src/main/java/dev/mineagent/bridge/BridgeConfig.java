@@ -18,6 +18,8 @@ public final class BridgeConfig {
     public String token = "";
     /** Allow optional client-side JEI bookmark updates (never modifies world save state). */
     public boolean allowJeiBookmarks = true;
+    /** Allow two-tier command execution strictly inside private singleplayer worlds. */
+    public boolean allowCommands = true;
 
     private static volatile BridgeConfig instance = new BridgeConfig();
     private static Path file;
@@ -43,6 +45,7 @@ public final class BridgeConfig {
         cfg.port = Json.i(existing, "port", cfg.port);
         cfg.token = Json.str(existing, "token", cfg.token);
         cfg.allowJeiBookmarks = Json.b(existing, "allowJeiBookmarks", cfg.allowJeiBookmarks);
+        cfg.allowCommands = Json.b(existing, "allowCommands", cfg.allowCommands);
 
         if (cfg.token == null || cfg.token.isBlank()) {
             cfg.token = newToken();
@@ -56,7 +59,8 @@ public final class BridgeConfig {
             cfg.port = 38122;
             dirty = true;
         }
-        if (!existing.has("enabled") || !existing.has("host") || !existing.has("port") || !existing.has("allowJeiBookmarks")) {
+        if (!existing.has("enabled") || !existing.has("host") || !existing.has("port")
+                || !existing.has("allowJeiBookmarks") || !existing.has("allowCommands")) {
             dirty = true;
         }
 
@@ -78,6 +82,7 @@ public final class BridgeConfig {
             cfg.port = Json.i(existing, "port", 38122);
             cfg.token = Json.str(existing, "token", instance.token);
             cfg.allowJeiBookmarks = Json.b(existing, "allowJeiBookmarks", true);
+            cfg.allowCommands = Json.b(existing, "allowCommands", true);
             if (cfg.token == null || cfg.token.isBlank()) {
                 cfg.token = newToken();
             }
@@ -111,6 +116,7 @@ public final class BridgeConfig {
         o.addProperty("port", c.port);
         o.addProperty("token", c.token);
         o.addProperty("allowJeiBookmarks", c.allowJeiBookmarks);
+        o.addProperty("allowCommands", c.allowCommands);
         return o;
     }
 

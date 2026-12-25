@@ -135,8 +135,10 @@ public final class McpServer {
                     info.addProperty("version", MineAgentBridge.VERSION);
                     result.add("serverInfo", info);
                     result.addProperty("instructions",
-                            "Lightweight read-only bridge for MineAgent singleplayer worlds with optional client JEI bookmark integration. "
-                                    + "World edits, commands, and fake players are not compiled into this mod.");
+                            "MineAgent bridge for private singleplayer worlds on loopback (127.0.0.1) with Bearer token protection. "
+                                    + "Provides read-only world, inventory, recipe, quest, and storage network inspection, optional client UI integrations, "
+                                    + "and private-singleplayer two-tier command execution via mc_run_command when allowCommands is enabled "
+                                    + "(Tier-1 safe allowlist vs. Tier-2 confirmed commands; multiplayer, LAN, and fake players are disabled).");
                     return result(id, result);
                 }
                 case "ping":

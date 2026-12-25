@@ -32,6 +32,7 @@ public final class MineAgentBridge {
     public static synchronized void ensureTools() {
         if (!toolsRegistered) {
             ReadOnlyTools.registerAll(TOOLS);
+            CommandTools.registerAll(TOOLS);
             toolsRegistered = true;
         }
     }

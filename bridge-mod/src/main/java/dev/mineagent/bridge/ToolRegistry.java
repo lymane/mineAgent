@@ -24,10 +24,16 @@ public final class ToolRegistry {
     }
 
     private final Map<String, McpTool> tools = new LinkedHashMap<>();
+    private final Map<String, Boolean> readOnlyHints = new LinkedHashMap<>();
 
     public void add(McpTool tool) {
+        add(tool, readsOnly(tool.name()));
+    }
+
+    public void add(McpTool tool, boolean readOnly) {
         if (tools.containsKey(tool.name())) throw new IllegalArgumentException("duplicate tool: " + tool.name());
         JsonObject schema = tool.inputSchema().deepCopy();
+        readOnlyHints.put(tool.name(), readOnly);
         tools.put(tool.name(), new McpTool() {
             @Override
             public String name() {
@@ -125,7 +131,7 @@ public final class ToolRegistry {
             o.addProperty("description", t.description());
             o.add("inputSchema", t.inputSchema());
             JsonObject annotations = Json.obj();
-            annotations.addProperty("readOnlyHint", readsOnly(t.name()));
+            annotations.addProperty("readOnlyHint", readOnlyHints.getOrDefault(t.name(), readsOnly(t.name())));
             o.add("annotations", annotations);
             arr.add(o);
         }
