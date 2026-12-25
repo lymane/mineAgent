@@ -3,6 +3,7 @@ import type {
   BlockInspectInput,
   BlockInspectResult,
   Capability,
+  CommandSafetyTier,
   DataEnvelope,
   DeviceSummaryEntry,
   DimensionBounds,
@@ -38,6 +39,8 @@ import type {
   RegionInventoryDetails,
   RegionScanResult,
   ResolvedRegionTarget,
+  RunCommandBridgeInput,
+  RunCommandResult,
   ScanRegionInput,
   StorageNetworkBridgeInput,
   StorageNetworkBridgeResult,
@@ -144,6 +147,8 @@ interface ScenarioState {
 export interface MockDataSourceOptions {
   mapModsEnabled?: boolean;
   saveFingerprint?: string;
+  allowCommands?: boolean;
+  includePlacedBackpack?: boolean;
 }
 
 export interface MockRegionScanFaults {
@@ -201,6 +206,7 @@ function buildScenario(
     "player.equipment",
     "world.inspect_block",
     "world.inspect_area",
+    "world.run_command",
     "recipes.query",
     "storage.snapshot",
     "storage.nearby",
@@ -405,6 +411,8 @@ export class MockDataSource implements GameDataSource {
   private state: ScenarioState;
   private activeHighlightCount = 0;
   private mapModsEnabled: boolean;
+  private allowCommands: boolean;
+  private placedBackpackEnabled: boolean;
   private customSaveFingerprint?: string;
   private shownMapRegions: ResolvedRegionTarget[] = [];
   private shownMapWaypoints: WaypointRecord[] = [];
@@ -428,8 +436,21 @@ export class MockDataSource implements GameDataSource {
   constructor(scenario: MockScenario = "default", options?: MockDataSourceOptions) {
     this.currentScenario = scenario;
     this.mapModsEnabled = options?.mapModsEnabled ?? true;
+    this.allowCommands = options?.allowCommands ?? true;
+    this.placedBackpackEnabled = options?.includePlacedBackpack ?? false;
     this.customSaveFingerprint = options?.saveFingerprint;
     this.state = buildScenario(scenario, createMockSessionId(), this.customSaveFingerprint);
+  }
+
+  /** Test hook to toggle allowCommands on MockDataSource. */
+  setAllowCommands(enabled: boolean): void {
+    this.allowCommands = enabled;
+  }
+
+  /** Test hook for #42: include a placed sophisticatedbackpacks:gold_backpack without altering default M6/M8/M9 fixture totals. */
+  setPlacedBackpackEnabled(enabled: boolean): void {
+    this.placedBackpackEnabled = enabled;
+    this.scanCursors.clear();
   }
 
   /** Simulates switching worlds/saves and invalidating the previous sessionId. */
@@ -529,10 +550,14 @@ export class MockDataSource implements GameDataSource {
   }
 
   private getEffectiveCapabilities(): Capability[] {
-    if (this.mapModsEnabled) {
-      return [...this.state.capabilities];
+    let caps = [...this.state.capabilities];
+    if (!this.mapModsEnabled) {
+      caps = caps.filter((c) => c !== "ui.map_overlay" && c !== "ui.map_import");
     }
-    return this.state.capabilities.filter((c) => c !== "ui.map_overlay" && c !== "ui.map_import");
+    if (!this.allowCommands || !this.state.world.isSingleplayer || this.state.world.openToLan) {
+      caps = caps.filter((c) => c !== "world.run_command");
+    }
+    return caps;
   }
 
   private assertSession(sessionId?: string): void {
@@ -912,6 +937,77 @@ export class MockDataSource implements GameDataSource {
           chestType: "single",
         },
         warnings: ["Skipped reading container contents: locked_container"],
+      });
+    }
+
+    if (x === 107 && y === 64 && z === -18) {
+      return withResample({
+        targetSource,
+        targetFound: true,
+        reason: null,
+        message: null,
+        dimension: dim,
+        position: { x, y, z },
+        face,
+        sameDimension,
+        distance,
+        loaded: true,
+        blockId: "minecraft:lever",
+        blockName: "Lever",
+        hasBlockEntity: false,
+        resampled: false,
+        skipped: false,
+        capabilities: [],
+        itemViews: [],
+        fluidViews: [],
+        energyViews: [],
+        machine: {
+          kind: "lever",
+          facing: "north",
+          powered: true,
+          attachFace: "wall",
+        },
+      });
+    }
+
+    if (x === 108 && y === 64 && z === -18) {
+      return withResample({
+        targetSource,
+        targetFound: true,
+        reason: null,
+        message: null,
+        dimension: dim,
+        position: { x, y, z },
+        face,
+        sameDimension,
+        distance,
+        loaded: true,
+        blockId: "sophisticatedbackpacks:gold_backpack",
+        blockName: "Gold Backpack",
+        hasBlockEntity: true,
+        resampled: false,
+        skipped: false,
+        capabilities: ["items", "fluids", "energy"],
+        itemViews: [
+          {
+            source: "item_handler",
+            relation: "primary",
+            sides: ["unsided"],
+            totalSlots: 81,
+            occupiedSlots: 2,
+            items: [
+              { itemId: "minecraft:iron_ingot", count: 12, displayName: "铁锭" },
+              { itemId: "minecraft:redstone", count: 16, displayName: "Redstone Dust" },
+            ],
+            slots: [
+              { slot: 0, itemId: "minecraft:iron_ingot", count: 12, displayName: "铁锭" },
+              { slot: 1, itemId: "minecraft:redstone", count: 16, displayName: "Redstone Dust" },
+            ],
+          },
+        ],
+        fluidViews: [],
+        energyViews: [],
+        machine: { kind: "generic_container" },
       });
     }
 
@@ -1433,6 +1529,26 @@ export class MockDataSource implements GameDataSource {
           totalSlots: 27,
           occupiedSlots: 1,
         },
+        ...(this.placedBackpackEnabled
+          ? [
+              {
+                sourceId: "backpack:minecraft:overworld:108,64,-18",
+                category: "storage" as const,
+                blockId: "sophisticatedbackpacks:gold_backpack",
+                blockName: "Gold Backpack",
+                kind: "backpack",
+                positions: [{ x: 108, y: 64, z: -18 }],
+                distance: 96.52,
+                direction: "east",
+                items: [
+                  { itemId: "minecraft:iron_ingot", count: 12, displayName: "铁锭" },
+                  { itemId: "minecraft:redstone", count: 16, displayName: "Redstone Dust" },
+                ],
+                totalSlots: 81,
+                occupiedSlots: 2,
+              },
+            ]
+          : []),
       ];
 
       const rawMachines: NearbyContainerSource[] = [
@@ -1517,7 +1633,7 @@ export class MockDataSource implements GameDataSource {
             loadedChunks: 8,
             unloadedChunks: 1,
             unloadedDirections: ["east"],
-            scannedCandidates: 5,
+            scannedCandidates: this.placedBackpackEnabled ? 6 : 5,
             skippedCandidates: 0,
             skippedSources: [],
             truncated: false,
@@ -1618,8 +1734,12 @@ export class MockDataSource implements GameDataSource {
       if (x === 14 && y === 64 && z === -8) return "minecraft:furnace";
       if (x === 105 && y === 64 && z === -18) return "minecraft:dispenser";
       if (x === 106 && y === 64 && z === -18) return "minecraft:chest";
+      if (x === 107 && y === 64 && z === -18) return "minecraft:lever";
+      if (x === 108 && y === 64 && z === -18) return "sophisticatedbackpacks:gold_backpack";
       return "minecraft:air";
     };
+
+    const seeThrough = input.seeThrough ?? true;
 
     for (const p of rawPositions) {
       const actualId = mockBlockAt(p.x, p.y, p.z);
@@ -1672,6 +1792,7 @@ export class MockDataSource implements GameDataSource {
         expiresAt: null,
         label: input.label ?? null,
         color: null,
+        seeThrough,
         reason: invalidPositions[0]?.reason ?? "invalid_target",
         note: "No valid loaded target blocks remained to highlight.",
       });
@@ -1690,6 +1811,7 @@ export class MockDataSource implements GameDataSource {
       expiresAt: new Date(Date.now() + durationSeconds * 1000).toISOString(),
       label: input.label ?? null,
       color: input.color ?? "#38BDF8",
+      seeThrough,
       reason: null,
       note: null,
     });
@@ -2160,6 +2282,30 @@ export class MockDataSource implements GameDataSource {
               totalSlots: 54,
               occupiedSlots: 1,
             },
+            ...(this.placedBackpackEnabled
+              ? [
+                  {
+                    device: {
+                      sourceId: "backpack:minecraft:overworld:108,64,-18",
+                      blockId: "sophisticatedbackpacks:gold_backpack",
+                      blockName: "Gold Backpack",
+                      kind: "backpack",
+                      category: "storage" as const,
+                      positions: [{ x: 108, y: 64, z: -18 }],
+                      facing: "north",
+                      capabilities: ["items" as const, "fluids" as const, "energy" as const],
+                      summary: { totalSlots: 81, occupiedSlots: 2 },
+                      adjacentDevices: [],
+                    },
+                    items: [
+                      { itemId: "minecraft:iron_ingot", count: 12, displayName: "铁锭" },
+                      { itemId: "minecraft:redstone", count: 16, displayName: "Redstone Dust" },
+                    ],
+                    totalSlots: 81,
+                    occupiedSlots: 2,
+                  },
+                ]
+              : []),
           ];
 
     const matchedDevices: RegionDeviceEntry[] = [];
@@ -2841,6 +2987,195 @@ export class MockDataSource implements GameDataSource {
         unloadedChunks: 0,
         partialNetworkVisibility: false,
       },
+    });
+  }
+
+  async runCommand(input: RunCommandBridgeInput): Promise<DataEnvelope<RunCommandResult>> {
+    this.assertSession(input.sessionId);
+    this.assertCapability("world.run_command");
+
+    const trimmed = typeof input.command === "string" ? input.command.trim() : "";
+    const normalizedCommand = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+    if (
+      normalizedCommand.length === 0 ||
+      normalizedCommand.length > 1024 ||
+      normalizedCommand.startsWith("/") ||
+      /^\s/.test(normalizedCommand) ||
+      /[;\r\n\0]/.test(normalizedCommand)
+    ) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        "Command is invalid (must be non-empty, <= 1024 chars, single optional leading '/', and free of ';', newlines, or control characters)."
+      );
+    }
+
+    const tokens = normalizedCommand.split(/\s+/);
+    const stripNs = (token: string): string => {
+      const lower = token.toLowerCase();
+      return lower.startsWith("minecraft:") ? lower.slice("minecraft:".length) : lower;
+    };
+    const rootCommand = stripNs(tokens[0]!);
+
+    const blockedCommands = new Set([
+      "publish",
+      "stop",
+      "op",
+      "deop",
+      "ban",
+      "ban-ip",
+      "pardon",
+      "pardon-ip",
+      "whitelist",
+      "kick",
+      "save-off",
+    ]);
+
+    if (blockedCommands.has(rootCommand)) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Command "${rootCommand}" is unconditionally blocked for private singleplayer safety.`
+      );
+    }
+
+    if (rootCommand === "execute") {
+      for (let i = 1; i < tokens.length - 1; i += 1) {
+        if (tokens[i]!.toLowerCase() === "run") {
+          let subToken = tokens[i + 1]!;
+          if (subToken.startsWith("/")) {
+            subToken = subToken.slice(1);
+          }
+          if (subToken.startsWith("/")) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              "Nested execute subcommand must not start with multiple leading '/'."
+            );
+          }
+          const sub = stripNs(subToken);
+          if (blockedCommands.has(sub)) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              `Nested execute subcommand "${sub}" is unconditionally blocked for private singleplayer safety.`
+            );
+          }
+        }
+      }
+    }
+
+    const isTier1Safe = (): boolean => {
+      if (rootCommand === "reload" && tokens.length === 1) return true;
+      if (rootCommand === "seed" && tokens.length === 1) return true;
+      if (rootCommand === "list" && (tokens.length === 1 || (tokens.length === 2 && tokens[1]!.toLowerCase() === "uuids"))) {
+        return true;
+      }
+      if (rootCommand === "time" && tokens.length >= 2 && tokens[1]!.toLowerCase() === "query") return true;
+      if (rootCommand === "gamerule" && tokens.length === 2) return true;
+      if (rootCommand === "difficulty" && tokens.length === 1) return true;
+      if (rootCommand === "locate" && tokens.length >= 2) return true;
+      if (rootCommand === "tps" && tokens.length === 1) return true;
+      if (rootCommand === "neoforge" && tokens.length >= 2 && tokens[1]!.toLowerCase() === "tps") return true;
+      return false;
+    };
+
+    const tier: CommandSafetyTier = isTier1Safe() ? "safe_whitelist" : "confirmation_required";
+    if (tier === "confirmation_required") {
+      if (input.confirmed !== true || typeof input.confirmationToken !== "string" || input.confirmationToken.trim().length === 0) {
+        throw new AdvisorError(
+          "CONFLICT",
+          "Confirmation required for Tier 2 command; complete world_run_command confirmation flow first."
+        );
+      }
+    }
+
+    if (rootCommand === "reload") {
+      const nextRev = this.bumpDataRevision();
+      return this.wrap({
+        executed: true,
+        requiresConfirmation: false,
+        tier,
+        normalizedCommand,
+        rootCommand,
+        success: true,
+        returnValue: 1,
+        output: ["Reloading!"],
+        dataRevisionAfter: nextRev,
+        message: "Executed /reload.",
+      });
+    }
+
+    if (rootCommand === "seed") {
+      return this.wrap({
+        executed: true,
+        requiresConfirmation: false,
+        tier,
+        normalizedCommand,
+        rootCommand,
+        success: true,
+        returnValue: 1,
+        output: ["Seed: [4242424242]"],
+        dataRevisionAfter: this.state.dataRevision,
+        message: "Executed /seed.",
+      });
+    }
+
+    if (rootCommand === "time") {
+      return this.wrap({
+        executed: true,
+        requiresConfirmation: false,
+        tier,
+        normalizedCommand,
+        rootCommand,
+        success: true,
+        returnValue: 6000,
+        output: ["The time is 6000"],
+        dataRevisionAfter: this.state.dataRevision,
+        message: `Executed /${normalizedCommand}.`,
+      });
+    }
+
+    if (rootCommand === "give") {
+      const target = tokens[1] ?? "Player";
+      const itemPart = tokens.slice(2).join(" ") || "minecraft:stone";
+      return this.wrap({
+        executed: true,
+        requiresConfirmation: false,
+        tier,
+        normalizedCommand,
+        rootCommand,
+        success: true,
+        returnValue: 1,
+        output: [`Gave ${itemPart} to ${target}`],
+        dataRevisionAfter: this.state.dataRevision,
+        message: `Executed /${normalizedCommand}.`,
+      });
+    }
+
+    if (rootCommand === "setblock") {
+      const coords = tokens.slice(1, 4).join(", ") || "target";
+      return this.wrap({
+        executed: true,
+        requiresConfirmation: false,
+        tier,
+        normalizedCommand,
+        rootCommand,
+        success: true,
+        returnValue: 1,
+        output: [`Changed the block at ${coords}`],
+        dataRevisionAfter: this.state.dataRevision,
+        message: `Executed /${normalizedCommand}.`,
+      });
+    }
+
+    return this.wrap({
+      executed: true,
+      requiresConfirmation: false,
+      tier,
+      normalizedCommand,
+      rootCommand,
+      success: true,
+      returnValue: 1,
+      output: [`Executed /${normalizedCommand}`],
+      dataRevisionAfter: this.state.dataRevision,
+      message: `Executed /${normalizedCommand}.`,
     });
   }
 }

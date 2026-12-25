@@ -19,6 +19,7 @@ export type Capability =
   | "world.inspect_block"
   | "world.inspect_area"
   | "world.observe_diff"
+  | "world.run_command"
   | "ui.jei_bookmark"
   | "ui.highlight"
   | "ui.map_overlay"
@@ -200,9 +201,12 @@ export interface BlockMachineDetails {
     | "hopper"
     | "dispenser"
     | "dropper"
+    | "lever"
     | "generic_container"
     | "generic_block";
   facing?: string | null;
+  powered?: boolean | null;
+  attachFace?: string | null;
   lit?: boolean | null;
   input?: BlockSlotItem | null;
   fuel?: BlockSlotItem | null;
@@ -582,6 +586,7 @@ export interface HighlightInput {
   label?: string;
   color?: string;
   expectedBlockId?: string;
+  seeThrough?: boolean;
   sessionId?: string;
 }
 
@@ -598,6 +603,7 @@ export interface HighlightResult {
   clearedCount?: number;
   label?: string | null;
   color?: string | null;
+  seeThrough?: boolean;
   reason?: string | null;
   note?: string | null;
 }
@@ -1372,6 +1378,38 @@ export interface StorageNetworkJobsInput {
   dimension?: string;
 }
 
+export type CommandSafetyTier = "safe_whitelist" | "confirmation_required";
+
+export interface RunCommandInput {
+  command: string;
+  sessionId?: string;
+  confirmed?: boolean;
+  confirmationToken?: string;
+}
+
+export interface RunCommandBridgeInput {
+  command: string;
+  sessionId?: string;
+  confirmed?: boolean;
+  confirmationToken?: string;
+}
+
+export interface RunCommandResult {
+  executed: boolean;
+  requiresConfirmation: boolean;
+  tier: CommandSafetyTier;
+  normalizedCommand: string;
+  rootCommand: string;
+  confirmationToken?: string;
+  expiresAt?: string;
+  impactSummary?: string;
+  success?: boolean;
+  returnValue?: number;
+  output?: string[];
+  dataRevisionAfter?: number;
+  message: string;
+}
+
 export interface GameDataSource {
   readonly kind: DataSourceKind;
 
@@ -1400,6 +1438,7 @@ export interface GameDataSource {
   readNetworkJobs?(
     input: NetworkJobsBridgeInput
   ): Promise<DataEnvelope<NetworkJobsBridgeResult>>;
+  runCommand?(input: RunCommandBridgeInput): Promise<DataEnvelope<RunCommandResult>>;
 }
 
 /** Strict allow-list of read-only MCP tool names exposed by MineAgent. */
@@ -1434,4 +1473,13 @@ export const CLIENT_UI_TOOL_NAMES = [
 
 export type ClientUiToolName = (typeof CLIENT_UI_TOOL_NAMES)[number];
 
-export type ExposedToolName = ReadOnlyToolName | LocalArchiveToolName | ClientUiToolName;
+/** Optional singleplayer-only command execution tool names. */
+export const COMMAND_TOOL_NAMES = ["world_run_command"] as const;
+
+export type CommandToolName = (typeof COMMAND_TOOL_NAMES)[number];
+
+export type ExposedToolName =
+  | ReadOnlyToolName
+  | LocalArchiveToolName
+  | ClientUiToolName
+  | CommandToolName;

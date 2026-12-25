@@ -48,6 +48,8 @@ import type {
   RegionInspectRegionMeta,
   RegionInventoryDetails,
   RegionScanResult,
+  RunCommandBridgeInput,
+  RunCommandResult,
   ScanRegionInput,
   StorageNetworkBridgeInput,
   StorageNetworkBridgeResult,
@@ -111,6 +113,9 @@ export const AIM_CLIENT_UI_TOOLS = new Set<string>([
   "mc_highlight",
   "mc_map_overlay",
 ]);
+
+/** Optional singleplayer-only command execution tool names. */
+export const AIM_COMMAND_TOOLS = new Set<string>(["mc_run_command"]);
 
 export type BridgeMode = "auto" | "bridge" | "aim";
 
@@ -574,18 +579,69 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
     });
   }
 
-  // Prefer complete recipes and standard/pack recipes over niche decompression/recycling recipes
-  // when BOM selects a default route without explicit preferredRecipes.
+  // Prefer complete standard crafting / direct / raw_* / normal ore recipes over deepslate,
+  // decompression/unpacking, and miner/generator routes when BOM selects a default route.
   const recipePriority = (r: RecipeRecord): number => {
-    if (r.incomplete) return 40;
+    if (r.incomplete) return 60;
     const id = r.recipeId.toLowerCase();
-    if (id.includes("decompress") || id.includes("uncraft") || id.includes("recycling") || id.includes("transmutation")) {
-      return 30;
+    const proc = r.process.toLowerCase();
+    const inputIds = r.inputs.map((i) => (i.itemId ?? "").toLowerCase());
+
+    const isMinerOrGenerator =
+      id.startsWith("occultism:miner") ||
+      id.includes("miner_foliot") ||
+      id.includes("miner_djinni") ||
+      id.includes("miner_afrit") ||
+      id.includes("miner_marid") ||
+      (id.startsWith("exdeorum:") && id.includes("sieve")) ||
+      proc === "exdeorum:sieve" ||
+      proc === "occultism:miner" ||
+      id.startsWith("productivebees:") ||
+      id.startsWith("mysticalagriculture:") ||
+      id.startsWith("industrialforegoing:laser_drill") ||
+      id.startsWith("botanypots:");
+    if (isMinerOrGenerator) {
+      return 50;
     }
+
+    const isDecompressOrUnpack =
+      id.includes("decompress") ||
+      id.includes("uncompress") ||
+      id.includes("uncraft") ||
+      id.includes("recycling") ||
+      id.includes("transmutation") ||
+      id.includes("_from_compressed") ||
+      id.includes("_from_nuggets") ||
+      /_from_.*_block(?:$|[/_])/.test(id) ||
+      id.startsWith("allthecompressed:") ||
+      id.startsWith("exdeorum:compressed_") ||
+      inputIds.some(
+        (inId) => inId.startsWith("allthecompressed:") || inId.startsWith("exdeorum:compressed_")
+      );
+    if (isDecompressOrUnpack) {
+      return 45;
+    }
+
+    const isDeepslateOre =
+      (id.includes("deepslate_") && id.includes("_ore")) ||
+      inputIds.some((inId) => inId.includes("deepslate_") && inId.includes("_ore"));
+    if (isDeepslateOre) {
+      return 35;
+    }
+
     if (id.startsWith("allthemods:") || id.startsWith("kubejs:")) return 5;
     if (id.startsWith("minecraft:") && !id.includes("_from_")) return 10;
-    if (id.startsWith("minecraft:")) return 15;
-    return 20;
+    if (
+      id.includes("_from_smelting_raw_") ||
+      id.includes("_from_blasting_raw_") ||
+      (id.startsWith("minecraft:") && id.includes("_from_raw_"))
+    ) {
+      return 12;
+    }
+    if (id.startsWith("minecraft:") && id.includes("_ore")) return 15;
+    if (proc.startsWith("minecraft:crafting")) return 18;
+    if (id.startsWith("minecraft:")) return 20;
+    return 25;
   };
   recipes.sort((a, b) => recipePriority(a) - recipePriority(b));
 
@@ -596,11 +652,16 @@ function inferProcessFromRecipeId(recipeId: string): string {
   const lower = recipeId.toLowerCase();
   if (lower.includes("/inscriber/") || lower.includes("inscriber")) return "ae2:inscriber";
   if (lower.includes("/slicing/") || lower.includes("crystal_assembler")) return "extendedae:machine";
-  if (lower.includes("/pressing/") || lower.includes("press")) return "modded:pressing";
+  if (lower.includes("/pressing/") || (!lower.includes("compress") && lower.includes("press"))) {
+    return "modded:pressing";
+  }
   if (lower.includes("/smelting/") || lower.includes("smelt")) return "minecraft:smelting";
-  if (lower.includes("/blasting/")) return "minecraft:blasting";
+  if (lower.includes("/blasting/") || lower.includes("_blasting_")) return "minecraft:blasting";
   if (lower.includes("/crushing/")) return "modded:crushing";
-  if (lower.includes("/sieve/")) return "exdeorum:sieve";
+  if (lower.includes("/sieve/") || (lower.startsWith("exdeorum:") && lower.includes("sieve"))) {
+    return "exdeorum:sieve";
+  }
+  if (lower.startsWith("occultism:miner")) return "occultism:miner";
   return "minecraft:crafting";
 }
 
@@ -1006,6 +1067,29 @@ export class AimMcpDataSource implements GameDataSource {
     return this.callAllowedUpstreamTool(endpoint, toolName, args);
   }
 
+  private mapClientOrCommandError(err: unknown): never {
+    if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+      const msg = err.message.toLowerCase();
+      if (msg.includes("open to lan") || msg.includes("not singleplayer")) {
+        throw new AdvisorError("NOT_SINGLEPLAYER", err.message);
+      }
+      if (msg.includes("timed out")) {
+        throw new AdvisorError("TIMEOUT", err.message);
+      }
+      if (
+        msg.includes("session expired") ||
+        msg.includes("world session changed") ||
+        msg.includes("stale session")
+      ) {
+        throw new AdvisorError("SESSION_EXPIRED", err.message);
+      }
+      if (msg.includes("disabled by config")) {
+        throw new AdvisorError("CAPABILITY_UNAVAILABLE", err.message);
+      }
+    }
+    throw err;
+  }
+
   private async callClientUiTool(
     endpoint: ResolvedAimEndpoint,
     toolName: string,
@@ -1017,7 +1101,29 @@ export class AimMcpDataSource implements GameDataSource {
         `Upstream tool "${toolName}" is not in the client UI allow-list.`
       );
     }
-    return this.callAllowedUpstreamTool(endpoint, toolName, args);
+    try {
+      return await this.callAllowedUpstreamTool(endpoint, toolName, args);
+    } catch (err) {
+      return this.mapClientOrCommandError(err);
+    }
+  }
+
+  private async callCommandTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
+    if (!AIM_COMMAND_TOOLS.has(toolName)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Upstream tool "${toolName}" is not in the command allow-list.`
+      );
+    }
+    try {
+      return await this.callAllowedUpstreamTool(endpoint, toolName, args);
+    } catch (err) {
+      return this.mapClientOrCommandError(err);
+    }
   }
 
   private async callAllowedUpstreamTool(
@@ -1047,7 +1153,8 @@ export class AimMcpDataSource implements GameDataSource {
       | undefined;
     const text = result?.content?.map((c) => c.text ?? "").join("\n") ?? "";
     if (result?.isError) {
-      throw new AdvisorError("CAPABILITY_UNAVAILABLE", `AIM tool "${toolName}" returned error: ${text}`);
+      const detail = text.trim() || "Unspecified upstream tool error.";
+      throw new AdvisorError("CAPABILITY_UNAVAILABLE", `AIM tool "${toolName}" returned error: ${detail}`);
     }
     return text;
   }
@@ -1316,6 +1423,13 @@ export class AimMcpDataSource implements GameDataSource {
     if (toolNames.has("mc_network_jobs")) {
       capabilities.push("storage.crafting_jobs");
     }
+    const commandExecutionActive =
+      toolNames.has("mc_run_command") &&
+      live.status.bridge?.allowCommands === true &&
+      !live.status.openToLan;
+    if (commandExecutionActive) {
+      capabilities.push("world.run_command");
+    }
 
     const dimensions: DimensionBounds[] = (know.dimensions ?? [])
       .filter(
@@ -1331,11 +1445,17 @@ export class AimMcpDataSource implements GameDataSource {
 
     const bridgeLabel = live.source === "native_bridge" ? "MineAgent Bridge" : "AIM bridge";
     const notes: string[] = [
-      `Connected to live ${bridgeLabel} v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
+      commandExecutionActive
+        ? `Connected to live ${bridgeLabel} v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} with two-tier singleplayer command execution (world_run_command) active.`
+        : `Connected to live ${bridgeLabel} v${live.status.bridge?.mod ?? know.bridgeVersion ?? "unknown"} in read-only mode.`,
       "mc_recipe inspects RecipeManager outputs; custom mod machine inputs without standard ingredient exposure are flagged incomplete: true.",
     ];
     if (live.status.bridge?.allowCommands) {
-      notes.push("Upstream bridge config has allowCommands=true; MineAgent enforces a strict read-only tool allow-list.");
+      notes.push(
+        commandExecutionActive
+          ? "Upstream bridge config has allowCommands=true; two-tier singleplayer command execution (world_run_command) is active."
+          : "Upstream bridge config has allowCommands=true, but mc_run_command is not exposed; running in read-only mode."
+      );
     }
 
     return {
@@ -2226,6 +2346,7 @@ export class AimMcpDataSource implements GameDataSource {
       if (input.label !== undefined) args.label = input.label;
       if (input.color !== undefined) args.color = input.color;
       if (input.expectedBlockId !== undefined) args.expectedBlockId = input.expectedBlockId;
+      if (input.seeThrough !== undefined) args.seeThrough = input.seeThrough;
     }
 
     const rawText = await this.callClientUiTool(live.endpoint, "mc_highlight", args);
@@ -2238,6 +2359,16 @@ export class AimMcpDataSource implements GameDataSource {
         `Failed to parse mc_highlight response: ${err instanceof Error ? err.message : String(err)}`
       );
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "mc_highlight returned non-object JSON payload"
+      );
+    }
+
+    const resolvedSeeThrough = parsed.seeThrough ?? input.seeThrough;
+    const data: HighlightResult =
+      resolvedSeeThrough !== undefined ? { ...parsed, seeThrough: resolvedSeeThrough } : parsed;
 
     return {
       worldId: live.worldId,
@@ -2245,7 +2376,7 @@ export class AimMcpDataSource implements GameDataSource {
       dataRevision: live.dataRevision,
       source: live.source,
       sampledAt: live.sampledAt,
-      data: parsed,
+      data,
     };
   }
 
@@ -3002,6 +3133,60 @@ export class AimMcpDataSource implements GameDataSource {
     const after = await this.getLiveContext(live.sessionId);
     if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
       throw new AdvisorError("SESSION_EXPIRED", "Session expired during storage network job inspection.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
+    };
+  }
+
+  async runCommand(input: RunCommandBridgeInput): Promise<DataEnvelope<RunCommandResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_run_command")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Upstream bridge does not expose "mc_run_command". Install MineAgent Bridge with command execution support.'
+      );
+    }
+    if (live.status.bridge?.allowCommands !== true) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "Command execution is disabled by bridge config (allowCommands=false)."
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const args: Record<string, unknown> = { command: input.command };
+    if (player?.name) args.player = player.name;
+    if (input.confirmed !== undefined) args.confirmed = input.confirmed;
+    if (input.confirmationToken !== undefined) args.confirmationToken = input.confirmationToken;
+
+    const rawText = await this.callCommandTool(live.endpoint, "mc_run_command", args);
+    let parsed: RunCommandResult;
+    try {
+      parsed = JSON.parse(rawText) as RunCommandResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_run_command response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "mc_run_command returned non-object JSON payload"
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "World or session changed during command execution.");
     }
 
     return {

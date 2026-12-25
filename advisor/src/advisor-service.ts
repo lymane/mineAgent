@@ -1,12 +1,15 @@
-import { calculateBom, makeItemKey, type BomResult } from "./bom.js";
+import { randomUUID } from "node:crypto";
+import { calculateBom, classifyRecipeTier, makeItemKey, rankBomRecipes, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
+  COMMAND_TOOL_NAMES,
   LOCAL_ARCHIVE_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
   type BlockInspectInput,
   type BlockInspectResult,
   type BlockPos3,
   type BomUncertainty,
+  type CommandSafetyTier,
   type DataEnvelope,
   type EnvelopeMeta,
   type ExposedToolName,
@@ -43,6 +46,8 @@ import {
   type RegionListInput,
   type RegionListResult,
   type ResolvedRegionTarget,
+  type RunCommandInput,
+  type RunCommandResult,
   type SamplingWindow,
   type StorageNetworkJobsInput,
   type StorageNetworkKind,
@@ -102,9 +107,173 @@ export interface BomToolOutput {
 
 const TOOL_ALLOW_LIST = new Set<string>([...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
 const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
+const COMMAND_TOOL_ALLOW_LIST = new Set<string>(COMMAND_TOOL_NAMES);
+
+const COMMAND_CONFIRMATION_TTL_MS = 120_000;
+const COMMAND_MAX_LENGTH = 1024;
+const UNCONDITIONAL_BLOCKED_COMMANDS = new Set([
+  "publish",
+  "stop",
+  "op",
+  "deop",
+  "ban",
+  "ban-ip",
+  "pardon",
+  "pardon-ip",
+  "whitelist",
+  "kick",
+  "save-off",
+]);
+
+interface PendingCommandConfirmation {
+  worldId: string;
+  sessionId: string;
+  normalizedCommand: string;
+  expiresAtMs: number;
+}
+
+function stripCommandNamespace(token: string): string {
+  const lower = token.toLowerCase();
+  return lower.startsWith("minecraft:") ? lower.slice("minecraft:".length) : lower;
+}
+
+function parseAndValidateCommand(rawCommand: string): {
+  normalizedCommand: string;
+  rootCommand: string;
+  tokens: string[];
+  tier: CommandSafetyTier;
+} {
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i]!;
+    if (ch === ";" || ch === "\r" || ch === "\n" || ch === "\0") {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        "Command contains forbidden separator or control characters (';', CR, LF, or NUL)."
+      );
+    }
+  }
+
+  const trimmed = rawCommand.trim();
+  const normalizedCommand = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+  if (
+    normalizedCommand.length === 0 ||
+    normalizedCommand.startsWith("/") ||
+    /^\s/.test(normalizedCommand) ||
+    normalizedCommand.length > COMMAND_MAX_LENGTH
+  ) {
+    throw new AdvisorError(
+      "INVALID_ARGUMENT",
+      `Command must be non-empty, <= ${COMMAND_MAX_LENGTH} characters, have at most one leading '/', and no leading whitespace after '/'.`
+    );
+  }
+
+  const tokens = normalizedCommand.split(/\s+/);
+  const rootCommand = stripCommandNamespace(tokens[0] ?? "");
+  if (rootCommand.length === 0) {
+    throw new AdvisorError("INVALID_ARGUMENT", "Command root must not be empty.");
+  }
+
+  if (UNCONDITIONAL_BLOCKED_COMMANDS.has(rootCommand)) {
+    throw new AdvisorError(
+      "INVALID_ARGUMENT",
+      `Command "${rootCommand}" is unconditionally blocked for private singleplayer safety.`
+    );
+  }
+
+  if (rootCommand === "execute") {
+    for (let i = 1; i < tokens.length - 1; i += 1) {
+      if (tokens[i]!.toLowerCase() === "run") {
+        let subToken = tokens[i + 1]!;
+        if (subToken.startsWith("/")) {
+          subToken = subToken.slice(1);
+        }
+        if (subToken.startsWith("/")) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            'Nested execute subcommand must not start with multiple "/" characters.'
+          );
+        }
+        const subRoot = stripCommandNamespace(subToken.replace(/^\/+/, ""));
+        if (UNCONDITIONAL_BLOCKED_COMMANDS.has(subRoot)) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `Nested execute subcommand "${subRoot}" is unconditionally blocked for private singleplayer safety.`
+          );
+        }
+      }
+    }
+  }
+
+  const isTier1Safe = (): boolean => {
+    switch (rootCommand) {
+      case "reload":
+        return tokens.length === 1;
+      case "seed":
+        return tokens.length === 1;
+      case "list":
+        return tokens.length === 1 || (tokens.length === 2 && tokens[1]!.toLowerCase() === "uuids");
+      case "time":
+        return tokens.length >= 2 && tokens[1]!.toLowerCase() === "query";
+      case "gamerule":
+        return tokens.length === 2;
+      case "difficulty":
+        return tokens.length === 1;
+      case "locate":
+        return tokens.length >= 2;
+      case "tps":
+        return tokens.length === 1;
+      case "neoforge":
+        return tokens.length >= 2 && tokens[1]!.toLowerCase() === "tps";
+      default:
+        return false;
+    }
+  };
+
+  return {
+    normalizedCommand,
+    rootCommand,
+    tokens,
+    tier: isTier1Safe() ? "safe_whitelist" : "confirmation_required",
+  };
+}
+
+function buildCommandImpactSummary(
+  rootCommand: string,
+  normalizedCommand: string
+): string {
+  switch (rootCommand) {
+    case "give":
+    case "clear":
+    case "enchant":
+    case "xp":
+    case "experience":
+      return `Modifies player inventory or items via "/${normalizedCommand}".`;
+    case "setblock":
+    case "fill":
+    case "clone":
+      return `Modifies world blocks via "/${normalizedCommand}".`;
+    case "summon":
+    case "kill":
+    case "tp":
+    case "teleport":
+    case "effect":
+      return `Modifies entities or player state via "/${normalizedCommand}".`;
+    case "time":
+    case "weather":
+    case "gamerule":
+    case "difficulty":
+    case "gamemode":
+    case "setworldspawn":
+    case "spawnpoint":
+      return `Modifies world rules, environment, or player mode via "/${normalizedCommand}".`;
+    default:
+      return `Executes world-affecting command "/${normalizedCommand}" in private singleplayer.`;
+  }
+}
 
 export interface AdvisorServiceOptions {
   enableClientUiTools?: boolean;
+  enableCommandTools?: boolean;
   regionStore?: RegionStore;
   networkAliasStore?: NetworkAliasStore;
   workspaceDir?: string;
@@ -276,6 +445,8 @@ export class AdvisorService {
   private readonly regionStore: RegionStore;
   private readonly networkAliasStore: NetworkAliasStore;
   private readonly enableClientUiTools: boolean;
+  private readonly enableCommandTools: boolean;
+  private readonly pendingCommandConfirmations = new Map<string, PendingCommandConfirmation>();
 
   constructor(
     dataSource: GameDataSource,
@@ -291,6 +462,7 @@ export class AdvisorService {
       options?.networkAliasStore ??
       new NetworkAliasStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
+    this.enableCommandTools = options?.enableCommandTools ?? false;
   }
 
   getRegionStore(): RegionStore {
@@ -301,9 +473,24 @@ export class AdvisorService {
     return this.networkAliasStore;
   }
 
+  getAvailableToolNames(): ExposedToolName[] {
+    const names: ExposedToolName[] = [
+      ...READ_ONLY_TOOL_NAMES,
+      ...LOCAL_ARCHIVE_TOOL_NAMES,
+    ];
+    if (this.enableClientUiTools) {
+      names.push(...CLIENT_UI_TOOL_NAMES);
+    }
+    if (this.enableCommandTools) {
+      names.push(...COMMAND_TOOL_NAMES);
+    }
+    return names;
+  }
+
   isToolAllowed(name: string): name is ExposedToolName {
     if (TOOL_ALLOW_LIST.has(name)) return true;
-    return this.enableClientUiTools && UI_TOOL_ALLOW_LIST.has(name);
+    if (this.enableClientUiTools && UI_TOOL_ALLOW_LIST.has(name)) return true;
+    return this.enableCommandTools && COMMAND_TOOL_ALLOW_LIST.has(name);
   }
 
   assertToolAllowed(name: string): asserts name is ExposedToolName {
@@ -925,40 +1112,83 @@ export class AdvisorService {
     } while (cursor);
 
     // For live data sources that only query recipes on demand by itemKey (e.g. AIM),
-    // perform a bounded BFS fetch starting from targetItemId if not yet present.
+    // perform a bounded BFS fetch starting from targetItemId, seeding any uncached
+    // dependencies even if targetItemId was already cached in allRecipes.
     const targetTrimmed = input.targetItemId.trim();
-    const hasTargetRecipe = allRecipes.some((r) => r.outputs.some((o) => o.itemId === targetTrimmed));
-    if (!hasTargetRecipe && this.dataSource.kind !== "mock") {
+    if (this.dataSource.kind !== "mock") {
       const stopSet = new Set(input.stopAtItems ?? []);
-      const visitedItems = new Set<string>();
+      const processedItems = new Set<string>();
+      const queuedItems = new Set<string>([targetTrimmed]);
       const queue: string[] = [targetTrimmed];
       const maxOnDemandItems = 25;
+      let queriedItemsCount = 0;
 
-      while (queue.length > 0 && visitedItems.size < maxOnDemandItems) {
-        const nextItem = queue.shift()!;
-        if (visitedItems.has(nextItem) || stopSet.has(nextItem)) continue;
-        visitedItems.add(nextItem);
-
-        const itemPage = await this.dataSource.queryRecipes({
-          sessionId: profile.sessionId,
-          dataRevision: profile.dataRevision,
-          itemKey: nextItem,
-          limit: 50,
-        });
-        this.assertEnvelopeMatches(itemPage, profile, "while querying on-demand recipes for BOM calculation");
-        for (const r of itemPage.data.items) {
-          if (!seenRecipeIds.has(r.recipeId)) {
-            seenRecipeIds.add(r.recipeId);
-            allRecipes.push(r);
+      const enqueueRecipeInputs = (recipe: RecipeRecord): void => {
+        if (recipe.incomplete) return;
+        for (const ing of recipe.inputs) {
+          const childId = ing.itemId ?? ing.candidates[0];
+          if (childId && !processedItems.has(childId) && !queuedItems.has(childId) && !stopSet.has(childId)) {
+            queuedItems.add(childId);
+            queue.push(childId);
           }
-          if (!r.incomplete) {
-            for (const ing of r.inputs) {
-              const childId = ing.itemId ?? ing.candidates[0];
-              if (childId && !visitedItems.has(childId) && !stopSet.has(childId)) {
-                queue.push(childId);
-              }
+        }
+      };
+
+      const selectBfsRecipe = (itemKey: string, recipes: ReadonlyArray<RecipeRecord>): RecipeRecord | undefined => {
+        const completeCandidates = recipes.filter(
+          (r) =>
+            !r.incomplete &&
+            r.outputs.some((o) => o.itemId === itemKey && (o.chance ?? 1) >= 1 && o.amount > 0)
+        );
+        if (completeCandidates.length === 0) return undefined;
+
+        const preferredId =
+          mergedPreferred?.[itemKey] ??
+          (itemKey === targetTrimmed && input.targetComponentsKey
+            ? mergedPreferred?.[makeItemKey(itemKey, input.targetComponentsKey)]
+            : undefined);
+        if (preferredId !== undefined) {
+          const preferredMatch = completeCandidates.find((r) => r.recipeId === preferredId);
+          if (preferredMatch) return preferredMatch;
+        }
+
+        const ranked = rankBomRecipes(completeCandidates, itemKey);
+        return ranked.find((r) => classifyRecipeTier(r) <= 2);
+      };
+
+      while (queue.length > 0) {
+        const nextItem = queue.shift()!;
+        if (processedItems.has(nextItem) || stopSet.has(nextItem)) continue;
+        processedItems.add(nextItem);
+
+        let recipesForItem = allRecipes.filter((r) =>
+          r.outputs.some((o) => o.itemId === nextItem && (o.chance ?? 1) >= 1 && o.amount > 0)
+        );
+
+        if (recipesForItem.length === 0) {
+          if (queriedItemsCount >= maxOnDemandItems) {
+            continue;
+          }
+          queriedItemsCount += 1;
+          const itemPage = await this.dataSource.queryRecipes({
+            sessionId: profile.sessionId,
+            dataRevision: profile.dataRevision,
+            itemKey: nextItem,
+            limit: 50,
+          });
+          this.assertEnvelopeMatches(itemPage, profile, "while querying on-demand recipes for BOM calculation");
+          for (const r of itemPage.data.items) {
+            if (!seenRecipeIds.has(r.recipeId)) {
+              seenRecipeIds.add(r.recipeId);
+              allRecipes.push(r);
             }
           }
+          recipesForItem = itemPage.data.items;
+        }
+
+        const selected = selectBfsRecipe(nextItem, recipesForItem);
+        if (selected) {
+          enqueueRecipeInputs(selected);
         }
       }
     }
@@ -1380,11 +1610,17 @@ export class AdvisorService {
       expectedBlockId = input.expectedBlockId.trim();
     }
 
+    if (input.seeThrough !== undefined && typeof input.seeThrough !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "seeThrough must be a boolean.");
+    }
+    const seeThrough = input.seeThrough ?? true;
+
     const result = await this.dataSource.highlightBlocks({
       action: "highlight",
       dimension: input.dimension.trim(),
       positions: normalizedPositions,
       durationSeconds,
+      seeThrough,
       ...(label !== undefined ? { label } : {}),
       ...(color !== undefined ? { color } : {}),
       ...(expectedBlockId !== undefined ? { expectedBlockId } : {}),
@@ -2235,5 +2471,232 @@ export class AdvisorService {
         : {}),
     });
     return this.verifyActiveEnvelope(res, "before returning crafting jobs");
+  }
+
+  private pruneStaleCommandConfirmations(
+    activeWorldId: string,
+    activeSessionId: string,
+    nowMs: number,
+    preserveToken?: string
+  ): void {
+    for (const [token, entry] of this.pendingCommandConfirmations.entries()) {
+      if (token === preserveToken) continue;
+      if (
+        entry.expiresAtMs <= nowMs ||
+        entry.worldId !== activeWorldId ||
+        entry.sessionId !== activeSessionId
+      ) {
+        this.pendingCommandConfirmations.delete(token);
+      }
+    }
+  }
+
+  async worldRunCommand(input: RunCommandInput): Promise<DataEnvelope<RunCommandResult>> {
+    if (!this.enableCommandTools) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'Tool "world_run_command" is disabled (enableCommandTools=false).'
+      );
+    }
+    if (typeof this.dataSource.runCommand !== "function") {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'The active data source does not support command execution ("world.run_command").',
+        { requiredCapability: "world.run_command" }
+      );
+    }
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "world_run_command input must be a plain object.");
+    }
+    if (typeof input.command !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "command must be a string.");
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.confirmed !== undefined && typeof input.confirmed !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "confirmed must be a boolean.");
+    }
+    if (input.confirmationToken !== undefined && typeof input.confirmationToken !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "confirmationToken must be a string.");
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (!profile.data.world.isSingleplayer || profile.data.world.openToLan) {
+      this.pendingCommandConfirmations.clear();
+      throw new AdvisorError(
+        "NOT_SINGLEPLAYER",
+        "Command execution is disabled outside private singleplayer worlds."
+      );
+    }
+    if (!profile.data.capabilities.includes("world.run_command")) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'The active data source does not advertise "world.run_command" capability.',
+        { requiredCapability: "world.run_command" }
+      );
+    }
+
+    const nowMs = Date.now();
+    this.pruneStaleCommandConfirmations(
+      profile.worldId,
+      profile.sessionId,
+      nowMs,
+      input.confirmationToken?.trim()
+    );
+
+    const parsed = parseAndValidateCommand(input.command);
+
+    if (parsed.tier === "safe_whitelist") {
+      const result = await this.dataSource.runCommand({
+        command: parsed.normalizedCommand,
+        sessionId: profile.sessionId,
+      });
+      return this.verifyCommandEnvelope(result, profile);
+    }
+
+    const hasConfirmFlag = input.confirmed === true;
+    const rawToken = input.confirmationToken;
+    const trimmedToken = rawToken !== undefined ? rawToken.trim() : undefined;
+    const hasConfirmationAttempt = input.confirmed !== undefined || rawToken !== undefined;
+
+    if (!hasConfirmFlag && trimmedToken === undefined) {
+      const confirmationToken = `cmdconf_${randomUUID()}`;
+      const expiresAtMs = nowMs + COMMAND_CONFIRMATION_TTL_MS;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const impactSummary = buildCommandImpactSummary(
+        parsed.rootCommand,
+        parsed.normalizedCommand
+      );
+
+      this.pendingCommandConfirmations.set(confirmationToken, {
+        worldId: profile.worldId,
+        sessionId: profile.sessionId,
+        normalizedCommand: parsed.normalizedCommand,
+        expiresAtMs,
+      });
+
+      return {
+        worldId: profile.worldId,
+        sessionId: profile.sessionId,
+        dataRevision: profile.dataRevision,
+        source: profile.source,
+        sampledAt: profile.sampledAt,
+        data: {
+          executed: false,
+          requiresConfirmation: true,
+          tier: "confirmation_required",
+          normalizedCommand: parsed.normalizedCommand,
+          rootCommand: parsed.rootCommand,
+          confirmationToken,
+          expiresAt,
+          impactSummary,
+          message: `Confirmation required before executing "/${parsed.normalizedCommand}". Re-call world_run_command with confirmed=true and confirmationToken="${confirmationToken}".`,
+        },
+      };
+    }
+
+    if (hasConfirmationAttempt && (!hasConfirmFlag || !trimmedToken)) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        "Tier 2 command confirmation requires both confirmed=true and a non-empty confirmationToken."
+      );
+    }
+
+    const entry = this.pendingCommandConfirmations.get(trimmedToken!);
+    if (!entry) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "Confirmation token is unknown or has already been consumed; request a new confirmation token."
+      );
+    }
+    if (nowMs >= entry.expiresAtMs) {
+      this.pendingCommandConfirmations.delete(trimmedToken!);
+      throw new AdvisorError(
+        "CONFLICT",
+        "Confirmation token has expired; request a new confirmation token."
+      );
+    }
+    if (entry.worldId !== profile.worldId || entry.sessionId !== profile.sessionId) {
+      this.pendingCommandConfirmations.delete(trimmedToken!);
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        "Confirmation token was issued for a different world or session; call pack_get_profile and request a new confirmation.",
+        {
+          activeWorldId: profile.worldId,
+          activeSessionId: profile.sessionId,
+          currentDataRevision: profile.dataRevision,
+        }
+      );
+    }
+    if (entry.normalizedCommand !== parsed.normalizedCommand) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Confirmation token is bound to "/${entry.normalizedCommand}" and cannot be used for "/${parsed.normalizedCommand}".`
+      );
+    }
+
+    // Consume single-use token before executing upstream command.
+    this.pendingCommandConfirmations.delete(trimmedToken!);
+
+    const result = await this.dataSource.runCommand({
+      command: parsed.normalizedCommand,
+      sessionId: profile.sessionId,
+      confirmed: true,
+      confirmationToken: trimmedToken,
+    });
+    return this.verifyCommandEnvelope(result, profile);
+  }
+
+  private async verifyCommandEnvelope(
+    result: DataEnvelope<RunCommandResult>,
+    initialProfile: DataEnvelope<PackProfile>
+  ): Promise<DataEnvelope<RunCommandResult>> {
+    if (
+      result.worldId !== initialProfile.worldId ||
+      result.sessionId !== initialProfile.sessionId ||
+      result.dataRevision < initialProfile.dataRevision
+    ) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        "Active world or session changed during command execution.",
+        {
+          activeWorldId: result.worldId,
+          activeSessionId: result.sessionId,
+          currentDataRevision: result.dataRevision,
+          expectedWorldId: initialProfile.worldId,
+          expectedSessionId: initialProfile.sessionId,
+          expectedDataRevision: initialProfile.dataRevision,
+        }
+      );
+    }
+
+    const current = await this.dataSource.getProfile(result.sessionId);
+    if (!current.data.world.isSingleplayer || current.data.world.openToLan) {
+      throw new AdvisorError(
+        "NOT_SINGLEPLAYER",
+        "World opened to LAN or left private singleplayer during command execution."
+      );
+    }
+    if (
+      current.worldId !== result.worldId ||
+      current.sessionId !== result.sessionId ||
+      current.dataRevision < result.dataRevision
+    ) {
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        "Active world or session changed after command execution.",
+        {
+          activeWorldId: current.worldId,
+          activeSessionId: current.sessionId,
+          currentDataRevision: current.dataRevision,
+          expectedWorldId: result.worldId,
+          expectedSessionId: result.sessionId,
+          expectedDataRevision: result.dataRevision,
+        }
+      );
+    }
+
+    return result;
   }
 }

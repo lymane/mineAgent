@@ -736,6 +736,11 @@ const UI_TOOL_DEFINITIONS = [
           description:
             "Optional expected block registry ID to reject stale, removed, or replaced targets before highlighting.",
         },
+        seeThrough: {
+          type: "boolean",
+          description:
+            "Optional boolean to render the wireframe outline through walls (default true).",
+        },
         sessionId: {
           type: "string",
           description:
@@ -784,6 +789,43 @@ const UI_TOOL_DEFINITIONS = [
           type: "string",
           description:
             "Optional active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+      },
+    },
+  },
+];
+
+const COMMAND_TOOL_DEFINITIONS = [
+  {
+    name: "world_run_command",
+    description:
+      "Execute a Minecraft command strictly inside a private singleplayer world (worldId, sessionId, dataRevision) using a two-tier safety policy: Tier 1 safe read-only/reload commands (/reload, /seed, /list, /time query, /gamerule <rule>, /difficulty, /locate, /tps, /neoforge tps) execute immediately; Tier 2 world-modifying or item-granting commands (e.g. /give, /setblock) require two-step explicit confirmation using a single-use, command-bound confirmationToken; administrative/LAN commands (publish, stop, op, deop, ban, ban-ip, pardon, pardon-ip, whitelist, kick, save-off, including via execute ... run) are unconditionally blocked. Fails with NOT_SINGLEPLAYER, CAPABILITY_UNAVAILABLE, CONFLICT, SESSION_EXPIRED, INVALID_ARGUMENT, BRIDGE_OFFLINE, or TIMEOUT.",
+    annotations: {
+      readOnlyHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      required: ["command"],
+      properties: {
+        command: {
+          type: "string",
+          description:
+            "Minecraft command to execute (with at most one optional leading '/'; rejects ';', newlines, control characters, and unconditionally blocked commands).",
+        },
+        sessionId: {
+          type: "string",
+          description:
+            "Optional active sessionId from pack_get_profile; fails with SESSION_EXPIRED if the world changed or restarted.",
+        },
+        confirmed: {
+          type: "boolean",
+          description:
+            "Must be true together with confirmationToken when confirming a Tier 2 command after user approval.",
+        },
+        confirmationToken: {
+          type: "string",
+          description:
+            "Single-use, command-bound confirmation token returned by the initial Tier 2 world_run_command call.",
         },
       },
     },
@@ -938,10 +980,12 @@ function asJsonResult(payload: unknown, isError = false) {
 
 export interface CreateMcpServerOptions {
   enableClientUiTools?: boolean;
+  enableCommandTools?: boolean;
 }
 
 export function createMcpServer(service: AdvisorService, options?: CreateMcpServerOptions): Server {
   const enableClientUiTools = options?.enableClientUiTools ?? false;
+  const enableCommandTools = options?.enableCommandTools ?? false;
   const server = new Server(
     { name: "mineagent-advisor", version: "0.2.0" },
     { capabilities: { tools: {} } }
@@ -949,7 +993,11 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
 
   const baseTools = [...TOOL_DEFINITIONS, ...LOCAL_ARCHIVE_TOOL_DEFINITIONS];
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: enableClientUiTools ? [...baseTools, ...UI_TOOL_DEFINITIONS] : baseTools,
+    tools: [
+      ...baseTools,
+      ...(enableClientUiTools ? UI_TOOL_DEFINITIONS : []),
+      ...(enableCommandTools ? COMMAND_TOOL_DEFINITIONS : []),
+    ],
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -1267,7 +1315,18 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               label: optionalNonEmptyString(args, "label"),
               color: optionalNonEmptyString(args, "color"),
               expectedBlockId: optionalNonEmptyString(args, "expectedBlockId"),
+              seeThrough: optionalBoolean(args, "seeThrough"),
               sessionId: optionalString(args, "sessionId"),
+            })
+          );
+        }
+        case "world_run_command": {
+          return asJsonResult(
+            await service.worldRunCommand({
+              command: requiredNonEmptyString(args, "command"),
+              sessionId: optionalString(args, "sessionId"),
+              confirmed: optionalBoolean(args, "confirmed"),
+              confirmationToken: optionalNonEmptyString(args, "confirmationToken"),
             })
           );
         }
@@ -1362,8 +1421,22 @@ if (isMain) {
         ? false
         : mode === "bridge" || mode === "aim";
 
-  const service = new AdvisorService(source, undefined, { enableClientUiTools });
-  const server = createMcpServer(service, { enableClientUiTools });
+  const rawEnableCmd = process.env.MINEAGENT_ENABLE_COMMAND_TOOLS?.trim().toLowerCase();
+  const enableCommandTools =
+    rawEnableCmd === "1" || rawEnableCmd === "true"
+      ? true
+      : rawEnableCmd === "0" || rawEnableCmd === "false"
+        ? false
+        : mode === "bridge";
+
+  const service = new AdvisorService(source, undefined, {
+    enableClientUiTools,
+    enableCommandTools,
+  });
+  const server = createMcpServer(service, {
+    enableClientUiTools,
+    enableCommandTools,
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
