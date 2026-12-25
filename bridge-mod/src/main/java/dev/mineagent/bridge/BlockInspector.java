@@ -34,6 +34,7 @@ import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.DropperBlock;
 import net.minecraft.world.level.block.HopperBlock;
+import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
@@ -54,6 +55,7 @@ import net.neoforged.neoforge.energy.IEnergyStorage;
 import net.neoforged.neoforge.fluids.FluidStack;
 import net.neoforged.neoforge.fluids.capability.IFluidHandler;
 import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.VanillaHopperItemHandler;
 import net.neoforged.neoforge.items.wrapper.InvWrapper;
 import net.neoforged.neoforge.items.wrapper.SidedInvWrapper;
 
@@ -137,8 +139,9 @@ public final class BlockInspector {
 
     private static ContainerSlotKey extractContainerSlotKey(IItemHandler handler) {
         try {
-            // R2a: Only trust exact standard wrapper classes; unknown subclasses may remap visible slots.
-            if (handler.getClass() == InvWrapper.class) {
+            // R2a: Trust standard InvWrapper and NeoForge's VanillaHopperItemHandler (extends InvWrapper);
+            // keep unknown custom InvWrapper subclasses unrecognized to avoid double-counting modded blocks.
+            if (handler.getClass() == InvWrapper.class || handler.getClass() == VanillaHopperItemHandler.class) {
                 InvWrapper iw = (InvWrapper) handler;
                 Container c = iw.getInv();
                 if (c != null) {
@@ -1038,6 +1041,17 @@ public final class BlockInspector {
                     ? state.getValue(DispenserBlock.FACING).getName() : null);
             addNullableBool(m, "triggered", state.hasProperty(DispenserBlock.TRIGGERED)
                     ? state.getValue(DispenserBlock.TRIGGERED) : null);
+            return m;
+        }
+
+        if (state.getBlock() instanceof LeverBlock) {
+            m.addProperty("kind", "lever");
+            addNullableBool(m, "powered", state.hasProperty(LeverBlock.POWERED)
+                    ? state.getValue(LeverBlock.POWERED) : null);
+            addNullableStr(m, "facing", state.hasProperty(LeverBlock.FACING)
+                    ? state.getValue(LeverBlock.FACING).getName() : null);
+            addNullableStr(m, "attachFace", state.hasProperty(LeverBlock.FACE)
+                    ? state.getValue(LeverBlock.FACE).getSerializedName() : null);
             return m;
         }
 

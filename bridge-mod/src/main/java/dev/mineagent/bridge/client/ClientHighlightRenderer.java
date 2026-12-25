@@ -3,8 +3,10 @@ package dev.mineagent.bridge.client;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
 import dev.mineagent.bridge.GameBridge;
 import dev.mineagent.bridge.Json;
 import net.minecraft.client.Camera;
@@ -14,6 +16,7 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
@@ -23,15 +26,20 @@ import net.neoforged.neoforge.common.NeoForge;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalDouble;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Client-side timed wireframe outline highlighter for MineAgent M6.3.
  * Automatically clears on TTL expiry, dimension change, logout, LAN publish, or block removal.
  */
 public final class ClientHighlightRenderer {
+    private static final float SEE_THROUGH_ALPHA = 0.65f;
+    private static final float FOREGROUND_ALPHA = 1.0f;
+
     private static final AtomicBoolean REGISTERED = new AtomicBoolean(false);
-    private static volatile HighlightState activeState;
+    private static final AtomicReference<HighlightState> ACTIVE_STATE = new AtomicReference<>();
 
     private record TrackedPos(BlockPos pos, String blockId) {}
 
@@ -43,8 +51,46 @@ public final class ClientHighlightRenderer {
             float g,
             float b,
             String label,
-            String colorHex
+            String colorHex,
+            boolean seeThrough
     ) {}
+
+    /**
+     * Custom RenderType definitions for see-through block outlines.
+     * Omits ITEM_ENTITY_TARGET so Fabulous graphics post-processing does not depth-composite the lines.
+     */
+    private static final class HighlightRenderTypes extends RenderType {
+        private HighlightRenderTypes(
+                String name,
+                VertexFormat format,
+                VertexFormat.Mode mode,
+                int bufferSize,
+                boolean affectsCrumbling,
+                boolean sortOnUpload,
+                Runnable setupState,
+                Runnable clearState
+        ) {
+            super(name, format, mode, bufferSize, affectsCrumbling, sortOnUpload, setupState, clearState);
+        }
+
+        static final RenderType SEE_THROUGH_LINES = create(
+                "mineagent_see_through_lines",
+                DefaultVertexFormat.POSITION_COLOR_NORMAL,
+                VertexFormat.Mode.LINES,
+                1536,
+                false,
+                false,
+                CompositeState.builder()
+                        .setShaderState(RENDERTYPE_LINES_SHADER)
+                        .setLineState(new LineStateShard(OptionalDouble.empty()))
+                        .setLayeringState(VIEW_OFFSET_Z_LAYERING)
+                        .setTransparencyState(TRANSLUCENT_TRANSPARENCY)
+                        .setWriteMaskState(COLOR_WRITE)
+                        .setCullState(NO_CULL)
+                        .setDepthTestState(NO_DEPTH_TEST)
+                        .createCompositeState(false)
+        );
+    }
 
     private ClientHighlightRenderer() {}
 
@@ -52,6 +98,16 @@ public final class ClientHighlightRenderer {
         if (!REGISTERED.compareAndSet(false, true)) return;
         NeoForge.EVENT_BUS.addListener(RenderLevelStageEvent.class, ClientHighlightRenderer::onRenderLevelStage);
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, event -> clearAll());
+    }
+
+    public static JsonObject worldNotLoaded(String action) {
+        JsonObject err = Json.obj();
+        err.addProperty("ok", false);
+        err.addProperty("action", action);
+        err.addProperty("active", false);
+        err.addProperty("reason", "world_not_loaded");
+        err.addProperty("note", "No active client world loaded.");
+        return err;
     }
 
     public static JsonObject setHighlight(
@@ -62,17 +118,40 @@ public final class ClientHighlightRenderer {
             String hexColor,
             String expectedBlockId
     ) {
+        return setHighlight(dimension, rawPositions, durationSeconds, label, hexColor, expectedBlockId, true);
+    }
+
+    public static JsonObject setHighlight(
+            String dimension,
+            List<BlockPos> rawPositions,
+            int durationSeconds,
+            String label,
+            String hexColor,
+            String expectedBlockId,
+            boolean seeThrough
+    ) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) {
-            JsonObject err = Json.obj();
-            err.addProperty("ok", false);
-            err.addProperty("action", "highlight");
-            err.addProperty("active", false);
-            err.addProperty("reason", "world_not_loaded");
-            err.addProperty("note", "No active client world loaded.");
-            return err;
+            return worldNotLoaded("highlight");
         }
-        String currentDim = mc.level.dimension().location().toString();
+        return applyValidatedHighlight(
+                mc.level, dimension, rawPositions, durationSeconds, label, hexColor, expectedBlockId, seeThrough);
+    }
+
+    public static JsonObject applyValidatedHighlight(
+            Level level,
+            String dimension,
+            List<BlockPos> rawPositions,
+            int durationSeconds,
+            String label,
+            String hexColor,
+            String expectedBlockId,
+            boolean seeThrough
+    ) {
+        if (level == null) {
+            return worldNotLoaded("highlight");
+        }
+        String currentDim = level.dimension().location().toString();
         if (!currentDim.equals(dimension)) {
             JsonObject err = Json.obj();
             err.addProperty("ok", false);
@@ -98,12 +177,12 @@ public final class ClientHighlightRenderer {
         String firstInvalidReason = null;
 
         for (BlockPos p : rawPositions) {
-            if (!mc.level.isLoaded(p)) {
+            if (!level.isLoaded(p)) {
                 if (firstInvalidReason == null) firstInvalidReason = "chunk_unloaded";
                 invalidArr.add(invalidEntry(p, "chunk_unloaded", null, expected));
                 continue;
             }
-            BlockState state = mc.level.getBlockState(p);
+            BlockState state = level.getBlockState(p);
             String actualId = String.valueOf(BuiltInRegistries.BLOCK.getKey(state.getBlock()));
             if (state.isAir()) {
                 if (firstInvalidReason == null) firstInvalidReason = "block_removed";
@@ -136,13 +215,15 @@ public final class ClientHighlightRenderer {
             if (label != null && !label.isBlank()) fail.addProperty("label", label.trim());
             else fail.add("label", JsonNull.INSTANCE);
             fail.add("color", JsonNull.INSTANCE);
+            fail.addProperty("seeThrough", seeThrough);
             fail.addProperty("reason", firstInvalidReason == null ? "invalid_target" : firstInvalidReason);
             fail.addProperty("note", "No valid loaded target blocks remained to highlight.");
             return fail;
         }
 
         long expiresAtMs = System.currentTimeMillis() + clampedSeconds * 1000L;
-        activeState = new HighlightState(dimension, List.copyOf(tracked), expiresAtMs, r, g, b, label, colorHex);
+        ACTIVE_STATE.set(new HighlightState(
+                dimension, List.copyOf(tracked), expiresAtMs, r, g, b, label, colorHex, seeThrough));
 
         JsonObject out = Json.obj();
         out.addProperty("ok", true);
@@ -159,6 +240,7 @@ public final class ClientHighlightRenderer {
         if (label != null && !label.isBlank()) out.addProperty("label", label.trim());
         else out.add("label", JsonNull.INSTANCE);
         out.addProperty("color", colorHex);
+        out.addProperty("seeThrough", seeThrough);
         out.add("reason", JsonNull.INSTANCE);
         out.add("note", JsonNull.INSTANCE);
         return out;
@@ -178,8 +260,7 @@ public final class ClientHighlightRenderer {
     }
 
     public static JsonObject clearAll() {
-        HighlightState prev = activeState;
-        activeState = null;
+        HighlightState prev = ACTIVE_STATE.getAndSet(null);
         int clearedCount = prev == null ? 0 : prev.positions().size();
 
         JsonObject out = Json.obj();
@@ -200,25 +281,25 @@ public final class ClientHighlightRenderer {
 
     private static void onRenderLevelStage(RenderLevelStageEvent event) {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) return;
-        HighlightState state = activeState;
+        HighlightState state = ACTIVE_STATE.get();
         if (state == null) return;
 
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) {
-            activeState = null;
+            ACTIVE_STATE.compareAndSet(state, null);
             return;
         }
         if (System.currentTimeMillis() >= state.expiresAtMs()) {
-            activeState = null;
+            ACTIVE_STATE.compareAndSet(state, null);
             return;
         }
         if (GameBridge.running() && GameBridge.server().isPublished()) {
-            activeState = null;
+            ACTIVE_STATE.compareAndSet(state, null);
             return;
         }
         String currentDim = mc.level.dimension().location().toString();
         if (!currentDim.equals(state.dimension())) {
-            activeState = null;
+            ACTIVE_STATE.compareAndSet(state, null);
             return;
         }
 
@@ -242,13 +323,24 @@ public final class ClientHighlightRenderer {
             remaining.add(tp);
         }
         if (remaining.isEmpty()) {
-            activeState = null;
+            ACTIVE_STATE.compareAndSet(state, null);
             return;
         }
         if (pruned) {
-            activeState = new HighlightState(
+            HighlightState prunedState = new HighlightState(
                     state.dimension(), List.copyOf(remaining), state.expiresAtMs(),
-                    state.r(), state.g(), state.b(), state.label(), state.colorHex());
+                    state.r(), state.g(), state.b(), state.label(), state.colorHex(),
+                    state.seeThrough());
+            if (!ACTIVE_STATE.compareAndSet(state, prunedState)) {
+                HighlightState latest = ACTIVE_STATE.get();
+                if (latest == null || !currentDim.equals(latest.dimension())) {
+                    return;
+                }
+                state = latest;
+                remaining = state.positions();
+            } else {
+                state = prunedState;
+            }
         }
 
         PoseStack poseStack = event.getPoseStack();
@@ -257,30 +349,47 @@ public final class ClientHighlightRenderer {
 
         Vec3 camPos = camera.getPosition();
         MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
-        var consumer = bufferSource.getBuffer(RenderType.lines());
 
-        RenderSystem.disableDepthTest();
-        try {
-            for (TrackedPos tp : remaining) {
-                BlockPos p = tp.pos();
-                poseStack.pushPose();
-                try {
-                    poseStack.translate(
-                            p.getX() - camPos.x - 0.004,
-                            p.getY() - camPos.y - 0.004,
-                            p.getZ() - camPos.z - 0.004);
-                    LevelRenderer.renderLineBox(
-                            poseStack, consumer,
-                            0.0, 0.0, 0.0,
-                            1.008, 1.008, 1.008,
-                            state.r(), state.g(), state.b(), 1.0f);
-                } finally {
-                    poseStack.popPose();
-                }
+        if (state.seeThrough()) {
+            RenderType seeThroughType = HighlightRenderTypes.SEE_THROUGH_LINES;
+            VertexConsumer seeThroughConsumer = bufferSource.getBuffer(seeThroughType);
+            drawHighlightBoxes(poseStack, seeThroughConsumer, remaining, camPos,
+                    state.r(), state.g(), state.b(), SEE_THROUGH_ALPHA);
+            bufferSource.endBatch(seeThroughType);
+        }
+
+        VertexConsumer foregroundConsumer = bufferSource.getBuffer(RenderType.lines());
+        drawHighlightBoxes(poseStack, foregroundConsumer, remaining, camPos,
+                state.r(), state.g(), state.b(), FOREGROUND_ALPHA);
+        bufferSource.endBatch(RenderType.lines());
+    }
+
+    private static void drawHighlightBoxes(
+            PoseStack poseStack,
+            VertexConsumer consumer,
+            List<TrackedPos> positions,
+            Vec3 camPos,
+            float r,
+            float g,
+            float b,
+            float alpha
+    ) {
+        for (TrackedPos tp : positions) {
+            BlockPos p = tp.pos();
+            poseStack.pushPose();
+            try {
+                poseStack.translate(
+                        p.getX() - camPos.x - 0.004,
+                        p.getY() - camPos.y - 0.004,
+                        p.getZ() - camPos.z - 0.004);
+                LevelRenderer.renderLineBox(
+                        poseStack, consumer,
+                        0.0, 0.0, 0.0,
+                        1.008, 1.008, 1.008,
+                        r, g, b, alpha);
+            } finally {
+                poseStack.popPose();
             }
-            bufferSource.endBatch(RenderType.lines());
-        } finally {
-            RenderSystem.enableDepthTest();
         }
     }
 

@@ -64,6 +64,9 @@ public final class NearbyScanner {
     static final Pattern PROXY_ID_PATTERN = Pattern.compile(
             "controller|storage_link|drawer_controller|network_receiver|me_interface|me_drive|me_chest|external_storage|storage_bus",
             Pattern.CASE_INSENSITIVE);
+    static final Pattern STORAGE_CONTAINER_ID_PATTERN = Pattern.compile(
+            "(?:^|:)(?:.*backpack.*|.*chest.*|.*barrel.*|.*shulker.*|.*crate.*|.*drawer.*)$",
+            Pattern.CASE_INSENSITIVE);
 
     private static final ConcurrentHashMap<String, Continuation> CONTINUATIONS = new ConcurrentHashMap<>();
 
@@ -223,7 +226,6 @@ public final class NearbyScanner {
                         .thenComparingInt(c -> c.z));
             }
 
-            d.requestedChunks = chunksToScan.size();
             int chunkBudget = MAX_CHUNKS_PER_BATCH;
 
             for (CandidateRef ref : seedCandidates) {
@@ -254,6 +256,7 @@ public final class NearbyScanner {
                 }
             }
 
+            d.requestedChunks = idx;
             while (idx < chunksToScan.size()) {
                 d.remainingChunks.add(chunksToScan.get(idx++));
             }
@@ -614,7 +617,8 @@ public final class NearbyScanner {
     static String classifyCategory(
             String blockId, BlockEntity be, int totalSlots, boolean hasFluid, boolean hasEnergy
     ) {
-        if (PROXY_ID_PATTERN.matcher(blockId).find() || totalSlots > PROXY_SLOT_THRESHOLD) {
+        String safeId = blockId == null ? "" : blockId;
+        if (PROXY_ID_PATTERN.matcher(safeId).find() || totalSlots > PROXY_SLOT_THRESHOLD) {
             return "proxy_controller";
         }
         if (be instanceof AbstractFurnaceBlockEntity
@@ -622,21 +626,27 @@ public final class NearbyScanner {
                 || be instanceof DispenserBlockEntity
                 || be instanceof DropperBlockEntity
                 || be instanceof BrewingStandBlockEntity
-                || hasFluid || hasEnergy
-                || MACHINE_ID_PATTERN.matcher(blockId).find()) {
+                || MACHINE_ID_PATTERN.matcher(safeId).find()) {
             return "machine";
         }
         if (be instanceof ChestBlockEntity
                 || be instanceof BarrelBlockEntity
                 || be instanceof ShulkerBoxBlockEntity
-                || be instanceof Container
-                || totalSlots > 0) {
+                || ((STORAGE_CONTAINER_ID_PATTERN.matcher(safeId).find()
+                        || safeId.startsWith("sophisticatedbackpacks:")) && totalSlots > 0)) {
+            return "storage";
+        }
+        if (hasFluid || hasEnergy) {
+            return "machine";
+        }
+        if (be instanceof Container || totalSlots > 0) {
             return "storage";
         }
         return "machine";
     }
 
     static String classifyKind(String blockId, BlockEntity be) {
+        String safeId = blockId == null ? "" : blockId;
         if (be instanceof ChestBlockEntity) return "chest";
         if (be instanceof BarrelBlockEntity) return "barrel";
         if (be instanceof ShulkerBoxBlockEntity) return "shulker_box";
@@ -644,7 +654,11 @@ public final class NearbyScanner {
         if (be instanceof HopperBlockEntity) return "hopper";
         if (be instanceof DropperBlockEntity) return "dropper";
         if (be instanceof DispenserBlockEntity) return "dispenser";
-        if (PROXY_ID_PATTERN.matcher(blockId).find()) return "proxy_controller";
+        if (PROXY_ID_PATTERN.matcher(safeId).find()) return "proxy_controller";
+        if (safeId.startsWith("sophisticatedbackpacks:")
+                || safeId.toLowerCase(Locale.ROOT).contains("backpack")) {
+            return "backpack";
+        }
         return "container";
     }
 

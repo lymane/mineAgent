@@ -315,7 +315,6 @@ public final class RegionScanner {
                         .thenComparingInt(c -> c.z));
             }
 
-            d.requestedChunks = chunksToScan.size();
             int chunkBudget = NearbyScanner.MAX_CHUNKS_PER_BATCH;
 
             for (CandidateRef ref : seedCandidates) {
@@ -350,6 +349,7 @@ public final class RegionScanner {
                 }
             }
 
+            d.requestedChunks = idx;
             while (idx < chunksToScan.size()) {
                 d.remainingChunks.add(chunksToScan.get(idx++));
             }
