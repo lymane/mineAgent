@@ -5,13 +5,13 @@
 排障前先核查 `pack_get_profile().capabilities`：
 
 - 当前基础能力为 `player.state`、`recipes.query`、`storage.snapshot`、`quests.progress`；
-- 连接 **MineAgent Bridge** 后提供 `world.inspect_block`（准星或坐标单方块读取）、`player.equipment`（结构化装备槽位、耐久、附魔）、`storage.nearby`（附近扫描）、`world.inspect_area` / `storage.regions`（区域设备清单与区域库存扫描），以及客户端辅助 `ui.jei_bookmark`、`ui.highlight` 和可选地图能力 `ui.map_overlay`（JourneyMap API v2）、`ui.map_import`（MapFrontiers）；连接旧 AIM 时不含 Bridge 专属能力。
+- 连接 **MineAgent Bridge** 后提供 `world.inspect_block`（准星或坐标单方块读取）、`player.equipment`（结构化装备槽位、耐久、附魔）、`storage.nearby`（附近扫描）、`world.inspect_area` / `storage.regions`（区域设备清单与区域库存扫描），可选单机指令能力 `world.run_command`（`world_run_command`，仅私密单机且 `allowCommands: true` 时启用），以及客户端辅助 `ui.jei_bookmark`、`ui.highlight` 和可选地图能力 `ui.map_overlay`（JourneyMap API v2）、`ui.map_import`（MapFrontiers）；连接旧 AIM 时不含 Bridge 专属能力。
 - 若仅具备 `world.inspect_block` 而缺失 `world.inspect_area`，只能依据单次单方块快照作答；目前仍无 `world.observe_diff` 跨刻自动对比能力。
 - **能力缺失时的原则**：明确向玩家说明观察范围限制，依靠玩家现场描述或手动检查确认细节，绝不伪造未观测到的能量数值、管道状态或方块 NBT 读数。
 
 ## 1.5 单方块点查（`world_inspect_block`）与装备解读（`equipment`）
 
-- **单方块点查与高亮定位**：不传 `x`/`y`/`z` 时读取客户端准星目标（含 `face` 与 `dimension`）；传坐标时三者须同时为整数（允许负坐标）。服务端校验维度、距离、区块加载状态（不强制加载）与当前方块 ID。如需在世界内标记目标位置，调用 `ui_highlight`（双箱标两半，默认 15 秒，可手动 `clear`）；高亮不可用时以文字说明坐标、方向和距离。
+- **单方块点查与高亮定位**：不传 `x`/`y`/`z` 时读取客户端准星目标（含 `face` 与 `dimension`）；传坐标时三者须同时为整数（允许负坐标）。服务端校验维度、距离、区块加载状态（不强制加载）与当前方块 ID。如需在世界内标记目标位置，调用 `ui_highlight`（双箱标两半，默认 15 秒，可手动 `clear`）：可选 `seeThrough` 参数默认为 `true`（在保留前景清晰线框的同时隔墙透视显示，传 `false` 则仅按标准深度遮挡渲染），并保留完整生命周期自动清理（TTL 到期、切维度、登出/停服、开放局域网以及逐方块卸载/拆除/替换剔除）；高亮不可用时以文字说明坐标、方向和距离。
   - `targetFound: false`：按 `reason` 如实提示——`no_block_targeted`（准星落空，请重新瞄准）、`block_removed`（目标已被拆除，请重采）、`chunk_unloaded`（区块未加载）、`unknown_dimension`（未知维度）。
   - `skipped: true`：容器因 `ungenerated_loot_table`（未生成战利品）、`locked_container`（上锁）或不可安全读取实现被跳过，须明确告知 `skipReason`。
   - **原版机器与双箱**：
@@ -19,6 +19,7 @@
     - `furnace` / `blast_furnace` / `smoker`：读取 `input`、`fuel`、`output`、`outputFull`、`burnTimeRemaining`、`burnTimeTotal`、`cookProgress`、`cookTimeTotal`；缺失字段为 `null`（未知）。**不能仅凭一次静止快照断定整条产线故障**，先给出基于可观察事实的下一步检查建议（例如补燃料、清理输出槽）。
     - `hopper`：核对 `facing`、`enabled`、`redstoneLocked`、`transferCooldown`。
     - `dispenser` / `dropper`：核对 `facing`、`triggered` 与内容物。
+    - `lever`：读取 `powered`、`facing` 与 `attachFace`。
     - 通用 Mod 容器：按 `itemViews` / `fluidViews` / `energyViews` 展示可见快照；`relation: "deduplicated"` 表示已去重共享视图，`unverified_distinct` 表示无法确认是否同一库存故分列展示。
 - **装备读取（`world_get_player_context().equipment`）**：
   - 6 个固定槽位：`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`。
@@ -37,6 +38,16 @@
 - **新鲜度与后续动作**：
   - 每次查询按 `samplingWindow` 实时采样；当发生 `region_edit`、切维度、`/reload` 或世界退出时旧扫描游标立即失效，需重新扫描。
   - 对查到的机器或箱子，可直接用其 `positions` 调用 `ui_highlight`（带 `expectedBlockId`）、`world_inspect_block` 深查状态，或用 `region_edit(target="waypoint", action="create", ...)` 保存命名路标。
+
+## 1.7 单机指令执行（`world_run_command`）与安全边界
+
+- **前置与硬性单机边界**：仅在 `pack_get_profile().capabilities` 包含 `"world.run_command"`（宿主开启 `enableCommandTools` 且 Bridge `allowCommands: true`）时可用，且**严格限定私密单机存档**（客户端单机、非专用服、`!isPublished()`、`playerCount <= 1`）。一旦处于开放局域网、多人联机或专用服务端，立即被 `NOT_SINGLEPLAYER` 拦截，不得尝试绕过。
+- **格式校验与无条件黑名单**：规范化会剥离首尾空白与至多 1 个前导 `/`；空串、`//...`、`/ ...`、`;`、控制字符或超长（>1024）均报 `INVALID_ARGUMENT`。以下高危管理/破坏单机边界指令被**无条件禁用**（即使玩家确认也不执行）：`publish`、`stop`、`op`、`deop`、`ban`、`ban-ip`、`pardon`、`pardon-ip`、`whitelist`、`kick`、`save-off`；且会穿透检查 `execute` 中所有 `run <subcommand>` 分支（如 `/execute ... run publish` 同样立即拒绝）。
+- **两级执行边界**：
+  - **Tier 1（`safe_whitelist` — 免逐次确认）**：仅限只读/安全运维指令：`reload`（无参）、`seed`（无参）、`list`（可选 `uuids`）、`time query ...`、只读 `gamerule <rule>`（单参数）、`difficulty`（无参）、`locate ...`、`tps` / `neoforge tps [dim]`。可直接调用 `world_run_command({ command, sessionId })` 执行。注意：`/reload` 会触发**异步数据包同步**（`dataRevision` 在后续服务器 Tick 推进），执行 `/reload` 后若要继续查配方或算料，须先重调 `pack_get_profile` 刷新 `dataRevision`。
+  - **Tier 2（`confirmation_required` — 必须单次确认）**：其余所有合法指令（如 `/give`、`/setblock`、`/fill`、`/clone`、`/summon`、`/tp`、`/clear`、`/gamemode`、`/time set`、`/weather`、修改类 `/gamerule <rule> <val>`、`/difficulty <val>`、`/kill`、`/data`、`/execute`、`/ftbquests` 等）。执行流程必须严格遵守两步握手：
+    1. 先调用 `world_run_command({ command, sessionId })`（不传 `confirmed: true`），工具不会执行指令，而是返回 `requiresConfirmation: true`、`confirmationToken`（120 秒有效，严格单次使用且绑定 `worldId`/`sessionId`/`normalizedCommand`）与 `impactSummary`；
+    2. 向玩家清晰展示规范化后的指令与影响摘要，**获得玩家本次明确同意后**，再调用 `world_run_command({ command, sessionId, confirmed: true, confirmationToken })` 执行。严禁自行代玩家确认、严禁复用已消费令牌或将旧令牌替换给其他指令。
 
 ## 2. 证据分层与标注
 

@@ -33,7 +33,8 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | --- | --- |
 | 新会话、上下文压缩后身份不清、切档或 `SESSION_EXPIRED` | 立即重调 `pack_get_profile`；`worldId` 变化时立即放下旧世界的目标、坐标与待写内容。 |
 | 「铁板怎么做」「还缺多少铁」等临时询问 | 调用 `recipe_lookup` / `storage_get_inventory` / `bom_calculate`；临时需求与库存快照仅用于本轮，**零主动记忆写入**。 |
-| 「附近哪里有铁锭？帮我标一下最近的箱子」 | 先调 `storage_get_inventory(scope="nearby", itemId=..., includePlayer=true)`，严格将**玩家随身**、**仓储容器**、**机器槽位**、**疑似控制器代理**分列并说明未加载区块方向（`unloadedDirections`）；需定位时调 `ui_highlight`（双箱传两半坐标，默认 15 秒）；若 `ui_highlight` 不可用，改为播报坐标、方向和距离。 |
+| 「附近哪里有铁锭？帮我标一下最近的箱子」 | 先调 `storage_get_inventory(scope="nearby", itemId=..., includePlayer=true)`，严格将**玩家随身**、**仓储容器**、**机器槽位**、**疑似控制器代理**分列并说明未加载区块方向（`unloadedDirections`）；需定位时调 `ui_highlight`（双箱传两半坐标，默认 15 秒，`seeThrough` 默认 `true` 可隔墙透视且保留前景清晰轮廓，保留 TTL/切维/LAN/方块变动自动清理）；若 `ui_highlight` 不可用，改为播报坐标、方向和距离。 |
+| 「帮我 `/reload` / 查种子 / `/give` / `/setblock`」等单机游戏内指令 | 先核对 `pack_get_profile().capabilities` 含 `"world.run_command"` 且处于私密单机（非单机/已开局域网/专用服立即返回 `NOT_SINGLEPLAYER`）；严禁无条件黑名单（`/publish`、`/stop`、`/op` 等，含 `/execute ... run ...`）。Tier 1（`safe_whitelist`，如 `/reload`、`/seed`、`/list`、`/time query ...`、只读 `/gamerule <rule>`、`/difficulty`、`/locate ...`、`/neoforge tps`）免逐次确认直接执行（`/reload` 触发异步数据包同步，随后需刷新 `pack_get_profile`）；Tier 2（`confirmation_required`，如 `/give`、`/setblock`、`/fill`、`/time set`）**必须**先请求令牌并在获得玩家明确单次确认后，携单次、绑定指令的 `confirmationToken`（`confirmed: true`）执行。 |
 | 「划出仓储区/机房」「导入地图圈选」「列出基地分区或路标」 | 调用 `region_list` 核对当前 `revision` 与同名/指纹冲突（`fingerprintMismatch` 禁止自动合并）；用 `region_edit`（必带 `expectedRevision`）创建/改名/删改区域（坐标向下取整含负坐标，长方体或 X-Z 多边形+Y 范围）或路标（支持 `fromPlayerPosition` / `fromCrosshair`）；需要地图联动时调 `ui_map_overlay`（`show`/`clear`/`import_frontiers`，仅清理 `mineagent` 图层），无地图 Mod 时回退坐标输入 + `ui_highlight` 标出角点或路标。 |
 | 「机房有哪些机器？」「帮我标出二楼那台熔炉」 | 先调 `region_list` 确认 `regionIds`（同名先展示维度/高度/坐标供选择），再调 `region_inspect` 取得 `deviceSummary` 与分页 `devices`（区分 `position_adjacent` 与 `verified_connected`），并留意 `ordinaryBlocksNote`（普通方块需用 `world_inspect_block` 点查）；按坐标调 `ui_highlight` 定位或 `region_edit` 保存路标。 |
 | 「用背包和仓储区的铁锭算，做 8 个漏斗还差多少？」 | 先调 `region_list` 取 `regionIds`，再调 `storage_get_inventory` 或 `bom_calculate`（设 `scope`/`inventoryScope="regions"`、`regionIds` 与按需 `includePlayer: true`；查询含 ME 网络时加 `includeNetworks: true` 或 `scope="ae2_network"`，并核对 `overlapReport` 防双计）；按 `inventoryCoverage` 与 `uncertainty`（`exact` / `provisional_partial` / `unknown_inventory` / `unresolved_recipes`）和 `omittedScopeReasons` 完整表达确定性与缺失范围。 |
@@ -66,7 +67,7 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 - **记忆管理与世界档案**：选定 4 级记忆方式、读写 `.mineagent/worlds/<worldId>/WORLD.md`、Hindsight `mineagent-<worldId>` 分库、纠错/恢复与跨档复用边界 → 读取 [`references/memory.md`](references/memory.md)。
 - **配方、区域库存与 BOM 算料**：配方分页与版本绑定、库存覆盖（`scope="nearby"|"regions"`、`includePlayer`、`omittedScopeReasons`）、`makeItemKey`、单次/持久 `preferredRecipes` 与 M9.3 不确定性表达（`provisional_partial` / `unknown_inventory` / `unresolved_recipes`） → 读取 [`references/crafting.md`](references/crafting.md)。
 - **任务、分区与地图联动规划**：`quest_plan_path` 过滤、`all`/`any` 分支、Java long 字符串 ID 保真、无任务降级，以及 `region_list`/`region_edit`/`ui_map_overlay`（含 `ui_highlight` 无地图降级与指纹冲突隔离） → 读取 [`references/planning.md`](references/planning.md)。
-- **机器、区域设备与产线排障**：核对当前能力边界（含 `world.inspect_block`、`world.inspect_area`、`player.equipment`）、单方块与 `region_inspect`（`position_adjacent` vs `verified_connected`）、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
+- **机器、区域设备与产线排障**：核对当前能力边界（含 `world.inspect_block`、`world.inspect_area`、`player.equipment`、`world.run_command`）、单方块与 `region_inspect`（`position_adjacent` vs `verified_connected`）、`world_run_command` 单机两级安全边界、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
 
 ## 统一错误码应对
 
@@ -78,6 +79,6 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | `BRIDGE_OFFLINE` | 游戏内桥接尚未就绪或已断开 | 告知玩家游戏连接离线，暂仅基于已有世界档案与当前对话辅助，待重连后重新调用 `pack_get_profile`。 |
 | `TIMEOUT` | 游戏查询或外部服务超时 | 提示本次查询超时并重试或缩窄范围；若发生在记忆写入时，先读取核对原档案后再决定是否补写。 |
 | `NOT_FOUND` | 目标任务/区域/路标/准星目标不存在 | 核对 ID 字符串（任务保持 Java long 原始字符串，区域/路标先调 `region_list` 确认）或退回通用规划流程，不凭空编造目标。 |
-| `CONFLICT` | `region_edit` `expectedRevision` 冲突、扫描期间区域版本变更，或 `saveFingerprint` / `worldId` 不匹配 | 重调 `region_list` 获取最新 `revision` 或 `unmergedMatchingArchives`；遇到 `save_fingerprint_mismatch` 严禁按同名自动合并，须由玩家明确确认 `confirm_fingerprint` 或 `reset_archive`。 |
+| `CONFLICT` | `region_edit` `expectedRevision` 冲突、扫描期间区域版本变更、`saveFingerprint` / `worldId` 不匹配，或 `world_run_command` 的 `confirmationToken` 已过期/已消费复用 | 重调 `region_list` 获取最新 `revision` 或 `unmergedMatchingArchives`（遇到 `save_fingerprint_mismatch` 严禁按同名自动合并，须由玩家确认 `confirm_fingerprint` 或 `reset_archive`）；指令令牌失效时重新发起确认流程，禁止复用旧令牌。 |
 | `CORRUPT_DATA` | 存档区 `regions.json` 损坏或不符合 schema | 告知玩家原文件已原样保留及路径（`details.filePath`），切勿自动覆写，待人工修复或玩家确认后执行 `reset_archive`。 |
-| `INVALID_ARGUMENT` | 参数格式或约束不合法（如空字符串、负数、自交/零面积/跨维度/越界区域、`scope!="regions"` 时传 `regionIds` 等） | 依据报错修正入参类型与取值后重新调用。 |
+| `INVALID_ARGUMENT` | 参数格式或约束不合法（如空字符串、负数、自交/零面积/跨维度/越界区域、`scope!="regions"` 时传 `regionIds`、`world_run_command` 命中黑名单/双斜杠/令牌与指令不匹配等） | 依据报错修正入参类型与取值后重新调用；命中无条件指令黑名单时直接拒绝，不得尝试绕过。 |

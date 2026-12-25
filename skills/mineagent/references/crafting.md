@@ -3,7 +3,7 @@
 ## 1. 配方查询（`recipe_lookup`）
 
 - **参数**：`sessionId`、`dataRevision`、`itemKey`（支持精确 `itemId` 或本地化名称，如「铁板」）、`cursor`、`limit`（正整数 1..200，默认 20）。
-- **版本与分页绑定**：连续分页拉取 `nextCursor` 时，保持同一 `sessionId` 与 `dataRevision`；若游戏内执行 `/reload` 或切档导致 `SESSION_EXPIRED`，先重调 `pack_get_profile` 刷新后再查。
+- **版本与分页绑定**：连续分页拉取 `nextCursor` 时，保持同一 `sessionId` 与 `dataRevision`；若游戏内执行 `/reload`（`world_run_command` 的 `/reload` 会触发异步数据包同步，在后续 Tick 推进 `dataRevision`）或切档导致 `SESSION_EXPIRED`，先重调 `pack_get_profile` 刷新后再查。
 - **可信度与覆盖检查**：
   - 核对返回的 `coverage`（`standard_only` | `partial_modded` | `full_snapshot`）与 `unparsedCount`。
   - 留意每条 `RecipeRecord` 的 `source`、`sourceNotes`（例如 KubeJS 魔改覆盖说明）以及 `incomplete?: boolean`。若 `incomplete: true` 或 `unparsedCount > 0`，明确提示存在未完全解析配方，需要玩家游戏内核对。
@@ -22,7 +22,8 @@
   - 若 `coverage.unloadedChunks > 0`，明确说明未加载方向（`unloadedDirections`）；若存在 `skippedSources` 或 `unverifiedSourceDetails`，说明跳过/未核实原因。
   - 区域查询同时返回 `samplingWindow`（`startedAt` / `completedAt`）与 `regionsRevision`；编辑区域或切维度会使旧扫描游标失效。
 - **目标定位（`ui_highlight`）**：
-  - 玩家说「标出来 / 高亮最近的箱子」时，调用 `ui_highlight({ action: "highlight", dimension, positions, expectedBlockId, durationSeconds: 15 })`；双箱须同时传入 `positions` 中的两半坐标，已知方块 ID 时传入 `expectedBlockId` 防止目标已拆除/替换/未加载仍返回成功。玩家说「取消高亮」时调用 `action: "clear"`。
+  - 玩家说「标出来 / 高亮最近的箱子」时，调用 `ui_highlight({ action: "highlight", dimension, positions, expectedBlockId, durationSeconds: 15, seeThrough: true })`；双箱须同时传入 `positions` 中的两半坐标，已知方块 ID 时传入 `expectedBlockId` 防止目标已拆除/替换/未加载仍返回成功。
+  - `seeThrough` 默认为 `true`：在保留前景线框清晰度的同时可隔墙透视显示（传 `false` 可恢复按方块深度遮挡渲染）；仍沿用原有 TTL 到期、切维度、登出/停服、开放局域网及逐方块卸载/拆除/替换自动清理机制。玩家说「取消高亮」时调用 `action: "clear"`。
   - 若 `ui_highlight` 返回 `CAPABILITY_UNAVAILABLE`（如旧 AIM 或未启用 UI 工具），退回文本播报坐标、方向与距离。
 - **可见范围声明**：每次引用库存或净缺口结论时，必须核对返回中的 `complete`、`omittedScopes` 与 `omittedScopeReasons`（例如 `["ae2_network"]`、`["unloaded_chunks"]`、`["machine_slots"]`、`["proxy_controllers"]`、`["worn_equipment"]`）。
   - 当 `complete: false` 或 `omittedScopes` 非空时，明确说明未覆盖容器或已排除范围，净缺口仅基于当前可见 `scope` 计算。
@@ -32,6 +33,7 @@
 
 - **核心入参**：`targetItemId`、`quantity`（必填）；可选 `targetComponentsKey`、`sessionId`、`dataRevision`、`useVisibleInventory`（默认 `true`）、`inventoryScope`、`regionIds`（`inventoryScope="regions"` 时必填）、`includePlayer`、`preferredRecipes`、`stopAtItems`、`maxSteps`（默认 200）。
 - **共用库存选择与单一库存池**：`bom_calculate` 与 `storage_get_inventory` 共用同一来源选择与去重流程；只读取一次库存供所有递归分支共享扣减，不重复累加。
+- **默认配方排序与防绕路规则**：未在 `preferredRecipes` 显式指定路线时，`bom_calculate` 优先选择标准合成与常规烧炼，**主动避开解压拆解路线**（如 `exdeorum:compressed_*`、`allthecompressed:*`、`*_from_compressed*`，除非对应压缩原料已有正可用库存）与**矿机/产矿/筛网等生成型绕路**（如 `occultism:miner*`、`exdeorum:*sieve*`、`productivebees:*`、`mysticalagriculture:*` 等，默认直接收敛为 `raw_material`）。若玩家确实需要按压缩解压或矿机路线算料，必须通过 `preferredRecipes` 显式指定对应 `recipeId`。
 - **理论算料模式**：当库存完全未知或玩家只问理论总用料时，传入 `useVisibleInventory: false`。此时返回 `inventory: null`、`bom.inventoryKnown: false`，所有材料 `fromInventory: 0`、`netDeficit: null`，仍完整输出 `steps` 与 `grossRequired`。
 - **结果字段解读（`data.bom`）**：
   - `steps`：每个合成步骤的 `recipeId`、`process`、`outputKey`、`batches`（按产出量向上取整）、`produced` 与 `source`。
