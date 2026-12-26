@@ -2816,7 +2816,8 @@ export class AdvisorService {
 
     let gapPlan: PatternGapPlan | undefined;
     if (input.action === "preview") {
-      const analysis = await this.storageNetworkPatterns({
+      const preferredRecipes = validatePreferredRecipes(input.preferredRecipes ?? {});
+      let analysis = await this.storageNetworkPatterns({
         action: "analyze_gaps",
         sessionId: profile.sessionId,
         dataRevision: profile.dataRevision,
@@ -2824,12 +2825,37 @@ export class AdvisorService {
         targetItemId: input.targetItemId,
         targetComponentsKey: input.targetComponentsKey,
         quantity: input.quantity,
-        preferredRecipes: validatePreferredRecipes(input.preferredRecipes),
+        preferredRecipes,
         reviewRoutes: true,
       });
       gapPlan = analysis.data.gapPlan;
       if (!gapPlan || gapPlan.patternsIncompleteReason) {
         throw new AdvisorError("CONFLICT", gapPlan?.patternsIncompleteReason ?? "Pattern analysis is unavailable.");
+      }
+      if (input.selectedRecipeIds !== undefined) {
+        if (!Array.isArray(input.selectedRecipeIds) || input.selectedRecipeIds.some((id) => typeof id !== "string" || !id.trim())) {
+          throw new AdvisorError("INVALID_ARGUMENT", "selectedRecipeIds must be an array of non-empty recipe IDs.");
+        }
+        const choices = gapPlan.routeChoices ?? [];
+        const selected = [...new Set(input.selectedRecipeIds)];
+        if (selected.length !== choices.length) {
+          throw new AdvisorError("INVALID_ARGUMENT", "Select exactly one available recipe for every routeChoice.");
+        }
+        for (const recipeId of selected) {
+          const choice = choices.find((route) => route.options.some((option) => option.recipeId === recipeId));
+          if (!choice) throw new AdvisorError("INVALID_ARGUMENT", `selectedRecipeIds contains an unavailable route: ${recipeId}`);
+          preferredRecipes[choice.itemKey] = recipeId;
+        }
+        analysis = await this.storageNetworkPatterns({
+          action: "analyze_gaps", sessionId: profile.sessionId, dataRevision: profile.dataRevision,
+          networkId: input.networkId, targetItemId: input.targetItemId,
+          targetComponentsKey: input.targetComponentsKey, quantity: input.quantity,
+          preferredRecipes, reviewRoutes: true,
+        });
+        gapPlan = analysis.data.gapPlan;
+        if (!gapPlan || gapPlan.patternsIncompleteReason) {
+          throw new AdvisorError("CONFLICT", gapPlan?.patternsIncompleteReason ?? "Pattern analysis is unavailable.");
+        }
       }
     }
     const result = await this.dataSource.patternOutputter({
@@ -2853,6 +2879,14 @@ export class AdvisorService {
     });
     this.assertEnvelopeMatches(result, profile, `during pattern_outputter(${input.action})`);
     const verified = await this.verifyActiveEnvelope(result, `during pattern_outputter(${input.action})`);
-    return gapPlan ? { ...verified, data: { ...verified.data, gapPlan } } : verified;
+    if (!gapPlan) return verified;
+    const routeSelectionRequired = (gapPlan.routeChoices?.length ?? 0) > 0;
+    return { ...verified, data: {
+      ...verified.data, gapPlan,
+      ...(routeSelectionRequired ? {
+        routeSelectionRequired: true,
+        routeSelectionMessage: "toEmit is empty because items have multiple valid recipes and need your choice. gapPlan.routeChoices lists each item, its options, and the recommended recipe. Preview again with one selectedRecipeIds entry per routeChoice.",
+      } : {}),
+    } };
   }
 }

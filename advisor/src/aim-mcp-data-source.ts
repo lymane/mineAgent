@@ -144,6 +144,8 @@ export interface AimMcpOptions {
   instancePath?: string;
   /** Per-request timeout in ms (default 10000) */
   timeoutMs?: number;
+  /** Timeout for mc_run_command only (default 120000). */
+  commandTimeoutMs?: number;
   /** Custom fetch implementation for testing */
   fetchFn?: typeof fetch;
 }
@@ -882,6 +884,7 @@ export class AimMcpDataSource implements GameDataSource {
   private readonly bridgeMode: BridgeMode;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly commandTimeoutMs: number;
 
   private mcpSessionId: string | null = null;
   private connectedServerName: string | null = null;
@@ -899,6 +902,7 @@ export class AimMcpDataSource implements GameDataSource {
     this.detectedKind = this.bridgeMode === "bridge" ? "native_bridge" : "aim_mcp";
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 10000;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? 120000;
   }
 
   private resolveEndpoint(): ResolvedAimEndpoint {
@@ -986,10 +990,11 @@ export class AimMcpDataSource implements GameDataSource {
     endpoint: ResolvedAimEndpoint,
     method: string,
     params: Record<string, unknown> | undefined,
-    includeSession: boolean
+    includeSession: boolean,
+    timeoutMs = this.timeoutMs
   ): Promise<{ status: number; sessionId: string | null; json: Record<string, unknown>; rawText?: string }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -1025,7 +1030,7 @@ export class AimMcpDataSource implements GameDataSource {
       return { status: res.status, sessionId: sid, json };
     } catch (err) {
       if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
-        throw new AdvisorError("TIMEOUT", `AIM MCP request "${method}" timed out after ${this.timeoutMs}ms.`);
+        throw new AdvisorError("TIMEOUT", `AIM MCP request "${method}" timed out after ${timeoutMs}ms.`);
       }
       throw new AdvisorError(
         "BRIDGE_OFFLINE",
@@ -1175,12 +1180,13 @@ export class AimMcpDataSource implements GameDataSource {
     args: Record<string, unknown> = {}
   ): Promise<string> {
     await this.ensureMcpSession(endpoint);
-    let res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
+    const timeoutMs = toolName === "mc_run_command" ? this.commandTimeoutMs : this.timeoutMs;
+    let res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true, timeoutMs);
     if (res.status === 404 || res.status === 400) {
       this.mcpSessionId = null;
       this.connectedServerName = null;
       await this.ensureMcpSession(endpoint);
-      res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true);
+      res = await this.rpcRaw(endpoint, "tools/call", { name: toolName, arguments: args }, true, timeoutMs);
     }
 
     if (res.status !== 200) {

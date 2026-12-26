@@ -438,6 +438,26 @@ describe("#36 ui_highlight seeThrough & render pipeline contract", () => {
 });
 
 describe("#37 /reload ui_highlight error mapping & Bridge contract", () => {
+  it("allows /reload command calls to outlast the normal Bridge RPC timeout", async () => {
+    const source = new AimMcpDataSource({
+      bridgeMode: "bridge", url: "http://127.0.0.1:38122/mcp", token: "tok",
+      instancePath: "C:\\nonexistent-reload-timeout", timeoutMs: 10, commandTimeoutMs: 100,
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string; params?: { name?: string } };
+        if (body.method === "tools/call" && body.params?.name === "mc_run_command") {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        return makeStubBridgeFetch({ onRunCommand: () => ({ payload: {
+          executed: true, requiresConfirmation: false, tier: "safe_whitelist", normalizedCommand: "/reload",
+          rootCommand: "reload", success: true, returnValue: 1, output: ["Reloading!"],
+          dataRevisionAfter: 1, message: "Executed /reload.",
+        } }) })(_input, init);
+      },
+    });
+    const result = await source.runCommand({ command: "/reload" });
+    assert.equal(result.data.executed, true);
+  });
+
   it("maps timeout, open-to-LAN, and session-expired errors without leaking highlight failed: null", async () => {
     let mode: "timeout" | "lan" | "session" | "null_msg" = "timeout";
     const source = new AimMcpDataSource({
@@ -704,6 +724,17 @@ describe("#38 BOM recursive recipe detour & 25-item BFS prioritization", () => {
     assert.equal(hopperMaterials.get("minecraft:raw_iron")?.grossRequired, 40);
     assert.equal(hopperMaterials.get("minecraft:oak_log")?.grossRequired, 16);
     assert.equal(hopperMaterials.has("minecraft:deepslate_iron_ore"), false);
+  });
+
+  it("ranks ATM10SKY bolted iron conversion behind raw iron and preserves explicit preference", () => {
+    const recipes = [...atmRecipes,
+      { recipeId: "chisel_chipped_integration:convert/iron_metal_to_ingot", process: "minecraft:crafting", inputs: [{ itemId: "chisel_chipped_integration:metal_iron_bolted", candidates: ["chisel_chipped_integration:metal_iron_bolted"], amount: 2 }], outputs: [{ itemId: "minecraft:iron_ingot", amount: 1 }], source: "runtime:RecipeManager" as const },
+      { recipeId: "minecraft:iron_block_to_ingots", process: "minecraft:crafting", inputs: [{ itemId: "minecraft:iron_block", candidates: ["minecraft:iron_block"], amount: 1 }], outputs: [{ itemId: "minecraft:iron_ingot", amount: 9 }], source: "runtime:RecipeManager" as const },
+    ];
+    const defaults = calculateBom({ targetItemId: "minecraft:hopper", quantity: 2, recipes, inventory: [] });
+    assert.ok(!defaults.materials.some((m) => m.itemKey === "chisel_chipped_integration:metal_iron_bolted"));
+    const explicit = calculateBom({ targetItemId: "minecraft:hopper", quantity: 2, recipes, inventory: [], preferredRecipes: { "minecraft:iron_ingot": "chisel_chipped_integration:convert/iron_metal_to_ingot" } });
+    assert.ok(explicit.materials.some((m) => m.itemKey === "chisel_chipped_integration:metal_iron_bolted"));
   });
 
   it("AdvisorService.bomCalculate over AimMcpDataSource prioritizes Tier 0-1 BFS inputs (>25 recipes) and honors explicit preferredRecipes", async () => {

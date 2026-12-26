@@ -309,9 +309,11 @@ function isDecompressionOrUnpacking(recipe: RecipeRecord): boolean {
 export function classifyRecipeTier(recipe: RecipeRecord): RecipeTier {
   if (isTier4MinerOrGenerator(recipe)) return 4;
   if (isTier3CompressionOrRecycling(recipe)) return 3;
+  const id = recipe.recipeId.toLowerCase();
+  // Keep ATM10SKY's bolted-metal conversion behind ordinary raw-iron smelting.
+  if (id.includes("metal_to_ingot") || id.includes("metal_iron_bolted")) return 2;
   if (isDeepslateOreRoute(recipe) || isBlockOrNuggetUnpacking(recipe)) return 2;
 
-  const id = recipe.recipeId.toLowerCase();
   const proc = recipe.process.toLowerCase();
   if (
     STANDARD_CRAFTING_PROCESSES.has(proc) &&

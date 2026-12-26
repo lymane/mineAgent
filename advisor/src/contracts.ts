@@ -1523,6 +1523,8 @@ export interface PatternOutputterResult {
   networkId?: string;
   requiredBlankPatterns?: number;
   toEmit?: Array<Record<string, unknown>>;
+  routeSelectionRequired?: boolean;
+  routeSelectionMessage?: string;
   covered?: Array<{ recipeId: string; reason: string }>;
   skipped?: Array<{ recipeId: string; reason: string }>;
   duplicate?: boolean;
