@@ -1,5 +1,5 @@
 ﻿# Read-only scanner for installed Minecraft instance mods relevant to MineAgent M4.
-# Outputs a Markdown table ready to paste into docs/m4-verification.md.
+# Outputs a Markdown table ready to paste into the Linear document m4-verification.
 param(
     [string]$InstancePath = 'E:\minecraft\异界生活幻想v1.33\.minecraft\versions\All the Mods 10：To the Sky   ATM10SKY'
 )

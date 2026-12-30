@@ -2,7 +2,7 @@
 
 Advisor 是 MineAgent 的 MCP 编排与算料服务层，所有游戏数据源均通过 `GameDataSource` 抽象接口解耦，支持 `mock`、`aim`（旧 AIM）与 `bridge`（自研 `mineagent-bridge`）三种模式。
 
-> 当前状态：**v0.6 核心流程已通过离线测试（175/175）及 ATM10 Sky 副本实机复测（`LYM-2` / `LYM-3`）**，剩余边界项见 [docs/v0.6-verification.md](../docs/v0.6-verification.md)。
+> 当前状态：**v0.6 核心流程已通过离线测试（175/175）及 ATM10 Sky 副本实机复测（`LYM-2` / `LYM-3`）**，剩余边界项见 Linear 文档 `v0.6-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
 
 ---
 

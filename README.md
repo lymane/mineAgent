@@ -17,7 +17,7 @@
   <a href="#preview">v0.3–v0.6 功能</a> ·
   <a href="#capabilities">能力矩阵</a> ·
   <a href="#clients">接入 AI 助手</a> ·
-  <a href="docs/v0.6-verification.md">v0.6 实机记录</a> ·
+  v0.6 实机记录见 Linear 文档 `v0.6-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取） ·
   <a href="v0.6开发计划.md">路线图</a>
 </p>
 
@@ -53,7 +53,7 @@ MineAgent 通过 MCP 把正在运行的 Minecraft 世界接入 Codex、Claude Co
   4 × AE2 压印模板（四种各 1 个）
 ~~~
 
-另一条 ExtendedAE 切片机配方只返回了产物。MineAgent 会标明缺少的输入信息，提示你在 JEI 中核对。[查看实测记录](docs/m3-verification.md)
+另一条 ExtendedAE 切片机配方只返回了产物。MineAgent 会标明缺少的输入信息，提示你在 JEI 中核对。实测记录见 Linear 文档 `m3-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
 
 <a id="preview"></a>
 
@@ -99,6 +99,6 @@ MineAgent 通过 MCP 把正在运行的 Minecraft 世界接入 Codex、Claude Co
 **适用环境**　Minecraft Java 版私人单机世界。当前目标组合为 Minecraft 1.21.1、NeoForge 21.1.265、ATM10 Sky（v2.5.0）和 AE2 19.2.17。退出存档或开放局域网后，世界查询与写入工具会停用。
 
 **验证进度**　
-- **已实机核对（v0.2 + AIM）**：玩家状态、随身库存、魔改配方与 FTB Quests 进度（见 [M3 实测记录](docs/m3-verification.md)）。
-- **已完成离线测试与核心实机复测（v0.3–v0.6）**：Advisor 编译与回归测试 **175/175 通过**；Bridge JDK 21 编译 `46` 源文件（完整加载 JourneyMap API 与 AE2 `19.2.17`）。在 ATM10 Sky 临时副本存档已通过 `LYM-2`（`#38` / `#46` / `#47` / `/reload`）与 `LYM-3`（`no_blanks` 与 `output_full` 暂停续跑、卸载区块与退出重进恢复、防重扣/出料与幂等重试、`/reload` 与换新机旧预览失效），详见 [v0.6 实机记录](docs/v0.6-verification.md)。
-- **待补测边界项**：GUI 交互/停止按钮、管道与 ME 输入总线及模拟插取、压印器实加工、64K 长链、200+ 物品多页 ME 网络、无 AE2 实例启动，以及 v0.4 尾项（见 [v0.4 验收清单](docs/m7-m9-v0.4-verification.md) 与 [v0.6 实机记录](docs/v0.6-verification.md)）。
+- **已实机核对（v0.2 + AIM）**：玩家状态、随身库存、魔改配方与 FTB Quests 进度（见 Linear 文档 `m3-verification`，用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
+- **已完成离线测试与核心实机复测（v0.3–v0.6）**：Advisor 编译与回归测试 **175/175 通过**；Bridge JDK 21 编译 `46` 源文件（完整加载 JourneyMap API 与 AE2 `19.2.17`）。在 ATM10 Sky 临时副本存档已通过 `LYM-2`（`#38` / `#46` / `#47` / `/reload`）与 `LYM-3`（`no_blanks` 与 `output_full` 暂停续跑、卸载区块与退出重进恢复、防重扣/出料与幂等重试、`/reload` 与换新机旧预览失效），详见 Linear 文档 `v0.6-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
+- **待补测边界项**：GUI 交互/停止按钮、管道与 ME 输入总线及模拟插取、压印器实加工、64K 长链、200+ 物品多页 ME 网络、无 AE2 实例启动，以及 v0.4 尾项（见 Linear 文档 `m7-m9-v0.4-verification` 与 `v0.6-verification`，用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
