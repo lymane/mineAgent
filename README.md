@@ -1,104 +1,81 @@
-<h1 align="center">MineAgent</h1>
+# MineAgent
 
-<p align="center">
-  <strong>让 AI 助手读懂你的 Minecraft 整合包和单机存档。</strong><br>
-  查魔改配方 · 算材料缺口 · 巡检 AE2 网络 · 输出样板 · 追踪任务
-</p>
+让 Codex、Claude Code 或 OpenCode 通过 MCP 读取正在运行的 **Minecraft Java 私人单机世界**。按整合包实际生效的配方算缺料、查 AE2 网络，或让 ME 样板输出器在你确认后制作样板。
 
-<p align="center">
-  <img alt="Minecraft Java 1.21.1" src="https://img.shields.io/badge/Minecraft_Java-1.21.1-538234">
-  <img alt="NeoForge 21.1.265" src="https://img.shields.io/badge/NeoForge-21.1.265-d46624">
-  <img alt="MCP" src="https://img.shields.io/badge/Protocol-MCP-374151">
-  <img alt="v0.6 ATM10 Sky verified" src="https://img.shields.io/badge/v0.6-core_flows_verified-2ea043">
-</p>
+**v0.6** 核心流程已在 ATM10 Sky v2.5.0（364 个 Mod）的存档副本中复测。游戏环境为 Minecraft 1.21.1、NeoForge 21.1.265、AE2 19.2.17。
 
-<p align="center">
-  <a href="#features">功能</a> ·
-  <a href="#preview">v0.3–v0.6 功能</a> ·
-  <a href="#capabilities">能力矩阵</a> ·
-  <a href="#clients">接入 AI 助手</a> ·
-  v0.6 实机记录见 Linear 文档 `v0.6-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取） ·
-  <a href="v0.6开发计划.md">路线图</a>
-</p>
-
-MineAgent 通过 MCP 把正在运行的 Minecraft 世界接入 Codex、Claude Code 和 OpenCode。你在熟悉的聊天窗口里提问，AI 根据当前整合包生效的配方、背包/仓储/AE2 网络库存和任务书进度回答。
+[安装与接入](#clients) · [能力矩阵](#capabilities) · [验证范围](#verification) · [Advisor 工具与参数](advisor/README.md)
 
 <a id="features"></a>
 
-## 核心功能
+## 可以这样问
 
-| 功能 | 可以直接这样问 |
-| --- | --- |
-| **配方查询** · 读取整合包和 KubeJS 修改后的配方 | 这个包里的万能压印模板有几种做法？ |
-| **递归算料** · 多级展开与原版/最短链启发式，扣除已有库存；支持按基地分区与不确定性分级 | 我要做 8 个漏斗，背包加仓储区的铁锭还差多少？ |
-| **玩家状态** · 查看维度、坐标、主手、装备耐久与随身物品 | 我在哪个维度？身上装备耐久还够吗？ |
-| **基地分区** · 划分三维长方体/多边形楼层与命名路标，按存档隔离，可选地图联动 | 把 Y 56–65 划为仓储区、66–75 划为机房，机房有哪些机器？ |
-| **AE2 存储网络** · 发现主/子网、读取库存、分析样板缺口与合成卡单 | 主 ME 里还有哪些网络？64K 组件还缺哪些样板？ |
-| **ME 样板输出器** · 预览缺口样板与多路线选择，经确认后批量出料并支持断点恢复 | 用主 ME 网预览发射器缺的样板，确认后再做。 |
-| **单机安全指令** · 仅限私人单机两级门控执行（Tier 1 白名单直执，Tier 2 需单次确认令牌） | 帮我执行 `/reload` 刷新配方。 |
-| **FTB Quests** · 查询队伍进度和任务依赖 | AE2 这章还有哪些前置任务没完成？ |
-| **JEI 收藏** · 通过 MineAgent Bridge 添加或移除物品与配方 | 把刚才那条配方加到 JEI 收藏栏。 |
-| **存档记忆** · 启用记忆后，分别记录每个世界的目标和问题 | 上次高炉跳电是怎么解决的？接下来要做什么？ |
+| 功能 | 试着问助手 | MineAgent 会做什么 |
+| --- | --- | --- |
+| 配方查询 | 这个包的万能压印模板有哪些做法？ | 查找包含 KubeJS 修改在内的生效配方，标出需要去 JEI 核对的缺失信息。 |
+| 递归算料 | 做 8 个漏斗，算上背包和仓储区还差多少铁？ | 逐层展开配方，优先考虑原版、基础材料和较短路线。按批次扣除可见库存，标出不确定项，也可指定配方。 |
+| 基地巡检 | 我在哪？机房里有哪些设备？ | 查看位置和装备，按存档维护分区与路标，扫描已加载区域。 |
+| AE2 网络 | 主网里哪个合成任务卡住了？ | 查看主网和子网的库存、供电、频道、合成任务与相关样板供应器。 |
+| ME 样板输出 | 先预览发射器缺哪些样板。 | 列出缺口和候选路线，等你选定并确认后消耗空白样板。缺料或输出满时暂停，补齐或腾出空间后继续。 |
+| 任务与记忆 | AE2 这章还差哪些前置任务？ | 读取 FTB Quests 队伍进度。启用[存档记忆](skills/mineagent/references/memory.md)后，助手还能按世界记录基地进度与下次目标。 |
 
-### 配方查询示例 · ATM10 Sky
-
-在 All the Mods 10: To the Sky 实测中，MineAgent 找到了万能压印模板的 3 条生效配方。下面是其中一条的材料清单。
-
-~~~text
-万能压印模板    kubejs:universal_press
-配方 ID         allthemods:universal_press
-
-  4 × 天空钢锭
-  1 × 黏液球
-  4 × AE2 压印模板（四种各 1 个）
-~~~
-
-另一条 ExtendedAE 切片机配方只返回了产物。MineAgent 会标明缺少的输入信息，提示你在 JEI 中核对。实测记录见 Linear 文档 `m3-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
-
-<a id="preview"></a>
-
-## v0.3–v0.6 功能一览
-
-> **v0.3–v0.4**：划出仓储区和机房，用背包和仓储区的库存算缺口，标出目标容器。
->
-> **v0.5**：列出主/子 ME 网络、分析样板缺口、定位卡住的合成任务与供应器。
->
-> **v0.6**：新增 `mineagent:pattern_outputter` 游戏内样板输出器（先预览、确认后出料），优化多级 BOM 默认配方启发式并支持单机两级指令执行。
-
-- **附近搜索、区域巡检与三维分区（`storage_get_inventory` / `region_list` / `region_edit` / `region_inspect`）**　支持默认半径与多区域联合扫描（分片预算、不强制加载区块），双箱与重叠区域先合并物理来源再统计；三维区域按 `worldId` 与 `saveFingerprint` 隔离保存，可选接入 **JourneyMap API v2** 与 **MapFrontiers**（无地图 Mod 时可回退 `ui_highlight`）。
-- **多级 BOM 启发式算料（`bom_calculate`）**　统一默认配方分层与展开链代价评分，避免误入压缩材料拆解、装饰模组逆转换、生成/刷怪模拟模组与采矿机绕路；保留显式 `preferredRecipes` 最高优先级与合理拆包行为。
-- **AE2 网络发现、样板缺口与合成诊断（`storage_network_list` / `storage_network_patterns` / `storage_network_jobs`）**　读取主/子网供电、频道与存储概况，支持按世界隔离的网络别名；`analyze_gaps` 复用 BOM 排序，区分合成/处理样板与多路线候选项。
-- **ME 样板输出器（`pattern_outputter`）**　`list` / `preview` / `confirm` / `stop` / `status` 全链路；多路线时返回 `routeSelectionRequired` 与 `routeChoices`，选定 `selectedRecipeIds` 后保留无歧义中间配方；支持缺空白样板（`no_blanks`）与出口占满（`output_full`）自动暂停续跑、卸载区块与退出重进恢复、幂等重试（`duplicate: true`），以及 `/reload` 与拆机换新机后的旧预览失效保护。
-- **单机两级指令（`world_run_command`）**　严格限定私人单机（非单机/局域网立即拒绝）；无条件黑名单拦截危险指令；Tier 1（如 `/reload`、`/seed`、`/locate`）直执且 `/reload` 使用独立服务端 `110s` / Advisor `120s` 超时；Tier 2（如 `/give`、`/setblock`、`/tp`）强制单次 `confirmationToken` 确认。
-
-<a id="capabilities"></a>
-
-## 能力矩阵与接入
-
-| 能力标识 | 说明 | `mock` | 旧 AIM (`aim`) | Bridge v0.6 (`bridge`) |
-| --- | --- | :---: | :---: | :---: |
-| `player.state` / `recipes.query` / `storage.snapshot` | 基础玩家状态、配方与随身库存 | ✅ | ✅ | ✅ |
-| `quests.progress` | FTB Quests 进度与依赖 | 视场景 | 装 Mod 时 | 装 Mod 时 |
-| `player.equipment` / `world.inspect_block` | 结构化装备槽与单方块点查 | ✅ | ❌ | ✅ |
-| `storage.nearby` / `storage.regions` / `world.inspect_area` | 附近搜索、多区域库存与设备清单 | ✅ | ❌ | ✅ |
-| `storage.ae2` / `storage.patterns` / `storage.crafting_jobs` | AE2 网络、样板缺口与合成任务巡检 | 视场景 | ❌ | 装 AE2 时 |
-| `storage.pattern_outputter` | ME 样板输出器预览、确认、暂停与恢复 | ❌ | ❌ | 装 AE2 时（仅私密单机） |
-| `storage.rs` | RS2 存储网络（预留契约） | ❌ | ❌ | 装 RS2 时 |
-| `world.run_command` | 单机两级安全指令执行（需启用命令工具） | 需显式启用 | ❌ | ✅（仅私密单机） |
-| `ui.jei_bookmark` / `ui.highlight` | JEI 收藏与世界空间方块线框（需启用 UI 工具） | 需显式启用 | ❌（JEI 仅 Bridge） | ✅ |
-| `ui.map_overlay` / `ui.map_import` | JourneyMap v2 回显 / MapFrontiers 只读导入 | ✅（开启 UI 时） | ❌ | 装对应地图 Mod 且就绪时 |
-
-> 详细构建参数（含 `-SkipMissingMapMods` / `-SkipMissingStorageMods`）与环境变量见 [advisor/README.md](advisor/README.md)。
+编码好的样板需要放进合适的供应器，ME 网络才能使用。v0.6 可巡检合成任务，直接向 ME 下单仍在规划中。
 
 <a id="clients"></a>
 
-## 接入 AI 助手
+## 安装与接入
 
-[Codex](skills/mineagent/examples/codex.md) · [Claude Code](skills/mineagent/examples/claude-code.md) · [OpenCode](skills/mineagent/examples/opencode.md) · [可选长期记忆](skills/mineagent/examples/hindsight.md)
+AI 助手通过 MCP 启动本机的 **Advisor**，由它负责算料和查询。要读取游戏，再安装 **Bridge**，它是运行在 NeoForge 里的 Mod。
 
-**适用环境**　Minecraft Java 版私人单机世界。当前目标组合为 Minecraft 1.21.1、NeoForge 21.1.265、ATM10 Sky（v2.5.0）和 AE2 19.2.17。退出存档或开放局域网后，世界查询与写入工具会停用。
+### 1. 构建 Advisor
 
-**验证进度**　
-- **已实机核对（v0.2 + AIM）**：玩家状态、随身库存、魔改配方与 FTB Quests 进度（见 Linear 文档 `m3-verification`，用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
-- **已完成离线测试与核心实机复测（v0.3–v0.6）**：Advisor 编译与回归测试 **175/175 通过**；Bridge JDK 21 编译 `46` 源文件（完整加载 JourneyMap API 与 AE2 `19.2.17`）。在 ATM10 Sky 临时副本存档已通过 `LYM-2`（`#38` / `#46` / `#47` / `/reload`）与 `LYM-3`（`no_blanks` 与 `output_full` 暂停续跑、卸载区块与退出重进恢复、防重扣/出料与幂等重试、`/reload` 与换新机旧预览失效），详见 Linear 文档 `v0.6-verification`（用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
-- **待补测边界项**：GUI 交互/停止按钮、管道与 ME 输入总线及模拟插取、压印器实加工、64K 长链、200+ 物品多页 ME 网络、无 AE2 实例启动，以及 v0.4 尾项（见 Linear 文档 `m7-m9-v0.4-verification` 与 `v0.6-verification`，用 Linear MCP 的 `list_documents` 搜索，再用 `get_document` 读取）。
+准备 Node.js 20+ 和 [项目指定的 pnpm](advisor/package.json)。在仓库根目录打开 PowerShell 7，执行以下命令。
+
+~~~powershell
+pnpm --dir advisor install
+pnpm --dir advisor run build
+~~~
+
+只想试用示例数据时，直接跳到第 3 步，使用默认的 `mock` 模式。
+
+### 2. 连接游戏
+
+在 Windows 上准备 JDK 21+，将下面两个路径换成启动器的依赖目录和整合包的 Mod 目录。构建需要 FTB Quests、FTB Library、FTB Teams 和 JEI。缺少地图或存储 Mod 时，参照 [Advisor 构建说明](advisor/README.md)选择跳过参数。
+
+~~~powershell
+pwsh -File .\bridge-mod\build.ps1 -Libraries "<MC_ROOT>\libraries" -ModLibs "<INSTANCE>\mods"
+~~~
+
+将 `bridge-mod/build/` 中生成的 `mineagent-bridge-*.jar` 放进该实例的 `mods/`，启动游戏并进入私人单机存档。对局域网开放后，世界工具会停用。
+
+### 3. 配置助手并检查连接
+
+按客户端示例配置 stdio MCP 服务，使用 `node` 启动 `advisor/dist/src/mcp-server.js`（填写绝对路径）。接入游戏时，在服务的环境变量中设置 `MINEAGENT_DATA_SOURCE=bridge`。重启助手后，问它「调用 `pack_get_profile`，告诉我当前世界和可用能力」。
+
+[Codex](skills/mineagent/examples/codex.md) · [Claude Code](skills/mineagent/examples/claude-code.md) · [OpenCode](skills/mineagent/examples/opencode.md) · [MineAgent 技能](skills/mineagent/SKILL.md)
+
+<a id="capabilities"></a>
+
+## 能力矩阵
+
+| 能力 | mock 离线示例 | aim 旧版连接 | bridge 游戏连接 |
+| --- | --- | --- | --- |
+| 玩家状态、配方、随身库存 | 支持 | 支持 | 支持 |
+| 任务路线 | 依场景 | 需 FTB Quests | 需 FTB Quests |
+| 装备、方块、附近与分区扫描 | 支持 | — | 支持 |
+| 网络巡检与样板缺口 | 依场景 | — | 需 AE2 |
+| ME 样板输出器 | — | — | 需 AE2 和输出器 |
+| 方块高亮、JEI 收藏、地图联动 | 开启 UI 工具 | — | 收藏和地图需对应 Mod |
+| 单机指令 | 显式启用模拟 | — | 可关闭指令工具 |
+
+指令工具启用时，白名单内的 `/reload` 可直接执行，`/give` 等需单次确认。各工具开关、可选适配器与完整能力标识见 [Advisor 说明](advisor/README.md)。
+
+<a id="verification"></a>
+
+## v0.6 验证范围
+
+- **离线测试**　Advisor 回归测试通过 175/175。
+- **实机复测**　覆盖默认算料路线、多路线样板预览、确认出料、缺空白样板或输出满后的续做、区块卸载与重进恢复、重复确认防重扣，以及 `/reload` 或更换输出器后旧预览失效。
+- **待实机补测**　界面停止按钮、管道与 ME 输入总线、模拟插取、压印器实际加工、64K 长链、200+ 物品多页网络、无 AE2 启动及部分早期场景。
+
+[Linear 实机记录](https://linear.app/lymane/document/v06-verification-e4ab9fcb9db8) · [早期验证清单](https://linear.app/lymane/document/m7-m9-v04-verification-b1325b00235c) · [v0.6 开发计划](v0.6开发计划.md)
