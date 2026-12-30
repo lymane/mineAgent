@@ -457,6 +457,9 @@ describe("#37 /reload ui_highlight error mapping & Bridge contract", () => {
     });
     const result = await source.runCommand({ command: "/reload" });
     assert.equal(result.data.executed, true);
+    const cmdToolsSrc = readRepoText("bridge-mod/src/main/java/dev/mineagent/bridge/CommandTools.java");
+    assert.match(cmdToolsSrc, /RELOAD_COMMAND_TIMEOUT_MS\s*=\s*110_000L/);
+    assert.match(cmdToolsSrc, /\},\s*timeoutMs\);/);
   });
 
   it("maps timeout, open-to-LAN, and session-expired errors without leaking highlight failed: null", async () => {
@@ -2250,6 +2253,208 @@ describe("Gate-2 challenger regression probes (#38, #36, #34)", () => {
     assert.match(cmdToolsSrc, /case "locate" -> tokens\.length >= 2;/);
     assert.match(cmdToolsSrc, /split\("\[\\\\s\\\\u00A0\]\+"\)/);
     assert.match(cmdToolsSrc, /Character\.isWhitespace\(ch\) \|\| ch == '\\u00A0'/);
+    assert.equal(cmdToolsSrc.includes("RELOAD_COMMAND_TIMEOUT_MS"), true);
     assert.match(cmdToolsSrc, /nested command after 'execute \.\.\. run' must not start with multiple '\/'/);
+  });
+});
+
+describe("#46/#47 pattern_outputter preview default preferences & multi-route selectedRecipeIds", () => {
+  it("keeps unambiguous intermediates (e.g. minecraft:bow) in toEmit and rejects duplicate item route selections", async () => {
+    const baseMock = new MockDataSource("default");
+    const recipes: RecipeRecord[] = [
+      {
+        recipeId: "minecraft:dispenser",
+        process: "minecraft:crafting_shaped",
+        inputs: [
+          { itemId: "minecraft:cobblestone", candidates: ["minecraft:cobblestone"], amount: 7 },
+          { itemId: "minecraft:bow", candidates: ["minecraft:bow"], amount: 1 },
+          { itemId: "minecraft:redstone", candidates: ["minecraft:redstone"], amount: 1 },
+        ],
+        outputs: [{ itemId: "minecraft:dispenser", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "utilitarian:utility/dispenser",
+        process: "minecraft:crafting_shaped",
+        inputs: [
+          { itemId: "minecraft:cobblestone", candidates: ["minecraft:cobblestone"], amount: 7 },
+          { itemId: "minecraft:string", candidates: ["minecraft:string"], amount: 3 },
+          { itemId: "minecraft:stick", candidates: ["minecraft:stick"], amount: 3 },
+          { itemId: "minecraft:redstone", candidates: ["minecraft:redstone"], amount: 1 },
+        ],
+        outputs: [{ itemId: "minecraft:dispenser", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:bow",
+        process: "minecraft:crafting_shaped",
+        inputs: [
+          { itemId: "minecraft:stick", candidates: ["minecraft:stick"], amount: 3 },
+          { itemId: "minecraft:string", candidates: ["minecraft:string"], amount: 3 },
+        ],
+        outputs: [{ itemId: "minecraft:bow", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:stick",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:oak_planks", candidates: ["minecraft:oak_planks"], amount: 2 }],
+        outputs: [{ itemId: "minecraft:stick", amount: 4 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:stick_from_bamboo_item",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:bamboo", candidates: ["minecraft:bamboo"], amount: 2 }],
+        outputs: [{ itemId: "minecraft:stick", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    const seenBridgeSelected: Array<string[] | undefined> = [];
+    const customSource: GameDataSource = {
+      kind: "native_bridge",
+      getProfile: async (sessionId) => {
+        const p = await baseMock.getProfile(sessionId);
+        return {
+          ...p,
+          data: {
+            ...p.data,
+            capabilities: [
+              ...new Set([
+                ...p.data.capabilities,
+                "storage.ae2" as const,
+                "storage.patterns" as const,
+                "storage.pattern_outputter" as const,
+              ]),
+            ],
+          },
+        };
+      },
+      getPlayerContext: (sessionId) => baseMock.getPlayerContext(sessionId),
+      queryRecipes: async (input) => {
+        const p = await baseMock.getProfile(input.sessionId);
+        return {
+          worldId: p.worldId,
+          sessionId: p.sessionId,
+          dataRevision: p.dataRevision,
+          source: "native_bridge",
+          sampledAt: p.sampledAt,
+          data: { items: recipes, unparsedCount: 0, nextCursor: null, coverage: "partial_modded" },
+        };
+      },
+      getInventory: (scope, sessionId, options) => baseMock.getInventory(scope, sessionId, options),
+      getQuestProgress: (sessionId) => baseMock.getQuestProgress(sessionId),
+      listNetworks: (input) => baseMock.listNetworks!(input),
+      readNetworkInventory: (input) => baseMock.readNetworkInventory!(input),
+      readNetworkPatterns: async (input) => {
+        const p = await baseMock.getProfile(input.sessionId);
+        return {
+          worldId: p.worldId,
+          sessionId: p.sessionId,
+          dataRevision: p.dataRevision,
+          source: "native_bridge",
+          sampledAt: p.sampledAt,
+          data: {
+            networkKind: "ae2",
+            discoveryMode: "nearby",
+            patterns: [],
+            duplicatePatterns: [],
+            pagination: { page: 0, pageSize: 200, totalPatterns: 0, hasMorePages: false },
+            coverage: {
+              requestedChunks: 1,
+              loadedChunks: 1,
+              unloadedChunks: 0,
+              partialNetworkVisibility: false,
+            },
+          },
+        };
+      },
+      patternOutputter: async (input) => {
+        const p = await baseMock.getProfile(input.sessionId);
+        seenBridgeSelected.push(input.selectedRecipeIds);
+        // Mirror Ae2PatternBackend.java strict whitelist filtering.
+        const whitelist = new Set(input.selectedRecipeIds ?? []);
+        const toEmit = (input.candidates ?? []).filter(
+          (c) => whitelist.size === 0 || whitelist.has(c.recipeId)
+        );
+        return {
+          worldId: p.worldId,
+          sessionId: p.sessionId,
+          dataRevision: p.dataRevision,
+          source: "native_bridge",
+          sampledAt: p.sampledAt,
+          data: {
+            previewId: "prev-47",
+            requiredBlankPatterns: toEmit.length,
+            toEmit: toEmit.map((c) => ({ recipeId: c.recipeId })),
+            covered: [],
+            skipped: [],
+          },
+        };
+      },
+    };
+
+    const service = new AdvisorService(customSource, undefined, {
+      enablePatternOutputterTools: true,
+    });
+
+    // 1. Omitting preferredRecipes (#46) succeeds and surfaces routeSelectionRequired + routeChoices (#47)
+    const targetMachine = {
+      dimension: "minecraft:overworld",
+      x: 112,
+      y: 66,
+      z: -20,
+      networkId: "ae2:minecraft:overworld:112,66,-20",
+      targetItemId: "minecraft:dispenser",
+      quantity: 1,
+    };
+    const first = await service.patternOutputter({
+      action: "preview",
+      ...targetMachine,
+    });
+    assert.equal(first.data.routeSelectionRequired, true);
+    assert.ok(first.data.routeSelectionMessage);
+    assert.deepEqual(
+      first.data.gapPlan?.routeChoices?.map((c) => c.itemKey).sort(),
+      ["minecraft:dispenser", "minecraft:stick"]
+    );
+    assert.equal(first.data.toEmit?.length, 0);
+
+    // 2. Selecting two options for the same itemKey rejects with INVALID_ARGUMENT
+    await assert.rejects(
+      () =>
+        service.patternOutputter({
+          action: "preview",
+          ...targetMachine,
+          selectedRecipeIds: ["minecraft:stick", "minecraft:stick_from_bamboo_item"],
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+
+    // 3. Valid selection clears Bridge whitelist filter so unambiguous minecraft:bow is included
+    const second = await service.patternOutputter({
+      action: "preview",
+      ...targetMachine,
+      selectedRecipeIds: ["minecraft:stick", "minecraft:dispenser"],
+    });
+    assert.equal(seenBridgeSelected.at(-1), undefined);
+    assert.equal(second.data.requiredBlankPatterns, 3);
+    assert.deepEqual(
+      second.data.toEmit?.map((e) => e.recipeId),
+      ["minecraft:stick", "minecraft:bow", "minecraft:dispenser"]
+    );
+
+    // 4. Choosing an alternate option updates toEmit while keeping minecraft:bow
+    const third = await service.patternOutputter({
+      action: "preview",
+      ...targetMachine,
+      selectedRecipeIds: ["minecraft:stick_from_bamboo_item", "minecraft:dispenser"],
+    });
+    assert.equal(third.data.requiredBlankPatterns, 3);
+    assert.deepEqual(
+      third.data.toEmit?.map((e) => e.recipeId),
+      ["minecraft:stick_from_bamboo_item", "minecraft:bow", "minecraft:dispenser"]
+    );
   });
 });

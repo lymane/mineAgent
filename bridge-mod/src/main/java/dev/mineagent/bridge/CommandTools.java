@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class CommandTools {
     private static final int MAX_COMMAND_LENGTH = 1024;
+    private static final long DEFAULT_COMMAND_TIMEOUT_MS = 10_000L;
+    private static final long RELOAD_COMMAND_TIMEOUT_MS = 110_000L;
     private static final Set<String> BLOCKED_COMMANDS = Set.of(
             "publish", "stop", "op", "deop", "ban", "ban-ip",
             "pardon", "pardon-ip", "whitelist", "kick", "save-off");
@@ -60,6 +62,7 @@ public final class CommandTools {
     }
 
     private static McpResult runCommand(JsonObject args) {
+        long timeoutMs = commandTimeoutMs(Json.str(args, "command", null));
         return GameBridge.onServer(() -> {
             MinecraftServer server = GameBridge.server();
             if (!Dist2.isClient()
@@ -157,7 +160,21 @@ public final class CommandTools {
             result.addProperty("dataRevisionAfter", GameBridge.dataRevision());
             result.addProperty("message", message);
             return McpResult.text(Json.GSON.toJson(result));
-        }, 10000);
+        }, timeoutMs);
+    }
+
+    private static long commandTimeoutMs(String rawCommand) {
+        if (rawCommand == null) {
+            return DEFAULT_COMMAND_TIMEOUT_MS;
+        }
+        String trimmed = stripCommandWhitespace(rawCommand);
+        String normalized = trimmed.startsWith("/") ? trimmed.substring(1) : trimmed;
+        if (normalized.isEmpty()) {
+            return DEFAULT_COMMAND_TIMEOUT_MS;
+        }
+        String[] tokens = normalized.split("[\\s\\u00A0]+");
+        String root = stripNamespace(tokens[0]);
+        return "reload".equals(root) ? RELOAD_COMMAND_TIMEOUT_MS : DEFAULT_COMMAND_TIMEOUT_MS;
     }
 
     static String normalizeCommand(String rawCommand) {
