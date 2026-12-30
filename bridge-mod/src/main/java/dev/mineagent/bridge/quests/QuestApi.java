@@ -8,4 +8,8 @@ public interface QuestApi {
     String summary(String playerName, String chapterFilter, int limit, String locale);
 
     String questDetail(long questId, String playerName, String locale);
+
+    default com.google.gson.JsonObject completedSnapshot(String playerName, String locale) {
+        return null;
+    }
 }

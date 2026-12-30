@@ -65,16 +65,9 @@ cd advisor && pnpm install && pnpm run build && pnpm test
 node <repo>/advisor/dist/src/mcp-server.js
 ```
 
-当前 v0.2（M1/M2）严格只暴露 **6 个只读游戏工具**：
-
-1. `pack_get_profile`
-2. `world_get_player_context`
-3. `recipe_lookup`
-4. `storage_get_inventory`
-5. `bom_calculate`
-6. `quest_plan_path`
-
-> 原型阶段的 `ledger_read`、`ledger_update` 已移除；第 7 个持久化配方偏好工具 `recipe_preference` 在 M2 默认不暴露。
+> 说明：早期 v0.2（M1/M2）暴露 6 个核心只读工具（`pack_get_profile`、`world_get_player_context`、`recipe_lookup`、`storage_get_inventory`、`bom_calculate`、`quest_plan_path`）。当前默认还包含区域/网络查询及本地档案工具，以及自动游玩日志工具 **`playlog_list`**（只读回看与待总结查询）和 **`playlog_edit`**（记录精简草稿、结算保存总结、按「别记」跳过）。若宿主不支持在游戏退出通知时主动唤起 Agent，无需额外配置——下次连接同一存档调用 `pack_get_profile` 时会自动从 `data.playLog.pendingSummaryCount` 检出并补总结（详见 [references/memory.md](../references/memory.md#7-自动游玩日志与会话生命周期playlog_list--playlog_edit)）。
+>
+> 原型阶段的 `ledger_read`、`ledger_update` 已移除；`recipe_preference` 默认不暴露。
 
 ### `MINEAGENT_MOCK_SCENARIO` 可选场景
 

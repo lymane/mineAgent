@@ -5,13 +5,16 @@ import dev.mineagent.bridge.client.ClientApi;
 import dev.mineagent.bridge.pattern.PatternOutputter;
 import dev.mineagent.bridge.client.PatternOutputterScreen;
 import dev.mineagent.bridge.util.Dist2;
+import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.OnDatapackSyncEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 /** NeoForge entry point for the lightweight MineAgent read-only bridge mod. */
 @Mod(MineAgentBridge.MOD_ID)
@@ -34,11 +37,33 @@ public final class MineAgentMod {
         IEventBus bus = NeoForge.EVENT_BUS;
         bus.addListener((ServerStartedEvent event) -> {
             GameBridge.attach(event.getServer());
+            PlaySessionTracker.onServerStarted(event.getServer(), GameBridge.worldSessionId());
             MineAgentBridge.LOG.info("[mineagent] world loaded: {}", event.getServer().overworld().dimension().location());
             MineAgentBridge.reloadConfig();
         });
 
+        bus.addListener((PlayerEvent.PlayerLoggedInEvent event) -> {
+            if (event.getEntity() instanceof ServerPlayer sp && GameBridge.running()) {
+                PlaySessionTracker.onPlayerLoggedIn(sp);
+            }
+        });
+
+        bus.addListener((PlayerEvent.PlayerLoggedOutEvent event) -> {
+            if (event.getEntity() instanceof ServerPlayer sp && GameBridge.running()) {
+                PlaySessionTracker.onPlayerLoggedOut(sp);
+            }
+        });
+
+        bus.addListener((ServerTickEvent.Post event) -> {
+            if (GameBridge.running()) {
+                PlaySessionTracker.onServerTick(event.getServer());
+            }
+        });
+
         bus.addListener((ServerStoppingEvent event) -> {
+            // 1. Finalize and atomically persist session exit event while server and world state are still attached.
+            PlaySessionTracker.onServerStopping(event.getServer());
+            // 2. Clear scan continuations and client UI overlays.
             NearbyScanner.clearContinuations();
             RegionScanner.clearContinuations();
             ClientApi client = ClientSupport.get();
@@ -46,6 +71,7 @@ public final class MineAgentMod {
                 client.clearHighlights();
             }
             MapSupport.clearJourneyMapOverlays();
+            // 3. Withdraw discovery pointer before detaching the server facade.
             BridgeDiscovery.withdraw();
             GameBridge.detach();
         });
@@ -54,6 +80,7 @@ public final class MineAgentMod {
             // event.getPlayer() == null indicates a broadcast /reload sync to all players.
             if (event.getPlayer() == null && GameBridge.running()) {
                 int rev = GameBridge.bumpDataRevision();
+                PlaySessionTracker.onDataRevisionChanged(rev);
                 MineAgentBridge.LOG.info("[mineagent] datapack reload detected; dataRevision={}", rev);
             }
         });

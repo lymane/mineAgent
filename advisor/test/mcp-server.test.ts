@@ -73,7 +73,7 @@ describe("createMcpServer (MCP integration)", () => {
 
       const nameSet = new Set<string>(names);
       assert.deepEqual(names, [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]);
-      assert.equal(nameSet.size, 13);
+      assert.equal(nameSet.size, 15);
       assert.equal(nameSet.has("ledger_read"), false);
       assert.equal(nameSet.has("ledger_update"), false);
       assert.equal(nameSet.has("recipe_preference"), false);
@@ -124,6 +124,7 @@ describe("createMcpServer (MCP integration)", () => {
         { name: "storage_network_jobs", arguments: {} },
         { name: "bom_calculate", arguments: { targetItemId: "pack:iron_plate", quantity: 10 } },
         { name: "quest_plan_path", arguments: {} },
+        { name: "playlog_list", arguments: {} },
       ];
 
       for (const req of calls) {
@@ -588,6 +589,35 @@ describe("createMcpServer (MCP integration)", () => {
             confirmReset: "boolean",
           },
         },
+        playlog_list: {
+          properties: {
+            sessionId: "string",
+            worldId: "string",
+            status: "string",
+            query: "string",
+            limit: "number",
+            order: "string",
+          },
+        },
+        playlog_edit: {
+          required: ["action"],
+          properties: {
+            sessionId: "string",
+            worldId: "string",
+            action: "string",
+            targetSessionId: "string",
+            mode: "string",
+            expectedRevision: "number",
+            summary: "string",
+            completedItems: "array",
+            issuesResolved: "array",
+            openIssues: "array",
+            nextSteps: "array",
+            questProgress: "object",
+            overwriteExisting: "boolean",
+            reason: "string",
+          },
+        },
       };
 
       const expectedErrorKeywords: Record<string, AdvisorErrorCode[]> = {
@@ -687,6 +717,26 @@ describe("createMcpServer (MCP integration)", () => {
           "TIMEOUT",
         ],
         region_edit: [
+          "CONFLICT",
+          "CORRUPT_DATA",
+          "NOT_FOUND",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        playlog_list: [
+          "CORRUPT_DATA",
+          "NOT_FOUND",
+          "CONFLICT",
+          "INVALID_ARGUMENT",
+          "NOT_SINGLEPLAYER",
+          "SESSION_EXPIRED",
+          "BRIDGE_OFFLINE",
+          "TIMEOUT",
+        ],
+        playlog_edit: [
           "CONFLICT",
           "CORRUPT_DATA",
           "NOT_FOUND",
@@ -1039,7 +1089,7 @@ describe("createMcpServer (MCP integration)", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 16);
+      assert.equal(tools.length, 18);
       assert.equal(tools.some((t) => t.name === "ui_jei_bookmark"), true);
       assert.equal(tools.some((t) => t.name === "ui_map_overlay"), true);
       assert.equal(tools.some((t) => t.name === "region_inspect"), true);

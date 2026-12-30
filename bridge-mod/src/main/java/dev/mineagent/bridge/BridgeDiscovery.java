@@ -19,6 +19,7 @@ public final class BridgeDiscovery {
             Files.createDirectories(target.getParent());
             String json = "{\n"
                     + "  \"configPath\": " + quote(BridgeConfig.path()) + ",\n"
+                    + "  \"sessionsDir\": " + quote(PlaySessionTracker.sessionsDir().toAbsolutePath().normalize().toString()) + ",\n"
                     + "  \"port\": " + MineAgentBridge.port() + ",\n"
                     + "  \"version\": " + quote(MineAgentBridge.VERSION) + ",\n"
                     + "  \"updatedAt\": " + System.currentTimeMillis() + "\n"

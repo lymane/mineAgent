@@ -7,6 +7,8 @@ import { AimMcpDataSource } from "./aim-mcp-data-source.js";
 import {
   KNOWN_INVENTORY_SCOPES,
   type GameDataSource,
+  type PlayLogResolvedIssue,
+  type PlayLogSessionRecord,
   type RegionDeviceFilter,
   type RegionEditInput,
 } from "./contracts.js";
@@ -544,6 +546,42 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: "playlog_list",
+    description:
+      "Read-only query of per-world play logs (playlog.json) inside DataEnvelope (worldId, sessionId, dataRevision), returning activeSession, pendingSummaries (normal exit and abnormal exit with endTimeUncertain: true), saved entries sorted by time, and pause-excluded timing policy (exclude_singleplayer_pause). After a normal exit when Bridge is offline, pass the verified worldId (or rely on the instance's last verified world) to inspect ended sessions and draft notes (offlineMode: true). Fails with CORRUPT_DATA (preserves original file), NOT_FOUND, CONFLICT, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description: "Active sessionId from pack_get_profile (omit when reading offline after exit).",
+        },
+        worldId: {
+          type: "string",
+          description: "Optional verified worldId to scope offline reads after exit or verify against the active world.",
+        },
+        status: {
+          type: "string",
+          enum: ["all", "active", "pending_summary", "saved", "skipped"],
+          description: 'Optional status filter (default "all", excluding skipped sessions).',
+        },
+        query: {
+          type: "string",
+          description: "Optional case-insensitive keyword filter across summaries, items, resolved issues, next steps, and quest titles.",
+        },
+        limit: {
+          type: "number",
+          description: "Optional max entries to return (1..200, default 50).",
+        },
+        order: {
+          type: "string",
+          enum: ["newest_first", "oldest_first"],
+          description: 'Optional sort order (default "newest_first").',
+        },
+      },
+    },
+  },
 ];
 
 const LOCAL_ARCHIVE_TOOL_DEFINITIONS = [
@@ -654,6 +692,87 @@ const LOCAL_ARCHIVE_TOOL_DEFINITIONS = [
         confirmReset: {
           type: "boolean",
           description: 'Must be true when action is "reset_archive".',
+        },
+      },
+    },
+  },
+  {
+    name: "playlog_edit",
+    description:
+      "Record concise confirmed session draft notes (action='note'), finalize a pending ended session summary (action='save_summary'), or mark a session skipped when the user says 'do not record' (action='skip') in Advisor's world-isolated playlog.json archive (never modifies Minecraft world saves) inside DataEnvelope (worldId, sessionId, dataRevision). For action='skip', omitting targetSessionId while online ALWAYS targets the current active session so prior pending summaries are preserved; pass targetSessionId explicitly to skip a historical pending session. After normal exit when Bridge is offline, pass the verified worldId + targetSessionId to save_summary or skip immediately (offlineMode: true); offline action='note' fails with BRIDGE_OFFLINE. Rejects tokens, connection configs, raw inventory snapshots, and raw chat transcripts across note and questProgress fields. Deduplicates strictly by (worldId, sessionId). Fails with CONFLICT, CORRUPT_DATA, NOT_FOUND, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        sessionId: {
+          type: "string",
+          description: "Active sessionId from pack_get_profile (omit when finalizing offline after exit).",
+        },
+        worldId: {
+          type: "string",
+          description: "Optional verified worldId to scope offline save_summary/skip after exit or guard against cross-world writes.",
+        },
+        action: {
+          type: "string",
+          enum: ["note", "save_summary", "skip"],
+          description: '"note" (record confirmed draft facts during active play), "save_summary" (finalize an ended pending session), or "skip" (do not record).',
+        },
+        targetSessionId: {
+          type: "string",
+          description: "Target ended session ID for save_summary/skip; optional when exactly one pending session exists.",
+        },
+        mode: {
+          type: "string",
+          enum: ["append", "replace"],
+          description: 'Note update mode for action="note" (default "append").',
+        },
+        expectedRevision: {
+          type: "number",
+          description: "Optional optimistic concurrency revision from playlog_list.",
+        },
+        summary: {
+          type: "string",
+          description: "Concise session summary (no raw transcripts, tokens, or inventory dumps).",
+        },
+        completedItems: {
+          type: "array",
+          items: { type: "string" },
+          description: "Confirmed completed items/milestones.",
+        },
+        issuesResolved: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["cause", "resolution"],
+            properties: {
+              topic: { type: "string" },
+              cause: { type: "string" },
+              resolution: { type: "string" },
+            },
+          },
+          description: "Resolved issues with verified cause and resolution.",
+        },
+        openIssues: {
+          type: "array",
+          items: { type: "string" },
+          description: "Remaining open issues.",
+        },
+        nextSteps: {
+          type: "array",
+          items: { type: "string" },
+          description: "Planned next steps for the next play session.",
+        },
+        questProgress: {
+          type: "object",
+          description: "Optional quest progress diff object (keeps Java long IDs as strings).",
+        },
+        overwriteExisting: {
+          type: "boolean",
+          description: "Optional boolean (default false). Repeating save_summary without this returns duplicate=true.",
+        },
+        reason: {
+          type: "string",
+          description: 'Optional skip reason when action="skip" (default "user_do_not_record").',
         },
       },
     },
@@ -1013,12 +1132,41 @@ const PATTERN_OUTPUTTER_TOOL = {
   },
 };
 
+export async function notifyPendingPlayLogSummary(
+  server: Server,
+  session: PlayLogSessionRecord
+): Promise<boolean> {
+  try {
+    await server.sendLoggingMessage({
+      level: "info",
+      logger: "mineagent-playlog",
+      data: {
+        event: "playlog_pending_summary",
+        worldId: session.worldId,
+        sessionId: session.sessionId,
+        exitKind: session.exitKind ?? "normal_exit",
+        endTimeUncertain: session.endTimeUncertain,
+        startedAt: session.startedAt,
+        endedAt: session.endedAt,
+        activePlaySeconds: session.activePlaySeconds,
+        pausedSeconds: session.pausedSeconds,
+        timingPolicy: session.timingPolicy,
+        message:
+          `Singleplayer session ended. Inspect with playlog_list(worldId="${session.worldId}", status="pending_summary") and summarize confirmed progress, resolved issues, quest changes, and next steps with playlog_edit(action="save_summary", worldId="${session.worldId}", targetSessionId="${session.sessionId}").`,
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createMcpServer(service: AdvisorService, options?: CreateMcpServerOptions): Server {
   const enableClientUiTools = options?.enableClientUiTools ?? false;
   const enableCommandTools = options?.enableCommandTools ?? false;
   const server = new Server(
     { name: "mineagent-advisor", version: "0.2.0" },
-    { capabilities: { tools: {} } }
+    { capabilities: { tools: {}, logging: {} } }
   );
 
   const baseTools = [...TOOL_DEFINITIONS, ...LOCAL_ARCHIVE_TOOL_DEFINITIONS];
@@ -1387,6 +1535,82 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
             })
           );
         }
+        case "playlog_list": {
+          const status = optionalNonEmptyString(args, "status");
+          if (
+            status !== undefined &&
+            status !== "all" &&
+            status !== "active" &&
+            status !== "pending_summary" &&
+            status !== "saved" &&
+            status !== "skipped"
+          ) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"status" must be "all", "active", "pending_summary", "saved", or "skipped".'
+            );
+          }
+          const order = optionalNonEmptyString(args, "order");
+          if (order !== undefined && order !== "newest_first" && order !== "oldest_first") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"order" must be "newest_first" or "oldest_first".');
+          }
+          return asJsonResult(
+            await service.playLogList({
+              sessionId: optionalString(args, "sessionId"),
+              worldId: optionalNonEmptyString(args, "worldId"),
+              status,
+              query: optionalString(args, "query"),
+              limit: optionalPositiveInt(args, "limit"),
+              order,
+            })
+          );
+        }
+        case "playlog_edit": {
+          const action = requiredNonEmptyString(args, "action");
+          if (action !== "note" && action !== "save_summary" && action !== "skip") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"action" must be "note", "save_summary", or "skip".');
+          }
+          const mode = optionalNonEmptyString(args, "mode");
+          if (mode !== undefined && mode !== "append" && mode !== "replace") {
+            throw new AdvisorError("INVALID_ARGUMENT", '"mode" must be "append" or "replace".');
+          }
+          const rawIssues = args.issuesResolved;
+          let issuesResolved: PlayLogResolvedIssue[] | undefined;
+          if (rawIssues !== undefined) {
+            if (!Array.isArray(rawIssues)) {
+              throw new AdvisorError("INVALID_ARGUMENT", '"issuesResolved" must be an array of objects.');
+            }
+            issuesResolved = rawIssues.map((item, idx) => {
+              if (!isPlainObject(item)) {
+                throw new AdvisorError("INVALID_ARGUMENT", `"issuesResolved[${idx}]" must be a plain object.`);
+              }
+              return {
+                ...(optionalString(item, "topic") !== undefined ? { topic: optionalString(item, "topic") } : {}),
+                cause: requiredNonEmptyString(item, "cause"),
+                resolution: requiredNonEmptyString(item, "resolution"),
+              };
+            });
+          }
+          const questProgress = optionalPlainObject(args, "questProgress");
+          return asJsonResult(
+            await service.playLogEdit({
+              sessionId: optionalString(args, "sessionId"),
+              worldId: optionalNonEmptyString(args, "worldId"),
+              action,
+              targetSessionId: optionalNonEmptyString(args, "targetSessionId"),
+              mode,
+              expectedRevision: optionalNonNegativeInt(args, "expectedRevision"),
+              summary: optionalString(args, "summary"),
+              completedItems: optionalStringArray(args, "completedItems"),
+              issuesResolved,
+              openIssues: optionalStringArray(args, "openIssues"),
+              nextSteps: optionalStringArray(args, "nextSteps"),
+              questProgress: questProgress as unknown as Parameters<AdvisorService["playLogEdit"]>[0]["questProgress"],
+              overwriteExisting: optionalBoolean(args, "overwriteExisting"),
+              reason: optionalString(args, "reason"),
+            })
+          );
+        }
         case "ui_map_overlay": {
           const action = requiredNonEmptyString(args, "action");
           if (action !== "show" && action !== "clear" && action !== "import_frontiers") {
@@ -1497,4 +1721,26 @@ if (isMain) {
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  if (mode === "bridge") {
+    const notifiedSessions = new Set<string>();
+    const pollTimer = setInterval(() => {
+      const last = service.getLastKnownWorld();
+      if (!last) return;
+      void service
+        .pollSessionEventsForWorld(last.world, last.sessionsDir)
+        .then(async (newlyPending) => {
+          for (const pending of newlyPending) {
+            const key = `${pending.worldId}:${pending.sessionId}`;
+            if (notifiedSessions.has(key)) continue;
+            notifiedSessions.add(key);
+            await notifyPendingPlayLogSummary(server, pending);
+          }
+        })
+        .catch(() => {
+          // Best-effort watcher; next pack_get_profile will reconcile pending summaries.
+        });
+    }, 5000);
+    pollTimer.unref();
+  }
 }

@@ -68,7 +68,15 @@ describe("v0.4 Gate 2 Challenger regression probes", () => {
     assert.equal(conflicts.length, 19);
 
     const files = readdirSync(archiveDir);
-    assert.deepEqual(files, ["regions.json"]);
+    assert.ok(files.includes("regions.json"));
+    assert.equal(
+      files.some((f) => f.includes(".tmp") || f.includes(".bak") || f.includes(".orig")),
+      false
+    );
+    assert.deepEqual(
+      files.filter((f) => f !== "playlog.json"),
+      ["regions.json"]
+    );
     const parsed = JSON.parse(readFileSync(archivePath, "utf8")) as {
       revision: number;
       regions: unknown[];
