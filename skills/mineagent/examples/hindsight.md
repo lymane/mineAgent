@@ -2,7 +2,7 @@
 
 Hindsight 是 MineAgent v0.2 支持的可选外部记忆后端，适合需要跨周期语义检索与经验归纳（例如「上次为什么放弃核电」「周五高炉跳电最后怎么解决的」）的宿主环境。MineAgent Advisor 的 6 个游戏工具完全独立于 Hindsight 运行；即使未部署或未启动 Hindsight，游戏查询与 BOM 算料仍可正常工作。
 
-> 详细规范见 [references/memory.md](../references/memory.md) 与 `v0.2开发方案.md` 第 5、8 节参考链接。本文档仅提供通用接入约定，不绑定特定私有或未经实机核验的镜像版本号。
+> 详细规范见 [references/memory.md](../references/memory.md) 与 [v0.2 开发方案](https://linear.app/lymane/document/mineagent-v02-%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88-%E5%9C%A8-agent-harness-%E9%87%8C%E6%8E%A5%E7%9D%80%E7%8E%A9-c3b96b9d1ba0) 第 5、8 节参考链接。本文档仅提供通用接入约定，不绑定特定私有或未经实机核验的镜像版本号。
 
 ---
 

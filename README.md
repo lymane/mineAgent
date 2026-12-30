@@ -78,4 +78,4 @@ pwsh -File .\bridge-mod\build.ps1 -Libraries "<MC_ROOT>\libraries" -ModLibs "<IN
 - **实机复测**　覆盖默认算料路线、多路线样板预览、确认出料、缺空白样板或输出满后的续做、区块卸载与重进恢复、重复确认防重扣，以及 `/reload` 或更换输出器后旧预览失效。
 - **待实机补测**　界面停止按钮、管道与 ME 输入总线、模拟插取、压印器实际加工、64K 长链、200+ 物品多页网络、无 AE2 启动及部分早期场景。
 
-[Linear 实机记录](https://linear.app/lymane/document/v06-verification-e4ab9fcb9db8) · [早期验证清单](https://linear.app/lymane/document/m7-m9-v04-verification-b1325b00235c) · [v0.6 开发计划](v0.6开发计划.md)
+[Linear 实机记录](https://linear.app/lymane/document/v06-verification-e4ab9fcb9db8) · [早期验证清单](https://linear.app/lymane/document/m7-m9-v04-verification-b1325b00235c) · [v0.6 开发计划](https://linear.app/lymane/document/mineagent-v06-%E5%BC%80%E5%8F%91%E8%AE%A1%E5%88%92-me-%E6%A0%B7%E6%9D%BF%E8%BE%93%E5%87%BA%E5%99%A8-ad70efdc9095)
