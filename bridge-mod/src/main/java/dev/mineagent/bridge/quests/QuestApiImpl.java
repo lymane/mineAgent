@@ -17,6 +17,7 @@ import dev.ftb.mods.ftbquests.quest.QuestObjectBase;
 import dev.ftb.mods.ftbquests.quest.ServerQuestFile;
 import dev.ftb.mods.ftbquests.quest.TeamData;
 import dev.ftb.mods.ftbquests.quest.task.CheckmarkTask;
+import dev.ftb.mods.ftbquests.quest.task.CustomTask;
 import dev.ftb.mods.ftbquests.quest.task.ItemTask;
 import dev.ftb.mods.ftbquests.quest.task.Task;
 import dev.ftb.mods.ftbquests.quest.translation.TranslationKey;
@@ -44,6 +45,8 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
@@ -54,8 +57,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -79,15 +84,22 @@ public final class QuestApiImpl implements QuestApi {
     private static final Field SERVER_SHOULD_SAVE_FIELD = findField(ServerQuestFile.class, "shouldSave");
     private static final Field BASE_QUEST_OBJECT_MAP_FIELD = findField(BaseQuestFile.class, "questObjectMap");
     private static final Field QUEST_DEP_REQUIREMENT_FIELD = findField(Quest.class, "dependencyRequirement");
+    private static final Field QUEST_INVISIBLE_UNTIL_COMPLETED_FIELD = findField(Quest.class, "invisibleUntilCompleted");
     private static final Field TRANSLATION_MAP_FIELD = findField(TranslationManager.class, "map");
     private static final Field TRANSLATION_SAVE_NEEDED_FIELD = findField(TranslationTable.class, "saveNeeded");
 
     // In-memory state for the currently loaded singleplayer save only (never shared across saves).
     private volatile boolean pendingMount;
     private volatile boolean pendingRemount;
+    private volatile String corruptedDefError;
     private PrivateChapterDef activeDef;
     private long activeChapterId;
+    private long syntheticBlockerQuestId;
     private final Map<String, Set<String>> injectedTranslations = new HashMap<>();
+    private final Map<Long, List<Long>> missingDepsByQuest = new HashMap<>();
+    private final Map<Long, List<String>> missingItemsByQuest = new HashMap<>();
+    private final Set<Long> missingItemTaskIds = new HashSet<>();
+    private final Set<Long> blockedByMissingRefsQuestIds = new HashSet<>();
 
     public QuestApiImpl() {
     }
@@ -101,17 +113,31 @@ public final class QuestApiImpl implements QuestApi {
     public void onServerStarted(MinecraftServer server) {
         this.pendingMount = true;
         this.pendingRemount = false;
+        this.corruptedDefError = null;
         this.activeDef = null;
         this.activeChapterId = 0L;
+        this.syntheticBlockerQuestId = 0L;
         this.injectedTranslations.clear();
+        clearMissingRefState();
 
         ServerQuestFile file = ServerQuestFile.INSTANCE;
         if (file == null) return;
 
-        PrivateChapterDef loaded = readPrivateDef(server);
-        if (loaded != null) {
-            this.activeDef = loaded;
-            mountAndSync(server, file, loaded, false);
+        // Clear any legacy-NBT dirty flag set by pack load in non-editing mode so saveNow() never leaks private chapters.
+        if (!anyOnlinePlayerCanEdit(server, file) && isShouldSave(file)) {
+            MineAgentBridge.LOG.info("[mineagent] clearing initial FTB Quests shouldSave flag in non-editing mode to protect global pack files");
+            setShouldSave(file, false);
+        }
+
+        LoadResult result = loadPrivateDef(server);
+        if (result.state == LoadState.LOADED && result.def != null) {
+            this.activeDef = result.def;
+            this.corruptedDefError = null;
+            mountAndSync(server, file, result.def, false);
+        } else if (result.state == LoadState.CORRUPTED) {
+            this.corruptedDefError = result.errorMessage;
+            MineAgentBridge.LOG.warn("[mineagent] private_quests.json is corrupted or unreadable; preserving original file: {}",
+                    result.errorMessage);
         }
         this.pendingMount = false;
     }
@@ -124,21 +150,47 @@ public final class QuestApiImpl implements QuestApi {
         if (pendingMount) {
             pendingMount = false;
             pendingRemount = false;
-            PrivateChapterDef loaded = readPrivateDef(server);
-            if (loaded != null) {
-                activeDef = loaded;
-                mountAndSync(server, file, loaded, true);
+            LoadResult result = loadPrivateDef(server);
+            if (result.state == LoadState.LOADED && result.def != null) {
+                activeDef = result.def;
+                corruptedDefError = null;
+                mountAndSync(server, file, result.def, true);
+            } else if (result.state == LoadState.CORRUPTED) {
+                corruptedDefError = result.errorMessage;
             }
             return;
         }
 
         if (pendingRemount || (activeDef != null && activeChapterId != 0L && file.getChapter(activeChapterId) == null)) {
             pendingRemount = false;
-            PrivateChapterDef def = activeDef != null ? activeDef : readPrivateDef(server);
-            if (def != null) {
-                activeDef = def;
-                mountAndSync(server, file, def, true);
+            if (activeDef != null) {
+                mountAndSync(server, file, activeDef, true);
+            } else {
+                LoadResult result = loadPrivateDef(server);
+                if (result.state == LoadState.LOADED && result.def != null) {
+                    activeDef = result.def;
+                    corruptedDefError = null;
+                    mountAndSync(server, file, result.def, true);
+                } else if (result.state == LoadState.CORRUPTED) {
+                    corruptedDefError = result.errorMessage;
+                }
             }
+        }
+    }
+
+    @Override
+    public void onBeforeLevelSave(MinecraftServer server) {
+        ServerQuestFile file = ServerQuestFile.INSTANCE;
+        if (file == null || activeChapterId == 0L) return;
+        if (!isShouldSave(file)) return;
+
+        if (!anyOnlinePlayerCanEdit(server, file)) {
+            // Non-editing mode: block global config/ftbquests/quests/ writes; TeamData still saves independently.
+            setShouldSave(file, false);
+        } else {
+            // Editing mode: temporarily unmount the private chapter so only pack chapters are saved, then remount next tick.
+            unmountSilently(file);
+            pendingRemount = true;
         }
     }
 
@@ -160,10 +212,16 @@ public final class QuestApiImpl implements QuestApi {
             if (activeChapterId != 0L || !injectedTranslations.isEmpty()) {
                 unmountSilently(file);
             }
+            if (!anyOnlinePlayerCanEdit(server, file)) {
+                setShouldSave(file, false);
+            }
         }
         activeDef = null;
         activeChapterId = 0L;
+        syntheticBlockerQuestId = 0L;
+        corruptedDefError = null;
         injectedTranslations.clear();
+        clearMissingRefState();
     }
 
     @Override
@@ -194,7 +252,9 @@ public final class QuestApiImpl implements QuestApi {
                     && !String.valueOf(chapter.getId()).equals(chapterFilter)) {
                 continue;
             }
-            List<Quest> quests = byChapter.getOrDefault(chapter.getId(), List.of());
+            List<Quest> quests = byChapter.getOrDefault(chapter.getId(), List.of()).stream()
+                    .filter(q -> syntheticBlockerQuestId == 0L || q.getId() != syntheticBlockerQuestId)
+                    .toList();
             long done = quests.stream().filter(q -> data.getCompletedTime(q.getId()).isPresent()).count();
             sb.append("\n== ").append(title).append("  [id=").append(chapter.getId()).append("]  ")
                     .append(done).append('/').append(quests.size()).append(" completed ==\n");
@@ -299,6 +359,7 @@ public final class QuestApiImpl implements QuestApi {
             }
 
             for (Quest quest : byChapter.getOrDefault(chapter.getId(), List.of())) {
+                if (syntheticBlockerQuestId != 0L && quest.getId() == syntheticBlockerQuestId) continue;
                 nodes.add(buildQuestJson(quest, chapter, chapterTitle, isPrivateChapter,
                         privateDefById.get(quest.getId()), data, file, effectiveLocale, lang));
             }
@@ -313,6 +374,9 @@ public final class QuestApiImpl implements QuestApi {
         } else {
             out.add("privateChapterId", null);
             out.add("privateChapterTitle", null);
+        }
+        if (corruptedDefError != null) {
+            out.addProperty("privateChapterError", corruptedDefError);
         }
         out.add("nodes", nodes);
         return out;
@@ -331,13 +395,35 @@ public final class QuestApiImpl implements QuestApi {
         ServerPlayer player = GameBridge.player(playerName);
         TeamData data = file.getOrCreateTeamData(player);
 
+        // Fail closed when private_quests.json is corrupted/unreadable; re-check so manual repair recovers automatically.
+        ensurePrivateDefLoadedOrThrow(server, file);
+
         return switch (action) {
             case "get" -> buildPrivateSnapshot(file, data, locale, "get", null, null);
             case "upsert" -> handleUpsert(server, file, player, data, locale, args);
             case "remove" -> handleRemove(server, file, player, data, locale, args);
             case "complete_checkmark" -> handleCompleteCheckmark(server, file, player, data, locale, args);
-            default -> throw new IllegalArgumentException("unknown private quest action: " + action);
+            default -> throw new IllegalArgumentException("INVALID_ARGUMENT: unknown private quest action: " + action);
         };
+    }
+
+    private void ensurePrivateDefLoadedOrThrow(MinecraftServer server, ServerQuestFile file) {
+        if (activeDef != null && corruptedDefError == null) {
+            return;
+        }
+        LoadResult result = loadPrivateDef(server);
+        if (result.state == LoadState.CORRUPTED) {
+            corruptedDefError = result.errorMessage;
+            throw new IllegalStateException(
+                    "CONFLICT: existing private_quests.json at " + result.path
+                            + " is corrupted or unreadable (" + result.errorMessage
+                            + "). Original file has been preserved untouched; please inspect, repair, or manually remove it to recover.");
+        }
+        corruptedDefError = null;
+        if (result.state == LoadState.LOADED && result.def != null) {
+            activeDef = result.def;
+            mountAndSync(server, file, activeDef, false);
+        }
     }
 
     private JsonObject handleUpsert(
@@ -350,16 +436,28 @@ public final class QuestApiImpl implements QuestApi {
     ) {
         JsonElement questsEl = args.get("quests");
         if (questsEl == null || !questsEl.isJsonArray() || questsEl.getAsJsonArray().isEmpty()) {
-            throw new IllegalArgumentException("quests must be a non-empty array for action=upsert");
+            throw new IllegalArgumentException("INVALID_ARGUMENT: quests must be a non-empty array for action=upsert");
         }
 
-        PrivateChapterDef baseDef = activeDef != null ? activeDef.copy() : readPrivateDef(server);
-        if (baseDef == null) {
-            baseDef = new PrivateChapterDef(
-                    allocateUniqueId(file, Set.of()),
-                    DEFAULT_CHAPTER_TITLE,
-                    PRIVATE_CHAPTER_FILENAME,
-                    new ArrayList<>());
+        PrivateChapterDef baseDef;
+        if (activeDef != null) {
+            baseDef = activeDef.copy();
+        } else {
+            LoadResult loadRes = loadPrivateDef(server);
+            if (loadRes.state == LoadState.CORRUPTED) {
+                corruptedDefError = loadRes.errorMessage;
+                throw new IllegalStateException(
+                        "CONFLICT: existing private_quests.json at " + loadRes.path
+                                + " is corrupted or unreadable (" + loadRes.errorMessage
+                                + "). Original file has been preserved untouched; please inspect, repair, or manually remove it to recover.");
+            }
+            baseDef = loadRes.def != null
+                    ? loadRes.def
+                    : new PrivateChapterDef(
+                            allocateUniqueId(file, Set.of()),
+                            DEFAULT_CHAPTER_TITLE,
+                            PRIVATE_CHAPTER_FILENAME,
+                            new ArrayList<>());
         }
         String customChapterTitle = Json.str(args, "chapterTitle", null);
         if (customChapterTitle != null && !customChapterTitle.isBlank()) {
@@ -398,6 +496,8 @@ public final class QuestApiImpl implements QuestApi {
         ) {}
 
         List<ParsedSpec> touched = new ArrayList<>();
+        Set<Long> touchedQuestIds = new HashSet<>();
+        Set<String> declaredBatchKeys = new HashSet<>();
         Map<String, Long> keyToQuestId = new HashMap<>();
         for (PrivateQuestDef existing : baseDef.quests) {
             if (existing.key != null && !existing.key.isBlank()) {
@@ -409,14 +509,17 @@ public final class QuestApiImpl implements QuestApi {
         for (int i = 0; i < specs.size(); i++) {
             JsonElement el = specs.get(i);
             if (!el.isJsonObject()) {
-                throw new IllegalArgumentException("quests[" + i + "] must be an object");
+                throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "] must be an object");
             }
             JsonObject spec = el.getAsJsonObject();
             String reqIdStr = Json.str(spec, "id", null);
             String reqKey = trimOrNull(Json.str(spec, "key", null));
             String reqTitle = trimOrNull(Json.str(spec, "title", null));
             if (reqTitle == null) {
-                throw new IllegalArgumentException("quests[" + i + "].title must be non-empty");
+                throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "].title must be non-empty");
+            }
+            if (reqKey != null && !declaredBatchKeys.add(reqKey)) {
+                throw new IllegalArgumentException("INVALID_ARGUMENT: duplicate quest key '" + reqKey + "' in upsert batch");
             }
             String reqSubtitle = Json.str(spec, "subtitle", "");
             if (reqSubtitle == null) reqSubtitle = "";
@@ -433,32 +536,48 @@ public final class QuestApiImpl implements QuestApi {
 
             JsonElement tasksEl = spec.get("tasks");
             if (tasksEl == null || !tasksEl.isJsonArray() || tasksEl.getAsJsonArray().isEmpty()) {
-                throw new IllegalArgumentException("quests[" + i + "].tasks must be a non-empty array");
+                throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "].tasks must be a non-empty array");
             }
 
-            PrivateQuestDef existing = null;
+            PrivateQuestDef existingById = null;
             if (reqIdStr != null && !reqIdStr.isBlank()) {
                 long parsedId = parseQuestIdStrict(reqIdStr);
-                existing = byId.get(parsedId);
-                if (existing == null && file.getBase(parsedId) != null) {
+                existingById = byId.get(parsedId);
+                if (existingById == null && file.getBase(parsedId) != null) {
                     throw new IllegalArgumentException(
-                            "cannot modify pack quest " + parsedId + "; only MineAgent private chapter quests may be updated");
+                            "INVALID_ARGUMENT: cannot modify pack quest " + parsedId + "; only MineAgent private chapter quests may be updated");
                 }
             }
-            if (existing == null && reqKey != null) {
-                existing = byKey.get(reqKey);
+            PrivateQuestDef existingByKey = reqKey != null ? byKey.get(reqKey) : null;
+            if (existingById != null && existingByKey != null && existingById.id != existingByKey.id) {
+                throw new IllegalArgumentException(
+                        "INVALID_ARGUMENT: quest id and key refer to different private quests");
             }
+            PrivateQuestDef existing = existingById != null ? existingById : existingByKey;
             if (existing == null) {
                 existing = byNormTitle.get(normalizeKeyText(reqTitle));
+            }
+            if (existing != null && !touchedQuestIds.add(existing.id)) {
+                throw new IllegalArgumentException(
+                        "INVALID_ARGUMENT: duplicate quest target or key in upsert batch for quest " + existing.id);
             }
 
             boolean isNew = existing == null;
             String prevSig = isNew ? "" : existing.signature();
+            String oldTitle = isNew ? "" : existing.title;
+            List<String> oldDesc = isNew ? List.of() : new ArrayList<>(existing.description);
+            boolean questCriteriaChanged = !isNew
+                    && (!normalizeCriterionText(oldTitle).equals(normalizeCriterionText(reqTitle))
+                        || !normalizeCriterionLines(oldDesc).equals(normalizeCriterionLines(reqDesc)));
+
             PrivateQuestDef qd;
             if (isNew) {
                 long qid = allocateUniqueId(file, reservedIds);
                 reservedIds.add(qid);
                 String finalKey = reqKey != null ? reqKey : deriveStableKey(reqTitle, qid);
+                if (byKey.containsKey(finalKey)) {
+                    finalKey = finalKey + "_" + Long.toUnsignedString(qid, 16);
+                }
                 qd = new PrivateQuestDef(qid, finalKey, reqTitle, reqSubtitle, new ArrayList<>(reqDesc),
                         iconItemId != null ? iconItemId : DEFAULT_ICON_ITEM_ID, reqX, reqY,
                         depMode, new ArrayList<>(), new ArrayList<>());
@@ -466,6 +585,7 @@ public final class QuestApiImpl implements QuestApi {
                 byId.put(qd.id, qd);
                 byKey.put(qd.key, qd);
                 byNormTitle.put(normalizeKeyText(qd.title), qd);
+                touchedQuestIds.add(qd.id);
             } else {
                 qd = existing;
                 qd.title = reqTitle;
@@ -488,15 +608,30 @@ public final class QuestApiImpl implements QuestApi {
             }
             keyToQuestId.put(qd.key, qd.id);
 
-            // Parse tasks while preserving existing task IDs when position & type match.
+            // Parse tasks with strict one-to-one matching and semantic equivalence checks.
             List<PrivateTaskDef> oldTasks = new ArrayList<>(qd.tasks);
-            List<PrivateTaskDef> newTasks = new ArrayList<>();
+            Map<Long, PrivateTaskDef> oldTaskById = new HashMap<>();
+            for (PrivateTaskDef ot : oldTasks) {
+                oldTaskById.put(ot.id, ot);
+            }
+
+            record RawParsedTask(
+                    int index,
+                    long explicitId,
+                    String type,
+                    String title,
+                    String itemId,
+                    int count,
+                    boolean consumeItems
+            ) {}
+
+            List<RawParsedTask> rawTasks = new ArrayList<>();
             boolean hasCheckmark = false;
             JsonArray taskArr = tasksEl.getAsJsonArray();
             for (int t = 0; t < taskArr.size(); t++) {
                 JsonElement te = taskArr.get(t);
                 if (!te.isJsonObject()) {
-                    throw new IllegalArgumentException("quests[" + i + "].tasks[" + t + "] must be an object");
+                    throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "].tasks[" + t + "] must be an object");
                 }
                 JsonObject tObj = te.getAsJsonObject();
                 String tType = Json.str(tObj, "type", "").trim().toLowerCase(Locale.ROOT);
@@ -504,7 +639,7 @@ public final class QuestApiImpl implements QuestApi {
                 String tIdStr = Json.str(tObj, "id", null);
 
                 if (!"item".equals(tType) && !"checkmark".equals(tType)) {
-                    throw new IllegalArgumentException("unsupported task type '" + tType + "'; expected 'item' or 'checkmark'");
+                    throw new IllegalArgumentException("INVALID_ARGUMENT: unsupported task type '" + tType + "'; expected 'item' or 'checkmark'");
                 }
                 if ("checkmark".equals(tType)) {
                     hasCheckmark = true;
@@ -516,42 +651,94 @@ public final class QuestApiImpl implements QuestApi {
                 if ("item".equals(tType)) {
                     itemId = trimOrNull(Json.str(tObj, "itemId", null));
                     if (itemId == null) {
-                        throw new IllegalArgumentException("quests[" + i + "].tasks[" + t + "].itemId is required for item task");
+                        throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "].tasks[" + t + "].itemId is required for item task");
                     }
                     Item item = resolveItemStrict(itemId);
                     if (item == Items.AIR) {
-                        throw new IllegalArgumentException("unknown or air itemId: " + itemId);
+                        throw new IllegalArgumentException("INVALID_ARGUMENT: unknown or air itemId: " + itemId);
                     }
                     itemId = BuiltInRegistries.ITEM.getKey(item).toString();
                     count = Json.i(tObj, "count", 1);
                     if (count < 1) {
-                        throw new IllegalArgumentException("item task count must be >= 1");
+                        throw new IllegalArgumentException("INVALID_ARGUMENT: item task count must be >= 1");
                     }
                     consumeItems = Json.b(tObj, "consumeItems", false);
                 }
 
-                long taskId = 0L;
-                if (tIdStr != null && !tIdStr.isBlank()) {
-                    long parsedTid = parseQuestIdStrict(tIdStr);
+                long explicitTid = (tIdStr != null && !tIdStr.isBlank()) ? parseQuestIdStrict(tIdStr) : 0L;
+                rawTasks.add(new RawParsedTask(t, explicitTid, tType, tTitle != null ? tTitle : "", itemId, count, consumeItems));
+            }
+            if (hasCheckmark && qd.description.stream().noneMatch(line -> line != null && !line.isBlank())) {
+                throw new IllegalArgumentException(
+                        "INVALID_ARGUMENT: quests[" + i + "] contains a checkmark task and must include non-empty observable acceptance criteria in description");
+            }
+
+            // Phase 1: validate and claim all explicit task IDs (strict 1:1, reject duplicates/foreign/type/criteria changes).
+            Set<Long> claimedOldTaskIds = new HashSet<>();
+            long[] assignedTaskIds = new long[rawTasks.size()];
+            for (int t = 0; t < rawTasks.size(); t++) {
+                RawParsedTask rt = rawTasks.get(t);
+                if (rt.explicitId == 0L) continue;
+                if (!claimedOldTaskIds.add(rt.explicitId)) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: duplicate task id " + rt.explicitId + " in quest '" + reqTitle + "'");
+                }
+                PrivateTaskDef ot = oldTaskById.get(rt.explicitId);
+                if (ot == null) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: task id " + rt.explicitId + " does not belong to quest '" + reqTitle
+                                    + "' (cannot reuse foreign or unknown task id)");
+                }
+                if (!ot.type.equals(rt.type)) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: cannot change task type while reusing task id " + rt.explicitId);
+                }
+                boolean taskCriteriaChanged = isTaskCriteriaChanged(ot, rt.itemId, rt.count, rt.consumeItems, rt.title, questCriteriaChanged);
+                if (taskCriteriaChanged) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: cannot reuse task id " + rt.explicitId
+                                    + " when task criteria changed; omit task id to allocate a fresh task or create a new quest");
+                }
+                assignedTaskIds[t] = ot.id;
+            }
+
+            // Phase 2: match tasks without explicit IDs strictly 1:1 only when semantics are unchanged.
+            for (int t = 0; t < rawTasks.size(); t++) {
+                if (assignedTaskIds[t] != 0L) continue;
+                RawParsedTask rt = rawTasks.get(t);
+                PrivateTaskDef matched = null;
+                if (t < oldTasks.size()) {
+                    PrivateTaskDef posCandidate = oldTasks.get(t);
+                    if (!claimedOldTaskIds.contains(posCandidate.id)
+                            && posCandidate.type.equals(rt.type)
+                            && !isTaskCriteriaChanged(posCandidate, rt.itemId, rt.count, rt.consumeItems, rt.title, questCriteriaChanged)) {
+                        matched = posCandidate;
+                    }
+                }
+                if (matched == null) {
                     for (PrivateTaskDef ot : oldTasks) {
-                        if (ot.id == parsedTid && ot.type.equals(tType)) {
-                            taskId = ot.id;
+                        if (!claimedOldTaskIds.contains(ot.id)
+                                && ot.type.equals(rt.type)
+                                && !isTaskCriteriaChanged(ot, rt.itemId, rt.count, rt.consumeItems, rt.title, questCriteriaChanged)) {
+                            matched = ot;
                             break;
                         }
                     }
                 }
-                if (taskId == 0L && t < oldTasks.size() && oldTasks.get(t).type.equals(tType)) {
-                    taskId = oldTasks.get(t).id;
+                if (matched != null) {
+                    claimedOldTaskIds.add(matched.id);
+                    assignedTaskIds[t] = matched.id;
+                } else {
+                    long freshId = allocateUniqueId(file, reservedIds);
+                    reservedIds.add(freshId);
+                    assignedTaskIds[t] = freshId;
                 }
-                if (taskId == 0L) {
-                    taskId = allocateUniqueId(file, reservedIds);
-                    reservedIds.add(taskId);
-                }
-                newTasks.add(new PrivateTaskDef(taskId, tType, tTitle != null ? tTitle : "", itemId, count, consumeItems));
             }
-            if (hasCheckmark && qd.description.stream().noneMatch(line -> line != null && !line.isBlank())) {
-                throw new IllegalArgumentException(
-                        "quests[" + i + "] contains a checkmark task and must include non-empty observable acceptance criteria in description");
+
+            List<PrivateTaskDef> newTasks = new ArrayList<>();
+            for (int t = 0; t < rawTasks.size(); t++) {
+                RawParsedTask rt = rawTasks.get(t);
+                newTasks.add(new PrivateTaskDef(assignedTaskIds[t], rt.type, rt.title, rt.itemId, rt.count, rt.consumeItems));
             }
             qd.tasks = newTasks;
             touched.add(new ParsedSpec(qd, rawDeps, explicitPos, reqX, reqY, prevSig, isNew));
@@ -570,7 +757,7 @@ public final class QuestApiImpl implements QuestApi {
                     targetId = parseQuestIdStrict(trimmed);
                 }
                 if (targetId == ps.questDef.id) {
-                    throw new IllegalArgumentException("quest '" + ps.questDef.title + "' cannot depend on itself");
+                    throw new IllegalArgumentException("INVALID_ARGUMENT: quest '" + ps.questDef.title + "' cannot depend on itself");
                 }
                 boolean isPrivateTarget = privateQuestIds.contains(targetId);
                 boolean isPackTarget = false;
@@ -581,7 +768,7 @@ public final class QuestApiImpl implements QuestApi {
                     }
                 }
                 if (!isPrivateTarget && !isPackTarget) {
-                    throw new IllegalArgumentException("dependency quest id not found: " + rawDep);
+                    throw new IllegalArgumentException("INVALID_ARGUMENT: dependency quest id not found: " + rawDep);
                 }
                 if (dedup.add(targetId)) {
                     resolvedDeps.add(targetId);
@@ -603,9 +790,14 @@ public final class QuestApiImpl implements QuestApi {
         // Persist definition atomically to <saveDir>/mineagent/private_quests.json (NEVER global config).
         writePrivateDefAtomic(server, baseDef);
         activeDef = baseDef;
+        corruptedDefError = null;
 
         // Remount cleanly without marking global quest file or lang tables dirty.
-        mountAndSync(server, file, baseDef, true);
+        mountAndSync(server, file, baseDef, false);
+
+        // Reconcile parent quest/chapter completion states when task IDs changed so stale completions never stick.
+        reconcilePrivateCompletionStates(file, baseDef);
+        broadcastQuestSync(server, file);
 
         // Trigger inventory detection for online players so already-held items complete immediately.
         for (ServerPlayer online : server.getPlayerList().getPlayers()) {
@@ -638,40 +830,66 @@ public final class QuestApiImpl implements QuestApi {
             String locale,
             JsonObject args
     ) {
-        if (activeDef == null) {
-            activeDef = readPrivateDef(server);
-        }
         if (activeDef == null || activeDef.quests.isEmpty()) {
-            throw new IllegalArgumentException("no MineAgent private quests exist in this save");
+            throw new IllegalArgumentException("NOT_FOUND: no MineAgent private quests exist in this save");
         }
 
         String questIdRaw = trimOrNull(Json.str(args, "questId", null));
         String questKey = trimOrNull(Json.str(args, "questKey", null));
         if (questIdRaw == null && questKey == null) {
-            throw new IllegalArgumentException("questId or questKey is required for action=remove");
+            throw new IllegalArgumentException("INVALID_ARGUMENT: questId or questKey is required for action=remove");
         }
 
         long targetId = questIdRaw != null ? parseQuestIdStrict(questIdRaw) : 0L;
-        int matchIdx = -1;
+        int byIdIdx = -1;
+        int byKeyIdx = -1;
         for (int i = 0; i < activeDef.quests.size(); i++) {
             PrivateQuestDef qd = activeDef.quests.get(i);
-            if ((targetId != 0L && qd.id == targetId) || (questKey != null && questKey.equals(qd.key))) {
-                matchIdx = i;
-                break;
+            if (targetId != 0L && qd.id == targetId) {
+                byIdIdx = i;
             }
-        }
-        if (matchIdx < 0) {
-            if (targetId != 0L && file.getBase(targetId) != null) {
-                throw new IllegalArgumentException("cannot remove pack quest " + targetId + "; only MineAgent private chapter quests may be removed");
+            if (questKey != null && questKey.equals(qd.key)) {
+                byKeyIdx = i;
             }
-            throw new IllegalArgumentException("private quest not found");
         }
 
-        PrivateQuestDef removed = activeDef.quests.remove(matchIdx);
-        for (PrivateQuestDef qd : activeDef.quests) {
+        int matchIdx;
+        if (questIdRaw != null && questKey != null) {
+            if (byIdIdx >= 0 && byKeyIdx >= 0) {
+                if (byIdIdx != byKeyIdx) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: questId and questKey refer to different private quests; refusing to remove");
+                }
+                matchIdx = byIdIdx;
+            } else if (byIdIdx >= 0 || byKeyIdx >= 0) {
+                throw new IllegalArgumentException(
+                        "INVALID_ARGUMENT: questId and questKey do not match the same private quest; refusing to remove");
+            } else {
+                if (targetId != 0L && file.getBase(targetId) != null) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: cannot remove pack quest " + targetId + "; only MineAgent private chapter quests may be removed");
+                }
+                throw new IllegalArgumentException("NOT_FOUND: private quest not found");
+            }
+        } else {
+            matchIdx = questIdRaw != null ? byIdIdx : byKeyIdx;
+            if (matchIdx < 0) {
+                if (targetId != 0L && file.getBase(targetId) != null) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: cannot remove pack quest " + targetId + "; only MineAgent private chapter quests may be removed");
+                }
+                throw new IllegalArgumentException("NOT_FOUND: private quest not found");
+            }
+        }
+
+        // Modify a copy first and switch activeDef only AFTER atomic disk write succeeds.
+        PrivateChapterDef working = activeDef.copy();
+        PrivateQuestDef removed = working.quests.remove(matchIdx);
+        for (PrivateQuestDef qd : working.quests) {
             qd.dependencies.remove(Long.valueOf(removed.id));
         }
-        writePrivateDefAtomic(server, activeDef);
+        writePrivateDefAtomic(server, working);
+        activeDef = working;
         mountAndSync(server, file, activeDef, true);
 
         JsonObject extra = Json.obj();
@@ -690,22 +908,47 @@ public final class QuestApiImpl implements QuestApi {
             JsonObject args
     ) {
         if (!Json.b(args, "confirmed", false)) {
-            throw new IllegalStateException("confirmed=true is required to complete a checkmark task");
+            throw new IllegalStateException("CONFLICT: confirmed=true is required to complete a checkmark task");
         }
         if (activeDef == null || activeChapterId == 0L) {
-            throw new IllegalArgumentException("no MineAgent private chapter exists in this save");
+            throw new IllegalArgumentException("NOT_FOUND: no MineAgent private chapter exists in this save");
         }
 
         String questIdRaw = trimOrNull(Json.str(args, "questId", null));
         if (questIdRaw == null) {
-            throw new IllegalArgumentException("questId is required for action=complete_checkmark");
+            throw new IllegalArgumentException("INVALID_ARGUMENT: questId is required for action=complete_checkmark");
         }
         long questId = parseQuestIdStrict(questIdRaw);
+
+        PrivateQuestDef privateDef = null;
+        for (PrivateQuestDef qd : activeDef.quests) {
+            if (qd.id == questId) {
+                privateDef = qd;
+                break;
+            }
+        }
+        if (privateDef == null) {
+            throw new IllegalStateException("CONFLICT: private quest definition not found for " + questId);
+        }
 
         Quest quest = file.getQuest(questId);
         if (quest == null || quest.getQuestChapter() == null || quest.getQuestChapter().getId() != activeChapterId) {
             throw new IllegalArgumentException(
-                    "quest " + questId + " is not in the current save's MineAgent private chapter");
+                    "INVALID_ARGUMENT: quest " + questId + " is not in the current save's MineAgent private chapter");
+        }
+
+        if (blockedByMissingRefsQuestIds.contains(questId)) {
+            throw new IllegalStateException(
+                    "CONFLICT: private quest " + questId
+                            + " has missing dependencies or missing item definitions; fix before completing");
+        }
+
+        String expectedHash = trimOrNull(Json.str(args, "expectedDefinitionHash", null));
+        String actualHash = privateDef.definitionHash();
+        if (expectedHash != null && !expectedHash.equals(actualHash)) {
+            throw new IllegalStateException(
+                    "CONFLICT: private quest definition changed since confirmation (expected "
+                            + expectedHash + ", actual " + actualHash + "); re-verify criteria and re-confirm");
         }
 
         String taskIdRaw = trimOrNull(Json.str(args, "taskId", null));
@@ -714,11 +957,11 @@ public final class QuestApiImpl implements QuestApi {
             long taskId = parseQuestIdStrict(taskIdRaw);
             Task t = file.getTask(taskId);
             if (t == null || t.getQuest() == null || t.getQuest().getId() != questId) {
-                throw new IllegalArgumentException("task " + taskId + " does not belong to quest " + questId);
+                throw new IllegalArgumentException("INVALID_ARGUMENT: task " + taskId + " does not belong to quest " + questId);
             }
             if (!(t instanceof CheckmarkTask cm)) {
                 throw new IllegalArgumentException(
-                        "only CheckmarkTask may be completed via agent assistance; task " + taskId
+                        "INVALID_ARGUMENT: only CheckmarkTask may be completed via agent assistance; task " + taskId
                                 + " is " + t.getClass().getSimpleName());
             }
             targetTask = cm;
@@ -728,23 +971,23 @@ public final class QuestApiImpl implements QuestApi {
                 if (t instanceof CheckmarkTask cm) cms.add(cm);
             }
             if (cms.isEmpty()) {
-                throw new IllegalArgumentException("quest " + questId + " has no CheckmarkTask to complete");
+                throw new IllegalArgumentException("INVALID_ARGUMENT: quest " + questId + " has no CheckmarkTask to complete");
             }
             if (cms.size() > 1) {
-                throw new IllegalArgumentException("quest " + questId + " has multiple CheckmarkTasks; pass taskId");
+                throw new IllegalArgumentException("INVALID_ARGUMENT: quest " + questId + " has multiple CheckmarkTasks; pass taskId");
             }
             targetTask = cms.get(0);
         }
 
         if (data.isLocked()) {
-            throw new IllegalStateException("team quest data is locked; cannot update task progress");
+            throw new IllegalStateException("CONFLICT: team quest data is locked; cannot update task progress");
         }
 
         boolean alreadyDone = data.isCompleted(targetTask);
         boolean applied = false;
         if (!alreadyDone) {
             if (!data.canStartTasks(quest)) {
-                throw new IllegalStateException("quest dependencies are not yet complete; cannot complete checkmark task");
+                throw new IllegalStateException("CONFLICT: quest dependencies are not yet complete; cannot complete checkmark task");
             }
             CheckmarkTask finalTask = targetTask;
             file.withPlayerContext(player, () -> finalTask.submitTask(data, player));
@@ -802,6 +1045,7 @@ public final class QuestApiImpl implements QuestApi {
                     for (PrivateQuestDef qd : activeDef.quests) defById.put(qd.id, qd);
                 }
                 for (Quest q : ch.getQuests()) {
+                    if (syntheticBlockerQuestId != 0L && q.getId() == syntheticBlockerQuestId) continue;
                     questsArr.add(buildQuestJson(q, ch,
                             activeDef != null ? activeDef.chapterTitle : title(ch, file, locale, lang),
                             true, defById.get(q.getId()), data, file, locale, lang));
@@ -835,7 +1079,8 @@ public final class QuestApiImpl implements QuestApi {
         long qid = quest.getId();
         boolean completed = data.getCompletedTime(qid).isPresent();
         boolean started = !completed && data.getStartedTime(qid).isPresent();
-        boolean unlocked = completed || data.areDependenciesComplete(quest);
+        boolean blockedByMissing = isPrivate && blockedByMissingRefsQuestIds.contains(qid);
+        boolean unlocked = completed || (!blockedByMissing && data.areDependenciesComplete(quest));
 
         node.addProperty("id", Long.toString(qid));
         node.addProperty("title", isPrivate && privateDef != null ? privateDef.title : title(quest, file, locale, lang));
@@ -853,6 +1098,7 @@ public final class QuestApiImpl implements QuestApi {
         node.addProperty("isPrivate", isPrivate);
         if (isPrivate && privateDef != null) {
             node.addProperty("key", privateDef.key);
+            node.addProperty("definitionHash", privateDef.definitionHash());
         }
         node.addProperty("completed", completed);
         node.addProperty("started", started);
@@ -860,10 +1106,48 @@ public final class QuestApiImpl implements QuestApi {
         node.addProperty("dependencyMode", readDependencyMode(quest));
 
         JsonArray deps = new JsonArray();
-        quest.streamDependencies().forEach(dep -> {
-            if (dep != null) deps.add(Long.toString(dep.getId()));
-        });
+        if (isPrivate && privateDef != null) {
+            for (Long depId : privateDef.dependencies) {
+                if (depId != null) deps.add(Long.toString(depId));
+            }
+        } else {
+            quest.streamDependencies().forEach(dep -> {
+                if (dep != null && (syntheticBlockerQuestId == 0L || dep.getId() != syntheticBlockerQuestId)) {
+                    deps.add(Long.toString(dep.getId()));
+                }
+            });
+        }
         node.add("dependencies", deps);
+
+        Map<Long, PrivateTaskDef> privateTaskById = new HashMap<>();
+        if (isPrivate && privateDef != null) {
+            for (PrivateTaskDef td : privateDef.tasks) {
+                privateTaskById.put(td.id, td);
+            }
+            List<Long> missingDeps = missingDepsByQuest.get(qid);
+            List<String> missingItems = missingItemsByQuest.get(qid);
+            JsonArray warningsArr = new JsonArray();
+            if (missingDeps != null && !missingDeps.isEmpty()) {
+                JsonArray mdArr = new JsonArray();
+                List<String> mdStrings = new ArrayList<>();
+                for (Long md : missingDeps) {
+                    String ms = Long.toString(md);
+                    mdArr.add(ms);
+                    mdStrings.add(ms);
+                }
+                node.add("missingDependencies", mdArr);
+                warningsArr.add("缺少前置任务，已保留原始定义" + (blockedByMissing ? "并锁定等待修复" : "") + ": " + String.join(", ", mdStrings));
+            }
+            if (missingItems != null && !missingItems.isEmpty()) {
+                warningsArr.add("缺少物品定义，已阻止自动完成（未替换为石头）: " + String.join(", ", missingItems));
+            }
+            if (!warningsArr.isEmpty()) {
+                node.add("warnings", warningsArr);
+            }
+            if (blockedByMissing) {
+                node.addProperty("blockedByMissingRefs", true);
+            }
+        }
 
         JsonArray tasksArr = new JsonArray();
         for (Task task : quest.getTasks()) {
@@ -872,7 +1156,18 @@ public final class QuestApiImpl implements QuestApi {
             long maxProg = Math.max(1L, task.getMaxProgress());
             to.addProperty("id", Long.toString(task.getId()));
             to.addProperty("rawType", task.getClass().getSimpleName());
-            if (task instanceof ItemTask itemTask) {
+            if (isPrivate && missingItemTaskIds.contains(task.getId())) {
+                PrivateTaskDef orig = privateTaskById.get(task.getId());
+                to.addProperty("type", "item");
+                if (orig != null) {
+                    if (orig.itemId != null) to.addProperty("itemId", orig.itemId);
+                    to.addProperty("count", Math.max(1, orig.count));
+                    to.addProperty("consumeItems", orig.consumeItems);
+                    if (orig.title != null && !orig.title.isBlank()) to.addProperty("title", orig.title);
+                    maxProg = Math.max(1L, orig.count);
+                }
+                to.addProperty("missingItem", true);
+            } else if (task instanceof ItemTask itemTask) {
                 to.addProperty("type", "item");
                 ItemStack st = itemTask.getItemStack();
                 if (st != null && !st.isEmpty()) {
@@ -880,14 +1175,22 @@ public final class QuestApiImpl implements QuestApi {
                 }
                 to.addProperty("count", maxProg);
                 to.addProperty("consumeItems", itemTask.consumesResources());
+                String tTitle = title(task, file, locale, lang);
+                if (!"(untitled)".equals(tTitle)) {
+                    to.addProperty("title", tTitle);
+                }
             } else if (task instanceof CheckmarkTask) {
                 to.addProperty("type", "checkmark");
+                String tTitle = title(task, file, locale, lang);
+                if (!"(untitled)".equals(tTitle)) {
+                    to.addProperty("title", tTitle);
+                }
             } else {
                 to.addProperty("type", "other");
-            }
-            String tTitle = title(task, file, locale, lang);
-            if (!"(untitled)".equals(tTitle)) {
-                to.addProperty("title", tTitle);
+                String tTitle = title(task, file, locale, lang);
+                if (!"(untitled)".equals(tTitle)) {
+                    to.addProperty("title", tTitle);
+                }
             }
             to.addProperty("progress", prog);
             to.addProperty("maxProgress", maxProg);
@@ -902,6 +1205,41 @@ public final class QuestApiImpl implements QuestApi {
     // Dynamic mount/unmount with zero global config pollution
     // -------------------------------------------------------------------------
 
+    private void clearMissingRefState() {
+        missingDepsByQuest.clear();
+        missingItemsByQuest.clear();
+        missingItemTaskIds.clear();
+        blockedByMissingRefsQuestIds.clear();
+    }
+
+    private void reconcilePrivateCompletionStates(ServerQuestFile file, PrivateChapterDef def) {
+        if (def == null) return;
+        Chapter ch = activeChapterId != 0L ? file.getChapter(activeChapterId) : null;
+        for (TeamData td : file.getAllTeamData()) {
+            boolean changed = false;
+            for (PrivateQuestDef qd : def.quests) {
+                Quest q = file.getQuest(qd.id);
+                if (q == null) continue;
+                boolean allDone = !q.getTasks().isEmpty() && q.allTasksCompleted(td);
+                if (!allDone && td.isCompleted(q)) {
+                    td.setCompleted(q.getId(), null);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                if (ch != null && td.isCompleted(ch)) {
+                    td.setCompleted(ch.getId(), null);
+                }
+                try {
+                    td.saveIfChanged();
+                } catch (RuntimeException e) {
+                    MineAgentBridge.LOG.warn("[mineagent] failed to save TeamData {} after reconciling private completion: {}",
+                            td.getTeamId(), e.toString());
+                }
+            }
+        }
+    }
+
     private synchronized void mountAndSync(MinecraftServer server, ServerQuestFile file, PrivateChapterDef def, boolean syncPlayers) {
         unmountSilently(file);
         if (def == null || def.quests.isEmpty()) {
@@ -912,6 +1250,13 @@ public final class QuestApiImpl implements QuestApi {
             return;
         }
         withoutMarkingFileDirty(file, () -> {
+            Set<Long> usedIds = new HashSet<>();
+            usedIds.add(def.chapterId);
+            for (PrivateQuestDef qd : def.quests) {
+                usedIds.add(qd.id);
+                for (PrivateTaskDef td : qd.tasks) usedIds.add(td.id);
+            }
+
             Chapter chapter = new Chapter(def.chapterId, file, file.getDefaultChapterGroup(), def.chapterFilename);
             chapter.setRawIcon(new ItemStack(Items.COMPASS));
             chapter.setDefaultQuestShape("rsquare");
@@ -931,38 +1276,110 @@ public final class QuestApiImpl implements QuestApi {
                 if (qd.subtitle != null && !qd.subtitle.isBlank()) {
                     injectStringTranslation(file, quest, TranslationKey.QUEST_SUBTITLE, qd.subtitle);
                 }
-                if (qd.description != null && !qd.description.isEmpty()) {
-                    injectListTranslation(file, quest, TranslationKey.QUEST_DESC, qd.description);
-                }
 
+                List<String> missingItemsForQuest = new ArrayList<>();
                 for (PrivateTaskDef td : qd.tasks) {
                     Task task;
                     if ("item".equals(td.type)) {
-                        ItemTask it = new ItemTask(td.id, quest);
-                        Item item = resolveItemOrDefault(td.itemId, Items.STONE);
-                        it.setStackAndCount(new ItemStack(item, 1), Math.max(1, td.count));
-                        it.setConsumeItems(td.consumeItems ? Tristate.TRUE : Tristate.FALSE);
-                        task = it;
+                        Optional<Item> resolvedItem = resolveItemOptional(td.itemId);
+                        if (resolvedItem.isPresent()) {
+                            ItemTask it = new ItemTask(td.id, quest);
+                            it.setStackAndCount(new ItemStack(resolvedItem.get(), 1), Math.max(1, td.count));
+                            it.setConsumeItems(td.consumeItems ? Tristate.TRUE : Tristate.FALSE);
+                            task = it;
+                            task.onCreated();
+                            if (td.title != null && !td.title.isBlank()) {
+                                injectStringTranslation(file, task, TranslationKey.TITLE, td.title);
+                            }
+                        } else {
+                            // Never silently fall back to STONE; mount an uncompletable CustomTask and retain original def.
+                            CustomTask ct = new CustomTask(td.id, quest);
+                            ct.setEnableButton(false);
+                            ct.setMaxProgress(Math.max(1, td.count));
+                            ct.setCheck(null);
+                            task = ct;
+                            task.onCreated();
+                            String label = (td.itemId != null && !td.itemId.isBlank() ? td.itemId : "(empty)") + " ×" + Math.max(1, td.count);
+                            missingItemsForQuest.add(label);
+                            missingItemTaskIds.add(td.id);
+                            blockedByMissingRefsQuestIds.add(qd.id);
+                            injectStringTranslation(file, task, TranslationKey.TITLE, "[物品缺失] " + label);
+                        }
                     } else {
                         task = new CheckmarkTask(td.id, quest);
+                        task.onCreated();
+                        if (td.title != null && !td.title.isBlank()) {
+                            injectStringTranslation(file, task, TranslationKey.TITLE, td.title);
+                        }
                     }
-                    task.onCreated();
-                    if (td.title != null && !td.title.isBlank()) {
-                        injectStringTranslation(file, task, TranslationKey.TITLE, td.title);
-                    }
+                }
+                if (!missingItemsForQuest.isEmpty()) {
+                    missingItemsByQuest.put(qd.id, missingItemsForQuest);
                 }
                 questById.put(qd.id, quest);
             }
 
             // Wire dependencies after all private quests exist in the ID map.
+            Quest blockerQuest = null;
             for (PrivateQuestDef qd : def.quests) {
                 Quest q = questById.get(qd.id);
                 if (q == null) continue;
+                List<QuestObject> resolvedDeps = new ArrayList<>();
+                List<Long> missingDeps = new ArrayList<>();
                 for (Long depId : qd.dependencies) {
                     QuestObjectBase depBase = file.getBase(depId);
-                    if (depBase instanceof QuestObject depObj) {
-                        q.addDependency(depObj);
+                    if (depBase instanceof QuestObject depObj && (syntheticBlockerQuestId == 0L || depObj.getId() != syntheticBlockerQuestId)) {
+                        resolvedDeps.add(depObj);
+                    } else {
+                        missingDeps.add(depId);
                     }
+                }
+                if (!missingDeps.isEmpty()) {
+                    missingDepsByQuest.put(qd.id, missingDeps);
+                }
+                boolean blockedByDeps = ("all".equalsIgnoreCase(qd.dependencyMode) && !missingDeps.isEmpty())
+                        || ("any".equalsIgnoreCase(qd.dependencyMode) && resolvedDeps.isEmpty() && !missingDeps.isEmpty());
+                for (QuestObject depObj : resolvedDeps) {
+                    q.addDependency(depObj);
+                }
+                if (blockedByDeps) {
+                    blockedByMissingRefsQuestIds.add(qd.id);
+                    if (blockerQuest == null) {
+                        long blockerId = allocateUniqueId(file, usedIds);
+                        usedIds.add(blockerId);
+                        long blockerTaskId = allocateUniqueId(file, usedIds);
+                        usedIds.add(blockerTaskId);
+                        blockerQuest = new Quest(blockerId, chapter);
+                        blockerQuest.setX(-999.0);
+                        blockerQuest.setY(-999.0);
+                        setQuestInvisibleUntilCompleted(blockerQuest, true);
+                        blockerQuest.onCreated();
+                        CustomTask bt = new CustomTask(blockerTaskId, blockerQuest);
+                        bt.setEnableButton(false);
+                        bt.setMaxProgress(1L);
+                        bt.setCheck(null);
+                        bt.onCreated();
+                        syntheticBlockerQuestId = blockerId;
+                    }
+                    q.addDependency(blockerQuest);
+                }
+
+                // Inject description with warning lines prepended ONLY in memory (never mutating qd.description).
+                List<String> displayDesc = new ArrayList<>();
+                if (!missingDeps.isEmpty()) {
+                    List<String> mdStrs = new ArrayList<>();
+                    for (Long md : missingDeps) mdStrs.add(Long.toString(md));
+                    displayDesc.add("[警告] 缺少前置任务，已" + (blockedByDeps ? "锁定" : "保留记录") + "等待修复: " + String.join(", ", mdStrs));
+                }
+                List<String> mi = missingItemsByQuest.get(qd.id);
+                if (mi != null && !mi.isEmpty()) {
+                    displayDesc.add("[警告] 缺少物品定义，已阻止自动完成: " + String.join(", ", mi));
+                }
+                if (qd.description != null && !qd.description.isEmpty()) {
+                    displayDesc.addAll(qd.description);
+                }
+                if (!displayDesc.isEmpty()) {
+                    injectListTranslation(file, q, TranslationKey.QUEST_DESC, displayDesc);
                 }
             }
 
@@ -970,6 +1387,9 @@ public final class QuestApiImpl implements QuestApi {
         });
 
         file.clearCachedData();
+        if (!anyOnlinePlayerCanEdit(server, file)) {
+            setShouldSave(file, false);
+        }
         if (syncPlayers) {
             broadcastQuestSync(server, file);
         }
@@ -983,6 +1403,8 @@ public final class QuestApiImpl implements QuestApi {
     private synchronized void unmountSilently(ServerQuestFile file) {
         withoutMarkingFileDirty(file, () -> {
             removeInjectedTranslations(file);
+            clearMissingRefState();
+            syntheticBlockerQuestId = 0L;
             if (activeChapterId == 0L) return;
             Chapter ch = file.getChapter(activeChapterId);
             if (ch == null) {
@@ -1100,6 +1522,39 @@ public final class QuestApiImpl implements QuestApi {
         }
     }
 
+    private static boolean isShouldSave(ServerQuestFile file) {
+        if (SERVER_SHOULD_SAVE_FIELD == null) return false;
+        try {
+            return SERVER_SHOULD_SAVE_FIELD.getBoolean(file);
+        } catch (IllegalAccessException ignored) {
+            return false;
+        }
+    }
+
+    private static void setShouldSave(ServerQuestFile file, boolean value) {
+        if (SERVER_SHOULD_SAVE_FIELD == null) return;
+        try {
+            SERVER_SHOULD_SAVE_FIELD.setBoolean(file, value);
+        } catch (IllegalAccessException ignored) {
+            // ignore
+        }
+    }
+
+    private static boolean anyOnlinePlayerCanEdit(MinecraftServer server, ServerQuestFile file) {
+        if (server == null || file == null) return false;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            try {
+                TeamData td = file.getOrCreateTeamData(player);
+                if (td != null && td.getCanEdit(player)) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // ignore
+            }
+        }
+        return false;
+    }
+
     private static void withoutMarkingFileDirty(ServerQuestFile file, Runnable action) {
         if (SERVER_SHOULD_SAVE_FIELD == null) {
             action.run();
@@ -1201,32 +1656,100 @@ public final class QuestApiImpl implements QuestApi {
         }
     }
 
+    private static void setQuestInvisibleUntilCompleted(Quest quest, boolean value) {
+        if (QUEST_INVISIBLE_UNTIL_COMPLETED_FIELD == null) return;
+        try {
+            QUEST_INVISIBLE_UNTIL_COMPLETED_FIELD.setBoolean(quest, value);
+        } catch (IllegalAccessException ignored) {
+            // ignore
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Per-save private_quests.json storage
     // -------------------------------------------------------------------------
+
+    private enum LoadState {
+        ABSENT,
+        LOADED,
+        CORRUPTED
+    }
+
+    private static final class LoadResult {
+        final LoadState state;
+        final PrivateChapterDef def;
+        final String errorMessage;
+        final Path path;
+
+        private LoadResult(LoadState state, PrivateChapterDef def, String errorMessage, Path path) {
+            this.state = state;
+            this.def = def;
+            this.errorMessage = errorMessage;
+            this.path = path;
+        }
+
+        static LoadResult absent(Path path) {
+            return new LoadResult(LoadState.ABSENT, null, null, path);
+        }
+
+        static LoadResult loaded(Path path, PrivateChapterDef def) {
+            return new LoadResult(LoadState.LOADED, def, null, path);
+        }
+
+        static LoadResult corrupted(Path path, String errorMessage) {
+            return new LoadResult(LoadState.CORRUPTED, null, errorMessage, path);
+        }
+    }
 
     private static Path privateDefPath(MinecraftServer server) {
         return server.getWorldPath(LevelResource.ROOT).resolve("mineagent").resolve("private_quests.json");
     }
 
-    private static PrivateChapterDef readPrivateDef(MinecraftServer server) {
+    private static LoadResult loadPrivateDef(MinecraftServer server) {
         Path path = privateDefPath(server);
-        if (!Files.isRegularFile(path)) return null;
+        if (!Files.exists(path)) {
+            return LoadResult.absent(path);
+        }
+        if (!Files.isRegularFile(path)) {
+            return LoadResult.corrupted(path, "path is not a regular file");
+        }
         try {
             String raw = Files.readString(path, StandardCharsets.UTF_8);
-            JsonObject obj = JsonParser.parseString(raw).getAsJsonObject();
-            long chapterId = parseQuestIdStrict(Json.str(obj, "chapterId", "0"));
-            if (chapterId == 0L) return null;
+            JsonElement rootEl = JsonParser.parseString(raw);
+            if (rootEl == null || !rootEl.isJsonObject()) {
+                return LoadResult.corrupted(path, "root JSON value must be an object");
+            }
+            JsonObject obj = rootEl.getAsJsonObject();
+            String chapterIdRaw = trimOrNull(Json.str(obj, "chapterId", null));
+            if (chapterIdRaw == null) {
+                return LoadResult.corrupted(path, "missing required field 'chapterId'");
+            }
+            long chapterId = parseQuestIdStrict(chapterIdRaw);
+            if (chapterId == 0L) {
+                return LoadResult.corrupted(path, "chapterId must be non-zero");
+            }
             String chapterTitle = trimOrNull(Json.str(obj, "chapterTitle", DEFAULT_CHAPTER_TITLE));
             String chapterFilename = trimOrNull(Json.str(obj, "chapterFilename", PRIVATE_CHAPTER_FILENAME));
             List<PrivateQuestDef> quests = new ArrayList<>();
             JsonElement qArrEl = obj.get("quests");
-            if (qArrEl != null && qArrEl.isJsonArray()) {
+            if (qArrEl != null && !qArrEl.isJsonNull()) {
+                if (!qArrEl.isJsonArray()) {
+                    return LoadResult.corrupted(path, "field 'quests' must be an array");
+                }
+                int qi = 0;
                 for (JsonElement qe : qArrEl.getAsJsonArray()) {
-                    if (!qe.isJsonObject()) continue;
+                    if (qe == null || !qe.isJsonObject()) {
+                        return LoadResult.corrupted(path, "quests[" + qi + "] must be an object");
+                    }
                     JsonObject qo = qe.getAsJsonObject();
-                    long qid = parseQuestIdStrict(Json.str(qo, "id", "0"));
-                    if (qid == 0L) continue;
+                    String qidRaw = trimOrNull(Json.str(qo, "id", null));
+                    if (qidRaw == null) {
+                        return LoadResult.corrupted(path, "quests[" + qi + "] missing required 'id'");
+                    }
+                    long qid = parseQuestIdStrict(qidRaw);
+                    if (qid == 0L) {
+                        return LoadResult.corrupted(path, "quests[" + qi + "].id must be non-zero");
+                    }
                     String key = Json.str(qo, "key", "quest_" + Long.toUnsignedString(qid, 16));
                     String qTitle = Json.str(qo, "title", "(untitled)");
                     String qSubtitle = Json.str(qo, "subtitle", "");
@@ -1236,38 +1759,68 @@ public final class QuestApiImpl implements QuestApi {
                     double y = qo.has("y") && qo.get("y").isJsonPrimitive() ? qo.get("y").getAsDouble() : 0.0;
                     String depMode = normalizeDepMode(Json.str(qo, "dependencyMode", "all"));
                     List<Long> deps = new ArrayList<>();
-                    for (String ds : readStringArray(qo, "dependencies")) {
-                        long did = parseQuestIdStrict(ds);
-                        if (did != 0L) deps.add(did);
+                    JsonElement depsEl = qo.get("dependencies");
+                    if (depsEl != null && !depsEl.isJsonNull()) {
+                        if (!depsEl.isJsonArray()) {
+                            return LoadResult.corrupted(path, "quests[" + qi + "].dependencies must be an array");
+                        }
+                        for (JsonElement de : depsEl.getAsJsonArray()) {
+                            if (de == null || !de.isJsonPrimitive()) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].dependencies contains non-string entry");
+                            }
+                            long did = parseQuestIdStrict(de.getAsString());
+                            if (did == 0L) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].dependencies contains zero id");
+                            }
+                            deps.add(did);
+                        }
                     }
                     List<PrivateTaskDef> tasks = new ArrayList<>();
                     JsonElement tArrEl = qo.get("tasks");
-                    if (tArrEl != null && tArrEl.isJsonArray()) {
+                    if (tArrEl != null && !tArrEl.isJsonNull()) {
+                        if (!tArrEl.isJsonArray()) {
+                            return LoadResult.corrupted(path, "quests[" + qi + "].tasks must be an array");
+                        }
+                        int ti = 0;
                         for (JsonElement te : tArrEl.getAsJsonArray()) {
-                            if (!te.isJsonObject()) continue;
+                            if (te == null || !te.isJsonObject()) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].tasks[" + ti + "] must be an object");
+                            }
                             JsonObject to = te.getAsJsonObject();
-                            long tid = parseQuestIdStrict(Json.str(to, "id", "0"));
-                            if (tid == 0L) continue;
+                            String tidRaw = trimOrNull(Json.str(to, "id", null));
+                            if (tidRaw == null) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].tasks[" + ti + "] missing required 'id'");
+                            }
+                            long tid = parseQuestIdStrict(tidRaw);
+                            if (tid == 0L) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].tasks[" + ti + "].id must be non-zero");
+                            }
+                            String tType = trimOrNull(Json.str(to, "type", null));
+                            if (!"item".equals(tType) && !"checkmark".equals(tType)) {
+                                return LoadResult.corrupted(path, "quests[" + qi + "].tasks[" + ti + "].type invalid: " + tType);
+                            }
                             tasks.add(new PrivateTaskDef(
                                     tid,
-                                    Json.str(to, "type", "checkmark"),
+                                    tType,
                                     Json.str(to, "title", ""),
                                     Json.str(to, "itemId", null),
                                     Math.max(1, Json.i(to, "count", 1)),
                                     Json.b(to, "consumeItems", false)));
+                            ti++;
                         }
                     }
                     quests.add(new PrivateQuestDef(qid, key, qTitle, qSubtitle, qDesc, iconItemId, x, y, depMode, deps, tasks));
+                    qi++;
                 }
             }
-            return new PrivateChapterDef(
+            return LoadResult.loaded(path, new PrivateChapterDef(
                     chapterId,
                     chapterTitle != null ? chapterTitle : DEFAULT_CHAPTER_TITLE,
                     chapterFilename != null ? chapterFilename : PRIVATE_CHAPTER_FILENAME,
-                    quests);
+                    quests));
         } catch (IOException | RuntimeException e) {
             MineAgentBridge.LOG.warn("[mineagent] failed to read private_quests.json at {}: {}", path, e.toString());
-            return null;
+            return LoadResult.corrupted(path, e.toString());
         }
     }
 
@@ -1340,9 +1893,12 @@ public final class QuestApiImpl implements QuestApi {
     }
 
     private static long allocateUniqueId(ServerQuestFile file, Set<Long> reserved) {
+        // Generate IDs without calling file.newID(), because BaseQuestFile.readID(0L) calls markDirty()
+        // and would set ServerQuestFile.shouldSave = true, leaking the private chapter into global config/.
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
         for (int tries = 0; tries < 64; tries++) {
-            long id = file.newID();
-            if (id != 0L && id != 1L && !reserved.contains(id) && file.getBase(id) == null) {
+            long id = rng.nextLong(2L, Long.MAX_VALUE);
+            if (!reserved.contains(id) && file.getBase(id) == null) {
                 return id;
             }
         }
@@ -1380,10 +1936,62 @@ public final class QuestApiImpl implements QuestApi {
     }
 
     private static Item resolveItemOrDefault(String itemId, Item fallback) {
-        if (itemId == null || itemId.isBlank()) return fallback;
+        return resolveItemOptional(itemId).orElse(fallback);
+    }
+
+    private static Optional<Item> resolveItemOptional(String itemId) {
+        if (itemId == null || itemId.isBlank()) return Optional.empty();
         ResourceLocation rl = ResourceLocation.tryParse(itemId.trim());
-        if (rl == null) return fallback;
-        return BuiltInRegistries.ITEM.getOptional(rl).filter(i -> i != Items.AIR).orElse(fallback);
+        if (rl == null) return Optional.empty();
+        return BuiltInRegistries.ITEM.getOptional(rl).filter(i -> i != Items.AIR);
+    }
+
+    private static boolean isTaskCriteriaChanged(
+            PrivateTaskDef oldTask,
+            String newItemId,
+            int newCount,
+            boolean newConsumeItems,
+            String newTitle,
+            boolean questCriteriaChanged
+    ) {
+        if ("item".equals(oldTask.type)) {
+            return !Objects.equals(oldTask.itemId, newItemId)
+                    || oldTask.count != newCount
+                    || oldTask.consumeItems != newConsumeItems;
+        }
+        return questCriteriaChanged
+                || !normalizeCriterionText(oldTask.title).equals(normalizeCriterionText(newTitle));
+    }
+
+    private static String normalizeCriterionText(String raw) {
+        if (raw == null) return "";
+        String s = raw.replace('\u3000', ' ').trim().replaceAll("\\s+", " ");
+        return s.replaceAll("[。\\.,，；;！!？\\?：:、]+$", "").trim();
+    }
+
+    private static List<String> normalizeCriterionLines(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>();
+        for (String line : lines) {
+            String n = normalizeCriterionText(line);
+            if (!n.isEmpty()) out.add(n);
+        }
+        return out;
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private static void assertNoCycles(List<PrivateQuestDef> quests) {
@@ -1812,6 +2420,41 @@ public final class QuestApiImpl implements QuestApi {
             for (PrivateTaskDef t : tasks) tc.add(t.copy());
             return new PrivateQuestDef(id, key, title, subtitle, new ArrayList<>(description), iconItemId,
                     x, y, dependencyMode, new ArrayList<>(dependencies), tc);
+        }
+
+        String definitionHash() {
+            JsonObject canonical = new JsonObject();
+            canonical.addProperty("id", Long.toString(id));
+            canonical.addProperty("key", key == null ? "" : key);
+            canonical.addProperty("title", title == null ? "" : title);
+            canonical.addProperty("subtitle", subtitle == null ? "" : subtitle);
+            JsonArray dArr = new JsonArray();
+            if (description != null) {
+                for (String line : description) dArr.add(line == null ? "" : line);
+            }
+            canonical.add("description", dArr);
+            canonical.addProperty("dependencyMode", dependencyMode == null ? "all" : dependencyMode);
+            JsonArray depArr = new JsonArray();
+            if (dependencies != null) {
+                for (Long d : dependencies) depArr.add(Long.toString(d));
+            }
+            canonical.add("dependencies", depArr);
+            JsonArray tArr = new JsonArray();
+            if (tasks != null) {
+                for (PrivateTaskDef t : tasks) {
+                    JsonObject to = new JsonObject();
+                    to.addProperty("id", Long.toString(t.id));
+                    to.addProperty("type", t.type == null ? "" : t.type);
+                    to.addProperty("title", t.title == null ? "" : t.title);
+                    if (t.itemId != null) to.addProperty("itemId", t.itemId);
+                    else to.add("itemId", null);
+                    to.addProperty("count", t.count);
+                    to.addProperty("consumeItems", t.consumeItems);
+                    tArr.add(to);
+                }
+            }
+            canonical.add("tasks", tArr);
+            return sha256Hex(Json.GSON_WITH_NULLS.toJson(canonical));
         }
 
         String signature() {

@@ -1021,7 +1021,7 @@ const PATTERN_OUTPUTTER_TOOL = {
 const PRIVATE_QUEST_MANAGE_TOOL = {
   name: "quest_private_manage",
   description:
-    "Create, inspect, update, remove, or assist-complete Checkmark tasks inside the current singleplayer save's MineAgent private chapter in FTB Quests. Never modifies pack quests or global config/ftbquests/quests/ files; progress stays solely in FTB Quests TeamData. For action=\"complete_checkmark\", only private Checkmark tasks with sufficient live evidence (non-empty evidenceSummary and empty unverifiedChecks) and explicit player confirmation (two-step single-use confirmationToken) are completed, followed by mandatory FTB readback. Fails with CAPABILITY_UNAVAILABLE when FTB Quests is absent (provide planning suggestions in chat instead).",
+    "Create, inspect, update, remove, or assist-complete Checkmark tasks inside the current singleplayer save's MineAgent private chapter in FTB Quests. Never modifies pack quests or global config/ftbquests/quests/ files; progress stays solely in FTB Quests TeamData. For action=\"complete_checkmark\", only private Checkmark tasks with sufficient live evidence (non-empty evidenceSummary and empty unverifiedChecks) and explicit player confirmation (two-step single-use confirmationToken bound to the task definition, criteria, and evidence; any change invalidates the token) are completed, followed by mandatory FTB readback. Fails with CAPABILITY_UNAVAILABLE when FTB Quests is absent (provide planning suggestions in chat instead).",
   annotations: { readOnlyHint: false },
   inputSchema: {
     type: "object",

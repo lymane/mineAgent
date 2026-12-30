@@ -22,6 +22,8 @@ public final class PrivateQuestTools {
         ToolRegistry.strProp(schema, "questKey", "Stable private quest key for action=remove.");
         ToolRegistry.strProp(schema, "taskId", "Optional exact Java long task ID string for action=complete_checkmark.");
         ToolRegistry.boolProp(schema, "confirmed", "Must be true for action=complete_checkmark after explicit player approval.");
+        ToolRegistry.strProp(schema, "expectedDefinitionHash",
+                "Optional SHA-256 definitionHash captured at confirmation time for action=complete_checkmark; rejects completion with CONFLICT if the quest definition changed.");
 
         registry.add(new McpTool() {
             @Override

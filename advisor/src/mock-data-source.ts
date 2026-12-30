@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   BlockInspectInput,
   BlockInspectResult,
@@ -464,6 +464,9 @@ export class MockDataSource implements GameDataSource {
   /** Per-save isolated MineAgent private chapter store (keyed by worldId). */
   private privateChaptersByWorld = new Map<string, MockPrivateChapterState>();
   private mockIdCounter = 0n;
+  private failNextPrivateQuestWrite = false;
+  private mockCorruptedReasonByWorld = new Map<string, string>();
+  private mockRemovedItems = new Set<string>();
   private scanCursors = new Map<
     string,
     {
@@ -1884,8 +1887,37 @@ export class MockDataSource implements GameDataSource {
       teamName: this.state.quests.teamName,
       privateChapterId: privateChapter?.chapterId ?? null,
       privateChapterTitle: privateChapter?.chapterTitle ?? null,
+      ...(this.mockCorruptedReasonByWorld.has(worldId)
+        ? { privateChapterError: this.mockCorruptedReasonByWorld.get(worldId)! }
+        : {}),
       nodes: [...packNodes, ...privateNodes],
     });
+  }
+
+  /** Test hook simulating write failure on next private quest upsert/remove. */
+  setFailNextPrivateQuestWrite(fail: boolean): void {
+    this.failNextPrivateQuestWrite = fail;
+  }
+
+  /** Test hook simulating corrupted/unreadable private_quests.json for a save. */
+  setMockPrivateQuestFileCorrupted(reason: string | null, worldId?: string): void {
+    const targetWorld = worldId ?? computeWorkspaceId(this.state.world);
+    if (reason === null) this.mockCorruptedReasonByWorld.delete(targetWorld);
+    else this.mockCorruptedReasonByWorld.set(targetWorld, reason);
+  }
+
+  /** Test hook simulating items removed by a modpack update. */
+  setMockRemovedItems(itemIds: string[]): void {
+    this.mockRemovedItems = new Set(itemIds);
+  }
+
+  /** Test hook simulating a pack quest removed by a modpack update. */
+  removeMockPackQuest(questId: string): boolean {
+    if (!this.state.quests) return false;
+    const idx = this.state.quests.nodes.findIndex((n) => n.id === questId);
+    if (idx < 0) return false;
+    this.state.quests.nodes.splice(idx, 1);
+    return true;
   }
 
   /** Test hook simulating offline/manual completion inside FTB Quests (item auto-detect or player checkmark). */
@@ -1921,33 +1953,106 @@ export class MockDataSource implements GameDataSource {
     return (8_100_000_000_000_000_000n + this.mockIdCounter).toString();
   }
 
+  private computeMockDefinitionHash(q: MockPrivateQuestState): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          id: q.id,
+          key: q.key,
+          title: q.title,
+          subtitle: q.subtitle ?? "",
+          description: q.description ?? [],
+          dependencyMode: q.dependencyMode ?? "all",
+          dependencies: q.dependencies,
+          tasks: q.tasks.map((t) => ({
+            id: t.id,
+            type: t.type,
+            title: t.title ?? "",
+            itemId: t.itemId ?? null,
+            count: t.count,
+            consumeItems: t.consumeItems,
+          })),
+        }),
+        "utf8"
+      )
+      .digest("hex");
+  }
+
+  private normalizeMockCriterionText(raw: string | undefined): string {
+    if (!raw) return "";
+    return raw
+      .replace(/\u3000/g, " ")
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/[。.,，；;！!？?：:、]+$/g, "")
+      .trim();
+  }
+
+  private normalizeMockCriterionLines(lines: string[] | undefined): string[] {
+    if (!lines || lines.length === 0) return [];
+    return lines
+      .map((l) => this.normalizeMockCriterionText(l))
+      .filter((l) => l.length > 0);
+  }
+
   private materializeMockPrivateNodes(chapter: MockPrivateChapterState, packNodes: QuestNode[]): QuestNode[] {
+    const knownIds = new Set<string>([
+      ...packNodes.map((n) => n.id),
+      ...chapter.quests.map((q) => q.id),
+    ]);
     const completedSet = new Set<string>(packNodes.filter((n) => n.completed).map((n) => n.id));
     for (const q of chapter.quests) {
-      if (q.completed || q.tasks.every((t) => t.completed)) {
+      if (q.completed && q.tasks.length > 0 && q.tasks.every((t) => t.completed)) {
+        completedSet.add(q.id);
+      } else if (q.tasks.length > 0 && q.tasks.every((t) => t.completed)) {
         q.completed = true;
         completedSet.add(q.id);
+      } else {
+        q.completed = false;
+        q.completedAt = null;
       }
     }
-    // Iterate until fixed point in case of chained completed private quests.
     return chapter.quests.map((q) => {
-      const unlocked =
-        q.completed ||
-        q.dependencies.length === 0 ||
-        (q.dependencyMode === "any"
-          ? q.dependencies.some((d) => completedSet.has(d))
-          : q.dependencies.every((d) => completedSet.has(d)));
-      const tasks: QuestTaskInfo[] = q.tasks.map((t) => ({
-        id: t.id,
-        type: t.type,
-        ...(t.title ? { title: t.title } : {}),
-        progress: t.progress,
-        maxProgress: t.count,
-        completed: t.completed,
-        ...(t.itemId ? { itemId: t.itemId } : {}),
-        count: t.count,
-        consumeItems: t.consumeItems,
-      }));
+      const resolvedDeps = q.dependencies.filter((d) => knownIds.has(d));
+      const missingDeps = q.dependencies.filter((d) => !knownIds.has(d));
+      const missingItems = q.tasks
+        .filter((t) => t.type === "item" && t.itemId && this.mockRemovedItems.has(t.itemId))
+        .map((t) => `${t.itemId} ×${t.count}`);
+      const blockedByDeps =
+        (q.dependencyMode === "all" && missingDeps.length > 0) ||
+        (q.dependencyMode === "any" && resolvedDeps.length === 0 && missingDeps.length > 0);
+      const blockedByMissingRefs = blockedByDeps || missingItems.length > 0;
+      const depsSatisfied =
+        resolvedDeps.length === 0
+          ? !blockedByDeps
+          : q.dependencyMode === "any"
+            ? resolvedDeps.some((d) => completedSet.has(d))
+            : !blockedByDeps && resolvedDeps.every((d) => completedSet.has(d));
+      const unlocked = q.completed || (!blockedByDeps && depsSatisfied);
+      const warnings: string[] = [];
+      if (missingDeps.length > 0) {
+        warnings.push(
+          `缺少前置任务，已保留原始定义${blockedByDeps ? "并锁定等待修复" : ""}: ${missingDeps.join(", ")}`
+        );
+      }
+      if (missingItems.length > 0) {
+        warnings.push(`缺少物品定义，已阻止自动完成（未替换为石头）: ${missingItems.join(", ")}`);
+      }
+      const tasks: QuestTaskInfo[] = q.tasks.map((t) => {
+        const missingItem = t.type === "item" && Boolean(t.itemId && this.mockRemovedItems.has(t.itemId));
+        return {
+          id: t.id,
+          type: t.type,
+          ...(t.title ? { title: t.title } : {}),
+          progress: t.progress,
+          maxProgress: t.count,
+          completed: t.completed,
+          ...(t.itemId ? { itemId: t.itemId } : {}),
+          count: t.count,
+          consumeItems: t.consumeItems,
+          ...(missingItem ? { missingItem: true } : {}),
+        };
+      });
       return {
         id: q.id,
         title: q.title,
@@ -1957,10 +2062,14 @@ export class MockDataSource implements GameDataSource {
         chapterId: chapter.chapterId,
         isPrivate: true,
         key: q.key,
+        definitionHash: this.computeMockDefinitionHash(q),
         completed: q.completed,
         unlocked,
         dependencyMode: q.dependencyMode,
         dependencies: [...q.dependencies],
+        ...(missingDeps.length > 0 ? { missingDependencies: missingDeps } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
+        ...(blockedByMissingRefs ? { blockedByMissingRefs: true } : {}),
         tasks,
       };
     });
@@ -1977,6 +2086,14 @@ export class MockDataSource implements GameDataSource {
     }
 
     const worldId = computeWorkspaceId(this.state.world);
+    const corruptedReason = this.mockCorruptedReasonByWorld.get(worldId);
+    if (corruptedReason) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `CONFLICT: existing private_quests.json is corrupted or unreadable (${corruptedReason}). Original file has been preserved untouched; please inspect, repair, or manually remove it to recover.`
+      );
+    }
+
     const packNodes = this.state.quests.nodes;
     const snapshot = (
       action: PrivateQuestBridgeInput["action"],
@@ -1999,15 +2116,15 @@ export class MockDataSource implements GameDataSource {
     }
 
     if (input.action === "upsert") {
-      let ch = this.privateChaptersByWorld.get(worldId);
-      if (!ch) {
-        ch = {
-          chapterId: this.nextMockQuestId(),
-          chapterTitle: input.chapterTitle?.trim() || "MineAgent 私人任务",
-          quests: [],
-        };
-        this.privateChaptersByWorld.set(worldId, ch);
-      } else if (input.chapterTitle?.trim()) {
+      const existingCh = this.privateChaptersByWorld.get(worldId);
+      const ch: MockPrivateChapterState = existingCh
+        ? structuredClone(existingCh)
+        : {
+            chapterId: this.nextMockQuestId(),
+            chapterTitle: input.chapterTitle?.trim() || "MineAgent 私人任务",
+            quests: [],
+          };
+      if (input.chapterTitle?.trim()) {
         ch.chapterTitle = input.chapterTitle.trim();
       }
 
@@ -2016,6 +2133,8 @@ export class MockDataSource implements GameDataSource {
       const rawDepsByQuestId = new Map<string, string[]>();
       const prevSigByQuestId = new Map<string, string>();
       const isNewByQuestId = new Map<string, boolean>();
+      const touchedQuestIds = new Set<string>();
+      const declaredBatchKeys = new Set<string>();
 
       const sigOf = (q: MockPrivateQuestState) =>
         JSON.stringify({
@@ -2033,39 +2152,148 @@ export class MockDataSource implements GameDataSource {
           })),
         });
 
+      const isTaskChanged = (
+        oldTask: MockPrivateTaskState,
+        newItemId: string | undefined,
+        newCount: number,
+        newConsumeItems: boolean,
+        newTitle: string | undefined,
+        questCriteriaChanged: boolean
+      ): boolean => {
+        if (oldTask.type === "item") {
+          return (
+            (oldTask.itemId ?? null) !== (newItemId ?? null) ||
+            oldTask.count !== newCount ||
+            oldTask.consumeItems !== newConsumeItems
+          );
+        }
+        return (
+          questCriteriaChanged ||
+          this.normalizeMockCriterionText(oldTask.title) !== this.normalizeMockCriterionText(newTitle)
+        );
+      };
+
       const touchedQuests: MockPrivateQuestState[] = [];
       for (const spec of input.quests ?? []) {
+        const reqKey = spec.key?.trim() || undefined;
+        if (reqKey) {
+          if (declaredBatchKeys.has(reqKey)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Duplicate quest key "${reqKey}" in upsert batch.`);
+          }
+          declaredBatchKeys.add(reqKey);
+        }
         const normTitle = spec.title.trim().toLowerCase().replace(/\s+/g, " ");
-        let existing =
-          (spec.id ? ch.quests.find((q) => q.id === spec.id) : undefined) ??
-          (spec.key ? ch.quests.find((q) => q.key === spec.key) : undefined) ??
-          ch.quests.find((q) => q.title.trim().toLowerCase().replace(/\s+/g, " ") === normTitle);
-
-        if (!existing && spec.id && packNodes.some((n) => n.id === spec.id)) {
+        const existingById = spec.id ? ch.quests.find((q) => q.id === spec.id) : undefined;
+        if (spec.id && !existingById && packNodes.some((n) => n.id === spec.id)) {
           throw new AdvisorError("INVALID_ARGUMENT", `Cannot modify pack quest ${spec.id}.`);
+        }
+        const existingByKey = reqKey ? ch.quests.find((q) => q.key === reqKey) : undefined;
+        if (existingById && existingByKey && existingById.id !== existingByKey.id) {
+          throw new AdvisorError("INVALID_ARGUMENT", "Quest id and key refer to different private quests.");
+        }
+        let existing =
+          existingById ??
+          existingByKey ??
+          ch.quests.find((q) => q.title.trim().toLowerCase().replace(/\s+/g, " ") === normTitle);
+        if (existing && touchedQuestIds.has(existing.id)) {
+          throw new AdvisorError("INVALID_ARGUMENT", `Duplicate quest target in upsert batch: ${existing.id}`);
         }
 
         const isNew = !existing;
         const prevTasks = existing ? existing.tasks : [];
-        const newTasks: MockPrivateTaskState[] = spec.tasks.map((ts, idx) => {
-          const matched =
-            (ts.id ? prevTasks.find((pt) => pt.id === ts.id && pt.type === ts.type) : undefined) ??
-            (prevTasks[idx]?.type === ts.type ? prevTasks[idx] : undefined);
-          return {
+        const questCriteriaChanged =
+          !isNew &&
+          (this.normalizeMockCriterionText(existing!.title) !== this.normalizeMockCriterionText(spec.title) ||
+            JSON.stringify(this.normalizeMockCriterionLines(existing!.description)) !==
+              JSON.stringify(this.normalizeMockCriterionLines(spec.description)));
+
+        const claimedOldIds = new Set<string>();
+        const assigned: Array<MockPrivateTaskState | null> = new Array(spec.tasks.length).fill(null);
+
+        // Phase 1: validate and claim explicit task IDs strictly 1:1.
+        for (let idx = 0; idx < spec.tasks.length; idx += 1) {
+          const ts = spec.tasks[idx]!;
+          const explicitId = ts.id?.trim();
+          if (!explicitId) continue;
+          if (claimedOldIds.has(explicitId)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Duplicate task id "${explicitId}" in quest "${spec.title}".`);
+          }
+          const ot = prevTasks.find((pt) => pt.id === explicitId);
+          if (!ot) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              `Task id "${explicitId}" does not belong to quest "${spec.title}".`
+            );
+          }
+          if (ot.type !== ts.type) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Cannot change task type while reusing task id "${explicitId}".`);
+          }
+          const itemId = ts.type === "item" ? ts.itemId : undefined;
+          const count = ts.type === "item" ? Math.max(1, ts.count ?? 1) : 1;
+          const consumeItems = ts.consumeItems === true;
+          if (isTaskChanged(ot, itemId, count, consumeItems, ts.title, questCriteriaChanged)) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              `Cannot reuse task id "${explicitId}" when task criteria changed.`
+            );
+          }
+          claimedOldIds.add(ot.id);
+          assigned[idx] = {
+            id: ot.id,
+            type: ts.type,
+            ...(ts.title ? { title: ts.title } : {}),
+            ...(itemId ? { itemId } : {}),
+            count,
+            consumeItems,
+            progress: ot.progress,
+            completed: ot.completed,
+          };
+        }
+
+        // Phase 2: match tasks without explicit IDs strictly 1:1 only if semantically unchanged.
+        for (let idx = 0; idx < spec.tasks.length; idx += 1) {
+          if (assigned[idx]) continue;
+          const ts = spec.tasks[idx]!;
+          const itemId = ts.type === "item" ? ts.itemId : undefined;
+          const count = ts.type === "item" ? Math.max(1, ts.count ?? 1) : 1;
+          const consumeItems = ts.consumeItems === true;
+          let matched: MockPrivateTaskState | undefined;
+          const posCandidate = prevTasks[idx];
+          if (
+            posCandidate &&
+            !claimedOldIds.has(posCandidate.id) &&
+            posCandidate.type === ts.type &&
+            !isTaskChanged(posCandidate, itemId, count, consumeItems, ts.title, questCriteriaChanged)
+          ) {
+            matched = posCandidate;
+          }
+          if (!matched) {
+            matched = prevTasks.find(
+              (ot) =>
+                !claimedOldIds.has(ot.id) &&
+                ot.type === ts.type &&
+                !isTaskChanged(ot, itemId, count, consumeItems, ts.title, questCriteriaChanged)
+            );
+          }
+          if (matched) claimedOldIds.add(matched.id);
+          assigned[idx] = {
             id: matched?.id ?? this.nextMockQuestId(),
             type: ts.type,
             ...(ts.title ? { title: ts.title } : {}),
-            ...(ts.type === "item" && ts.itemId ? { itemId: ts.itemId } : {}),
-            count: ts.type === "item" ? Math.max(1, ts.count ?? 1) : 1,
-            consumeItems: ts.consumeItems === true,
+            ...(itemId ? { itemId } : {}),
+            count,
+            consumeItems,
             progress: matched?.progress ?? 0,
             completed: matched?.completed ?? false,
           };
-        });
+        }
+
+        const newTasks = assigned as MockPrivateTaskState[];
+        const allTasksDone = newTasks.length > 0 && newTasks.every((t) => t.completed);
 
         if (isNew) {
           const id = this.nextMockQuestId();
-          const key = spec.key?.trim() || `q_${id}`;
+          const key = reqKey || `q_${id}`;
           existing = {
             id,
             key,
@@ -2088,9 +2316,14 @@ export class MockDataSource implements GameDataSource {
           existing!.subtitle = spec.subtitle ?? "";
           existing!.description = [...(spec.description ?? [])];
           existing!.dependencyMode = spec.dependencyMode ?? "all";
-          if (spec.key?.trim()) existing!.key = spec.key.trim();
+          if (reqKey) existing!.key = reqKey;
           existing!.tasks = newTasks;
+          if (!allTasksDone) {
+            existing!.completed = false;
+            existing!.completedAt = null;
+          }
         }
+        touchedQuestIds.add(existing!.id);
         keyToId.set(existing!.key, existing!.id);
         rawDepsByQuestId.set(existing!.id, [...(spec.dependencies ?? [])]);
         touchedQuests.push(existing!);
@@ -2117,25 +2350,61 @@ export class MockDataSource implements GameDataSource {
         results.push({ id: q.id, key: q.key, title: q.title, status });
       }
 
+      if (this.failNextPrivateQuestWrite) {
+        this.failNextPrivateQuestWrite = false;
+        throw new AdvisorError("CONFLICT", "Simulated private_quests.json write failure during upsert.");
+      }
+      this.privateChaptersByWorld.set(worldId, ch);
       return snapshot("upsert", { results });
     }
 
     if (input.action === "remove") {
-      const ch = this.privateChaptersByWorld.get(worldId);
-      if (!ch) throw new AdvisorError("NOT_FOUND", "No MineAgent private quests exist in this save.");
-      const idx = ch.quests.findIndex(
-        (q) => (input.questId && q.id === input.questId) || (input.questKey && q.key === input.questKey)
-      );
-      if (idx < 0) {
-        if (input.questId && packNodes.some((n) => n.id === input.questId)) {
-          throw new AdvisorError("INVALID_ARGUMENT", `Cannot remove pack quest ${input.questId}.`);
+      const existingCh = this.privateChaptersByWorld.get(worldId);
+      if (!existingCh) throw new AdvisorError("NOT_FOUND", "No MineAgent private quests exist in this save.");
+      const byIdIdx = input.questId ? existingCh.quests.findIndex((q) => q.id === input.questId) : -1;
+      const byKeyIdx = input.questKey ? existingCh.quests.findIndex((q) => q.key === input.questKey) : -1;
+
+      let idx: number;
+      if (input.questId && input.questKey) {
+        if (byIdIdx >= 0 && byKeyIdx >= 0) {
+          if (byIdIdx !== byKeyIdx) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              "questId and questKey refer to different private quests; refusing to remove."
+            );
+          }
+          idx = byIdIdx;
+        } else if (byIdIdx >= 0 || byKeyIdx >= 0) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            "questId and questKey do not match the same private quest; refusing to remove."
+          );
+        } else {
+          if (packNodes.some((n) => n.id === input.questId)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Cannot remove pack quest ${input.questId}.`);
+          }
+          throw new AdvisorError("NOT_FOUND", "Private quest not found.");
         }
-        throw new AdvisorError("NOT_FOUND", "Private quest not found.");
+      } else {
+        idx = input.questId ? byIdIdx : byKeyIdx;
+        if (idx < 0) {
+          if (input.questId && packNodes.some((n) => n.id === input.questId)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Cannot remove pack quest ${input.questId}.`);
+          }
+          throw new AdvisorError("NOT_FOUND", "Private quest not found.");
+        }
       }
-      const [removed] = ch.quests.splice(idx, 1);
-      for (const q of ch.quests) {
+
+      const working = structuredClone(existingCh);
+      const [removed] = working.quests.splice(idx, 1);
+      for (const q of working.quests) {
         q.dependencies = q.dependencies.filter((d) => d !== removed!.id);
       }
+      if (this.failNextPrivateQuestWrite) {
+        this.failNextPrivateQuestWrite = false;
+        throw new AdvisorError("CONFLICT", "Simulated private_quests.json write failure during remove.");
+      }
+      this.privateChaptersByWorld.set(worldId, working);
       return snapshot("remove", {
         removedQuestId: removed!.id,
         removedQuestKey: removed!.key,
@@ -2156,6 +2425,22 @@ export class MockDataSource implements GameDataSource {
         `Quest "${input.questId}" is not in the current save's MineAgent private chapter.`
       );
     }
+    const materialized = this.materializeMockPrivateNodes(ch, packNodes).find((n) => n.id === quest.id)!;
+    if (materialized.blockedByMissingRefs) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "Quest has missing dependencies or missing item definitions; fix before completing."
+      );
+    }
+    if (
+      input.expectedDefinitionHash !== undefined &&
+      input.expectedDefinitionHash !== materialized.definitionHash
+    ) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "CONFLICT: private quest definition changed since confirmation; re-verify criteria and re-confirm."
+      );
+    }
     const task = input.taskId
       ? quest.tasks.find((t) => t.id === input.taskId)
       : quest.tasks.find((t) => t.type === "checkmark");
@@ -2165,7 +2450,6 @@ export class MockDataSource implements GameDataSource {
     if (task.type !== "checkmark") {
       throw new AdvisorError("INVALID_ARGUMENT", "Only checkmark tasks support assisted completion.");
     }
-    const materialized = this.materializeMockPrivateNodes(ch, packNodes).find((n) => n.id === quest.id)!;
     if (!materialized.unlocked) {
       throw new AdvisorError("CONFLICT", "Quest dependencies are not yet complete.");
     }

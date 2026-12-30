@@ -83,4 +83,5 @@
    - **仍需玩家检查的部分**（`unverifiedChecks`）。
    - *特别注意*：仅看到库存里有钻石，**不能**证明产线正在无人值守持续生产或连续运行 5 分钟无堵塞。
 3. **证据不足 / 未同意 / 非 Checkmark / 原整合包任务**：不代勾，交由玩家在 FTB Quests 中自行勾选。
-4. **证据充分且明确同意**：先调用 `quest_private_manage(action="complete_checkmark", questId=..., evidenceSummary=[...], unverifiedChecks=[])` 取得单次 `confirmationToken`；向玩家展示核实结果并获得明确同意后，再携 `playerConfirmed: true` 与该令牌执行。Advisor 会强制回读 FTB 进度，确认仅指定任务完成且其他任务未受影响。
+4. **证据充分且明确同意**：先调用 `quest_private_manage(action="complete_checkmark", questId=..., evidenceSummary=[...], unverifiedChecks=[])` 取得单次 `confirmationToken`（绑定当前任务定义 `definitionHash`、验收条件与证据；任意变更都会使旧令牌失效）；向玩家展示核实结果并获得明确同意后，再携 `playerConfirmed: true` 与该令牌执行。Advisor 会强制回读 FTB 进度，确认仅指定任务完成且其他任务未受影响。
+5. **变更与损坏保护**：更新私人任务时实质改变验收目标会分配新任务 ID、不错误继承旧完成状态；纯文案调整（如 `subtitle`、空白/句末标点或 `item` 任务仅改标题）保留原 ID 与进度。若存档内 `private_quests.json` 损坏或不可读，Bridge 会拒绝写入（`CONFLICT`）并保留原文件等待修复或手动删除。若整合包更新导致原物品或前置 ID 缺失，Bridge 会保留原定义、标示警告并阻止误完成/无条件解锁。

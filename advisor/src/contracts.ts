@@ -633,6 +633,7 @@ export interface QuestTaskInfo {
   itemId?: string;
   count?: number;
   consumeItems?: boolean;
+  missingItem?: boolean;
 }
 
 export interface QuestNode {
@@ -645,11 +646,15 @@ export interface QuestNode {
   chapterId?: string;
   isPrivate?: boolean;
   key?: string;
+  definitionHash?: string;
   completed: boolean;
   started?: boolean;
   unlocked: boolean;
   dependencyMode: "all" | "any";
   dependencies: string[];
+  missingDependencies?: string[];
+  warnings?: string[];
+  blockedByMissingRefs?: boolean;
   tasks?: QuestTaskInfo[];
 }
 
@@ -658,6 +663,7 @@ export interface QuestProgress {
   teamName: string;
   privateChapterId?: string | null;
   privateChapterTitle?: string | null;
+  privateChapterError?: string | null;
   nodes: QuestNode[];
 }
 
@@ -716,6 +722,7 @@ export interface PrivateQuestBridgeInput {
   questKey?: string;
   taskId?: string;
   confirmed?: boolean;
+  expectedDefinitionHash?: string;
 }
 
 export interface PrivateQuestUpsertItemResult {

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { calculateBom, makeItemKey, selectDefaultBfsRecipe, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
@@ -47,6 +47,7 @@ import {
   type QuestPlanFilters,
   type QuestPlanInput,
   type QuestPlanResult,
+  type QuestTaskInfo,
   type RecipeQueryInput,
   type RecipeQueryResult,
   type RecipeRecord,
@@ -156,7 +157,38 @@ interface PendingPrivateQuestConfirmation {
   sessionId: string;
   questId: string;
   taskId: string;
+  definitionHash?: string;
+  criteriaFingerprint: string;
+  evidenceFingerprint: string;
   expiresAtMs: number;
+}
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function computeQuestCriteriaFingerprint(quest: QuestNode, task: QuestTaskInfo): string {
+  return sha256Hex(
+    JSON.stringify({
+      questId: quest.id,
+      key: quest.key ?? "",
+      title: quest.title,
+      subtitle: quest.subtitle ?? "",
+      description: quest.description ?? [],
+      dependencyMode: quest.dependencyMode,
+      dependencies: quest.dependencies,
+      taskId: task.id,
+      taskType: task.type,
+      taskTitle: task.title ?? "",
+      itemId: task.itemId ?? null,
+      count: task.count ?? task.maxProgress,
+      consumeItems: task.consumeItems ?? false,
+    })
+  );
+}
+
+function computeEvidenceFingerprint(evidenceSummary: string[]): string {
+  return sha256Hex(JSON.stringify(evidenceSummary));
 }
 
 function stripCommandNamespace(token: string): string {
@@ -1098,6 +1130,9 @@ export class AdvisorService {
         ...(progress.data.privateChapterTitle !== undefined
           ? { privateChapterTitle: progress.data.privateChapterTitle }
           : {}),
+        ...(progress.data.privateChapterError !== undefined
+          ? { privateChapterError: progress.data.privateChapterError }
+          : {}),
         nodes: filtered,
         totalNodeCount: allNodes.length,
         appliedFilters,
@@ -1284,6 +1319,13 @@ export class AdvisorService {
       };
     }
 
+    if (targetQuest.blockedByMissingRefs === true || targetTask.missingItem === true) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "目标任务存在缺失前置或缺失物品定义，当前已锁定，请先修复任务定义后再验收。"
+      );
+    }
+
     if (!targetQuest.unlocked) {
       throw new AdvisorError(
         "CONFLICT",
@@ -1308,6 +1350,10 @@ export class AdvisorService {
       };
     }
 
+    const currentCriteriaFingerprint = computeQuestCriteriaFingerprint(targetQuest, targetTask);
+    const currentEvidenceFingerprint = computeEvidenceFingerprint(evidenceSummary);
+    const currentDefinitionHash = targetQuest.definitionHash;
+
     this.pruneExpiredPrivateQuestConfirmations();
     if (!playerConfirmed || !providedToken) {
       const token = randomUUID();
@@ -1316,6 +1362,9 @@ export class AdvisorService {
         sessionId: current.sessionId,
         questId: targetQuest.id,
         taskId: targetTask.id,
+        ...(currentDefinitionHash ? { definitionHash: currentDefinitionHash } : {}),
+        criteriaFingerprint: currentCriteriaFingerprint,
+        evidenceFingerprint: currentEvidenceFingerprint,
         expiresAtMs: Date.now() + PRIVATE_QUEST_CONFIRMATION_TTL_MS,
       });
       return {
@@ -1359,6 +1408,23 @@ export class AdvisorService {
         "confirmationToken does not match the requested questId/taskId."
       );
     }
+    if (
+      pending.criteriaFingerprint !== currentCriteriaFingerprint ||
+      (pending.definitionHash !== undefined && pending.definitionHash !== currentDefinitionHash)
+    ) {
+      this.pendingPrivateQuestConfirmations.delete(providedToken);
+      throw new AdvisorError(
+        "CONFLICT",
+        "任务定义或验收条件已变更，旧确认令牌已失效，请重新核实证据并请求玩家确认。"
+      );
+    }
+    if (pending.evidenceFingerprint !== currentEvidenceFingerprint) {
+      this.pendingPrivateQuestConfirmations.delete(providedToken);
+      throw new AdvisorError(
+        "CONFLICT",
+        "提交的证据与确认时向玩家展示的证据不一致，旧确认令牌已失效，请重新核实并请求玩家确认。"
+      );
+    }
     this.pendingPrivateQuestConfirmations.delete(providedToken);
 
     const execRes = await this.dataSource.privateQuestAction({
@@ -1368,6 +1434,7 @@ export class AdvisorService {
       questId: targetQuest.id,
       taskId: targetTask.id,
       confirmed: true,
+      ...(currentDefinitionHash ? { expectedDefinitionHash: currentDefinitionHash } : {}),
     });
     await this.verifyActiveEnvelope(execRes, "after completing private checkmark task");
 
@@ -3302,11 +3369,22 @@ function validatePrivateQuestUpserts(raw: unknown): PrivateQuestUpsertSpec[] {
       throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].tasks must be a non-empty array.`);
     }
     const tasks: PrivateQuestTaskSpec[] = [];
+    const seenTaskIds = new Set<string>();
     let hasCheckmark = false;
     for (let t = 0; t < item.tasks.length; t += 1) {
       const rawTask = item.tasks[t];
       if (!isPlainObject(rawTask)) {
         throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].tasks[${t}] must be a plain object.`);
+      }
+      const explicitTaskId = typeof rawTask.id === "string" && rawTask.id.trim() ? rawTask.id.trim() : undefined;
+      if (explicitTaskId) {
+        if (seenTaskIds.has(explicitTaskId)) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `quests[${i}].tasks contains duplicate task id "${explicitTaskId}".`
+          );
+        }
+        seenTaskIds.add(explicitTaskId);
       }
       if (rawTask.type !== "item" && rawTask.type !== "checkmark") {
         throw new AdvisorError(

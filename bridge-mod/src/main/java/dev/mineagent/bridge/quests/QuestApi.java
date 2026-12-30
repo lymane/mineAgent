@@ -20,5 +20,7 @@ public interface QuestApi {
 
     void onServerTick(MinecraftServer server);
 
+    default void onBeforeLevelSave(MinecraftServer server) {}
+
     void onServerStopping(MinecraftServer server);
 }

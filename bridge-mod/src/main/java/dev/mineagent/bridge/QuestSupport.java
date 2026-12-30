@@ -54,6 +54,16 @@ public final class QuestSupport {
         }
     }
 
+    public static void onBeforeLevelSave(MinecraftServer server) {
+        if (API != null && server != null) {
+            try {
+                API.onBeforeLevelSave(server);
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] quest onBeforeLevelSave failed: {}", t.toString());
+            }
+        }
+    }
+
     public static void onServerStopping(MinecraftServer server) {
         if (API != null && server != null) {
             try {

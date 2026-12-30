@@ -792,6 +792,7 @@ export function parseBridgeQuestsJson(rawText: string): QuestProgress | null {
             ...(typeof t.itemId === "string" ? { itemId: t.itemId } : {}),
             ...(typeof t.count === "number" ? { count: t.count } : {}),
             ...(typeof t.consumeItems === "boolean" ? { consumeItems: t.consumeItems } : {}),
+            ...(typeof t.missingItem === "boolean" ? { missingItem: t.missingItem } : {}),
           }))
       : undefined;
 
@@ -806,11 +807,21 @@ export function parseBridgeQuestsJson(rawText: string): QuestProgress | null {
       ...(typeof n.chapterId === "string" ? { chapterId: n.chapterId } : {}),
       ...(typeof n.isPrivate === "boolean" ? { isPrivate: n.isPrivate } : {}),
       ...(typeof n.key === "string" ? { key: n.key } : {}),
+      ...(typeof n.definitionHash === "string" ? { definitionHash: n.definitionHash } : {}),
       completed: Boolean(n.completed),
       ...(typeof n.started === "boolean" ? { started: n.started } : {}),
       unlocked: Boolean(n.unlocked),
       dependencyMode: n.dependencyMode === "any" ? "any" : "all",
       dependencies: Array.isArray(n.dependencies) ? n.dependencies.map((d) => String(d)) : [],
+      ...(Array.isArray(n.missingDependencies)
+        ? { missingDependencies: n.missingDependencies.map((d) => String(d)) }
+        : {}),
+      ...(Array.isArray(n.warnings)
+        ? { warnings: n.warnings.filter((w): w is string => typeof w === "string") }
+        : {}),
+      ...(typeof n.blockedByMissingRefs === "boolean"
+        ? { blockedByMissingRefs: n.blockedByMissingRefs }
+        : {}),
       ...(tasks ? { tasks } : {}),
     });
   }
@@ -823,6 +834,9 @@ export function parseBridgeQuestsJson(rawText: string): QuestProgress | null {
       : {}),
     ...(obj.privateChapterTitle !== undefined
       ? { privateChapterTitle: typeof obj.privateChapterTitle === "string" ? obj.privateChapterTitle : null }
+      : {}),
+    ...(obj.privateChapterError !== undefined
+      ? { privateChapterError: typeof obj.privateChapterError === "string" ? obj.privateChapterError : null }
       : {}),
     nodes,
   };
@@ -1205,6 +1219,32 @@ export class AimMcpDataSource implements GameDataSource {
     try {
       return await this.callAllowedUpstreamTool(endpoint, toolName, args);
     } catch (err) {
+      if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+        const msg = err.message;
+        const lower = msg.toLowerCase();
+        if (
+          msg.includes("CONFLICT:") ||
+          lower.includes("definition changed since confirmation") ||
+          lower.includes("corrupted or unreadable") ||
+          lower.includes("dependencies are not yet complete") ||
+          lower.includes("missing dependencies or missing item")
+        ) {
+          throw new AdvisorError("CONFLICT", msg);
+        }
+        if (
+          msg.includes("INVALID_ARGUMENT:") ||
+          lower.includes("duplicate task id") ||
+          lower.includes("cannot modify pack quest") ||
+          lower.includes("cannot remove pack quest") ||
+          lower.includes("do not match the same private quest") ||
+          lower.includes("refer to different private quests")
+        ) {
+          throw new AdvisorError("INVALID_ARGUMENT", msg);
+        }
+        if (msg.includes("NOT_FOUND:")) {
+          throw new AdvisorError("NOT_FOUND", msg);
+        }
+      }
       return this.mapClientOrCommandError(err);
     }
   }
@@ -2415,6 +2455,9 @@ export class AimMcpDataSource implements GameDataSource {
     if (input.questKey !== undefined) args.questKey = input.questKey;
     if (input.taskId !== undefined) args.taskId = input.taskId;
     if (input.confirmed !== undefined) args.confirmed = input.confirmed;
+    if (input.expectedDefinitionHash !== undefined) {
+      args.expectedDefinitionHash = input.expectedDefinitionHash;
+    }
 
     const rawText = await this.callPrivateQuestTool(live.endpoint, "mc_private_quests", args);
     let parsed: PrivateQuestBridgeResult;
