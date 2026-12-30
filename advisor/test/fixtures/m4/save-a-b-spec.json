@@ -4,7 +4,7 @@
     "minecraft": "1.21.1",
     "neoforge": "21.1.265",
     "modpack": "ATM10SKY",
-    "note": "Aligned with v0.3-v0.4开发计划.md Section 7 fixed fixture."
+    "note": "Aligned with the Section 7 fixed fixture in the MineAgent development plan (https://linear.app/lymane/document/mineagent-v03-v04-%E5%BC%80%E5%8F%91%E8%AE%A1%E5%88%92-10f47f85f15c#heading-7-%E9%AA%8C%E6%94%B6%E6%B8%85%E5%8D%95%E4%B8%8E%E4%BA%A4%E4%BB%98%E8%AE%B0%E5%BD%95-a80b4837)."
   },
   "saveA": {
     "displayName": "MineAgentFixture",
