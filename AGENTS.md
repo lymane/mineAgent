@@ -12,7 +12,7 @@ MCP 客户端调用 Advisor，Advisor 通过 Bridge 读取运行中的 Minecraft
 
 - `advisor/` 是 TypeScript 服务。工具参数从 `src/mcp-server.ts` 查起，业务逻辑看 `src/advisor-service.ts`，数据约定看 `src/contracts.ts`，回归用例在 `test/`。
 - `bridge-mod/` 是 NeoForge Mod。游戏侧工具从 `src/main/java/dev/mineagent/bridge/ToolRegistry.java` 查起。跨端改动同时核对 Advisor 请求、Bridge 返回值及错误处理。
-- `docs/` 存放验证清单和记录。按功能版本选取，例如 ME 样板输出器看 [v0.6 实机清单](docs/v0.6-verification.md)。
+- 验证清单和记录已迁移至 Linear MineAgent 项目。使用 Linear MCP 的 `list_documents` 搜索文档标题，再用 `get_document` 读取，例如 `v0.6-verification`。
 - `skills/` 存放助手操作指南。工具参数、使用顺序或确认流程变化时，核对 [MineAgent 技能](skills/mineagent/SKILL.md) 及相关示例。
 
 ## 验证与边界
