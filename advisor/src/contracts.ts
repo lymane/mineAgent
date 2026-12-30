@@ -17,6 +17,7 @@ export type Capability =
   | "storage.crafting_jobs"
   | "storage.pattern_outputter"
   | "quests.progress"
+  | "quests.private"
   | "world.inspect_block"
   | "world.inspect_area"
   | "world.observe_diff"
@@ -620,20 +621,43 @@ export interface HighlightResult {
   note?: string | null;
 }
 
+export interface QuestTaskInfo {
+  /** Java long task ID kept strictly as a string. */
+  id: string;
+  type: "item" | "checkmark" | "other";
+  rawType?: string;
+  title?: string;
+  progress: number;
+  maxProgress: number;
+  completed: boolean;
+  itemId?: string;
+  count?: number;
+  consumeItems?: boolean;
+}
+
 export interface QuestNode {
   /** Java long IDs MUST be kept as strings to preserve precision in JS. */
   id: string;
   title: string;
+  subtitle?: string;
+  description?: string[];
   chapter: string;
+  chapterId?: string;
+  isPrivate?: boolean;
+  key?: string;
   completed: boolean;
+  started?: boolean;
   unlocked: boolean;
   dependencyMode: "all" | "any";
   dependencies: string[];
+  tasks?: QuestTaskInfo[];
 }
 
 export interface QuestProgress {
   teamId: string;
   teamName: string;
+  privateChapterId?: string | null;
+  privateChapterTitle?: string | null;
   nodes: QuestNode[];
 }
 
@@ -642,17 +666,133 @@ export interface QuestPlanInput {
   targetQuestId?: string;
   chapter?: string;
   frontierOnly?: boolean;
+  privateOnly?: boolean;
 }
 
 export interface QuestPlanFilters {
   targetQuestId?: string;
   chapter?: string;
   frontierOnly?: boolean;
+  privateOnly?: boolean;
 }
 
 export interface QuestPlanResult extends QuestProgress {
   totalNodeCount: number;
   appliedFilters: QuestPlanFilters;
+}
+
+export interface PrivateQuestTaskSpec {
+  id?: string;
+  type: "item" | "checkmark";
+  title?: string;
+  itemId?: string;
+  count?: number;
+  consumeItems?: boolean;
+}
+
+export interface PrivateQuestUpsertSpec {
+  id?: string;
+  key?: string;
+  title: string;
+  subtitle?: string;
+  description?: string[];
+  iconItemId?: string;
+  x?: number;
+  y?: number;
+  dependencyMode?: "all" | "any";
+  dependencies?: string[];
+  tasks: PrivateQuestTaskSpec[];
+}
+
+export type PrivateQuestManageAction = "get" | "upsert" | "remove" | "complete_checkmark";
+
+export interface PrivateQuestBridgeInput {
+  action: PrivateQuestManageAction;
+  sessionId?: string;
+  locale?: string;
+  chapterTitle?: string;
+  quests?: PrivateQuestUpsertSpec[];
+  questId?: string;
+  questKey?: string;
+  taskId?: string;
+  confirmed?: boolean;
+}
+
+export interface PrivateQuestUpsertItemResult {
+  id: string;
+  key: string;
+  title: string;
+  status: "created" | "updated" | "unchanged";
+}
+
+export interface PrivateQuestBridgeResult {
+  action: PrivateQuestManageAction;
+  teamId: string;
+  teamName: string;
+  chapterId: string | null;
+  chapterTitle: string | null;
+  quests: QuestNode[];
+  results?: PrivateQuestUpsertItemResult[];
+  removedQuestId?: string;
+  removedQuestKey?: string;
+  removedTitle?: string;
+  applied?: boolean;
+  alreadyCompleted?: boolean;
+  questId?: string;
+  taskId?: string;
+  taskCompleted?: boolean;
+  questCompleted?: boolean;
+  progress?: number;
+  completedAt?: string | null;
+}
+
+export interface PrivateQuestManageInput {
+  action: PrivateQuestManageAction;
+  sessionId?: string;
+  locale?: string;
+  chapterTitle?: string;
+  quests?: PrivateQuestUpsertSpec[];
+  questId?: string;
+  questKey?: string;
+  taskId?: string;
+  /** Evidence verified via live tools before requesting checkmark completion. */
+  evidenceSummary?: string[];
+  /** Remaining criteria that could NOT be verified automatically. Non-empty blocks checkmark completion. */
+  unverifiedChecks?: string[];
+  /** Must be explicitly true (with valid confirmationToken) to complete a checkmark task. */
+  playerConfirmed?: boolean;
+  confirmationToken?: string;
+}
+
+export interface PrivateQuestManageResult {
+  action: PrivateQuestManageAction;
+  teamId: string;
+  teamName: string;
+  chapterId: string | null;
+  chapterTitle: string | null;
+  quests: QuestNode[];
+  results?: PrivateQuestUpsertItemResult[];
+  removedQuestId?: string;
+  removedQuestKey?: string;
+  removedTitle?: string;
+  status?: "ok" | "completed" | "already_completed" | "insufficient_evidence" | "confirmation_required";
+  applied?: boolean;
+  requiresConfirmation?: boolean;
+  confirmationToken?: string;
+  verifiedByReadback?: boolean;
+  targetQuest?: QuestNode;
+  targetTaskId?: string;
+  evidenceSummary?: string[];
+  unverifiedChecks?: string[];
+  readback?: {
+    questId: string;
+    taskId: string;
+    taskCompleted: boolean;
+    questCompleted: boolean;
+    progress: number;
+    completedAt: string | null;
+  };
+  note?: string;
 }
 
 export interface JeiBookmarkInput {
@@ -1544,6 +1684,7 @@ export interface GameDataSource {
     options?: InventoryReadOptions
   ): Promise<DataEnvelope<InventorySnapshot>>;
   getQuestProgress(sessionId?: string): Promise<DataEnvelope<QuestProgress>>;
+  privateQuestAction?(input: PrivateQuestBridgeInput): Promise<DataEnvelope<PrivateQuestBridgeResult>>;
   pushJeiBookmark?(input: JeiBookmarkInput): Promise<DataEnvelope<JeiBookmarkResult>>;
   highlightBlocks?(input: HighlightInput): Promise<DataEnvelope<HighlightResult>>;
   mapOverlay?(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>>;
@@ -1607,9 +1748,15 @@ export const PATTERN_OUTPUTTER_TOOL_NAMES = ["pattern_outputter"] as const;
 
 export type PatternOutputterToolName = (typeof PATTERN_OUTPUTTER_TOOL_NAMES)[number];
 
+/** Optional singleplayer-only private FTB Quests management tool names. */
+export const PRIVATE_QUEST_TOOL_NAMES = ["quest_private_manage"] as const;
+
+export type PrivateQuestToolName = (typeof PRIVATE_QUEST_TOOL_NAMES)[number];
+
 export type ExposedToolName =
   | ReadOnlyToolName
   | LocalArchiveToolName
   | ClientUiToolName
   | CommandToolName
-  | PatternOutputterToolName;
+  | PatternOutputterToolName
+  | PrivateQuestToolName;

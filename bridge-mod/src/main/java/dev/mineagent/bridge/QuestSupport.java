@@ -2,6 +2,7 @@
 package dev.mineagent.bridge;
 
 import dev.mineagent.bridge.quests.QuestApi;
+import net.minecraft.server.MinecraftServer;
 
 /** Reflective entry point for optional FTB Quests integration. */
 public final class QuestSupport {
@@ -31,5 +32,35 @@ public final class QuestSupport {
 
     public static boolean installed() {
         return API != null;
+    }
+
+    public static void onServerStarted(MinecraftServer server) {
+        if (API != null && server != null) {
+            try {
+                API.onServerStarted(server);
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] quest onServerStarted failed: {}", t.toString());
+            }
+        }
+    }
+
+    public static void onServerTick(MinecraftServer server) {
+        if (API != null && server != null) {
+            try {
+                API.onServerTick(server);
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] quest onServerTick failed: {}", t.toString());
+            }
+        }
+    }
+
+    public static void onServerStopping(MinecraftServer server) {
+        if (API != null && server != null) {
+            try {
+                API.onServerStopping(server);
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] quest onServerStopping failed: {}", t.toString());
+            }
+        }
     }
 }

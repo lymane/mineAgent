@@ -5,6 +5,7 @@ import dev.mineagent.bridge.client.ClientApi;
 import dev.mineagent.bridge.pattern.PatternOutputter;
 import dev.mineagent.bridge.client.PatternOutputterScreen;
 import dev.mineagent.bridge.util.Dist2;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
@@ -12,6 +13,7 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.OnDatapackSyncEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 /** NeoForge entry point for the lightweight MineAgent read-only bridge mod. */
 @Mod(MineAgentBridge.MOD_ID)
@@ -37,6 +39,14 @@ public final class MineAgentMod {
             MineAgentBridge.LOG.info("[mineagent] world loaded: {}", event.getServer().overworld().dimension().location());
             MineAgentBridge.reloadConfig();
         });
+        bus.addListener(EventPriority.LOWEST, (ServerStartedEvent event) ->
+                QuestSupport.onServerStarted(event.getServer()));
+
+        bus.addListener((ServerTickEvent.Post event) ->
+                QuestSupport.onServerTick(event.getServer()));
+
+        bus.addListener(EventPriority.HIGHEST, (ServerStoppingEvent event) ->
+                QuestSupport.onServerStopping(event.getServer()));
 
         bus.addListener((ServerStoppingEvent event) -> {
             NearbyScanner.clearContinuations();

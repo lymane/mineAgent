@@ -30,7 +30,12 @@ import type {
   OmittedScopeReason,
   PackProfile,
   PlayerContext,
+  PrivateQuestBridgeInput,
+  PrivateQuestBridgeResult,
+  PrivateQuestUpsertItemResult,
+  QuestNode,
   QuestProgress,
+  QuestTaskInfo,
   RecipeQueryInput,
   RecipeQueryResult,
   RecipeRecord,
@@ -139,6 +144,36 @@ const LOCALIZED_NAMES: Record<string, string[]> = {
   "minecraft:hopper": ["漏斗", "hopper"],
 };
 
+interface MockPrivateTaskState {
+  id: string;
+  type: "item" | "checkmark";
+  title?: string;
+  itemId?: string;
+  count: number;
+  consumeItems: boolean;
+  progress: number;
+  completed: boolean;
+}
+
+interface MockPrivateQuestState {
+  id: string;
+  key: string;
+  title: string;
+  subtitle: string;
+  description: string[];
+  dependencyMode: "all" | "any";
+  dependencies: string[];
+  tasks: MockPrivateTaskState[];
+  completed: boolean;
+  completedAt: string | null;
+}
+
+interface MockPrivateChapterState {
+  chapterId: string;
+  chapterTitle: string;
+  quests: MockPrivateQuestState[];
+}
+
 interface ScenarioState {
   sessionId: string;
   dataRevision: number;
@@ -220,6 +255,7 @@ function buildScenario(
     "storage.patterns",
     "storage.crafting_jobs",
     "quests.progress",
+    "quests.private",
     "ui.highlight",
     "ui.map_overlay",
     "ui.map_import",
@@ -250,6 +286,7 @@ function buildScenario(
         "storage.snapshot",
         "storage.regions",
         "quests.progress",
+        "quests.private",
       ],
       recipes: BASE_RECIPES,
       inventory: {
@@ -424,6 +461,9 @@ export class MockDataSource implements GameDataSource {
   private mockFrontiers: ImportedFrontierEntry[] = structuredClone(DEFAULT_MOCK_FRONTIERS);
   private regionScanFaults?: MockRegionScanFaults;
   private networkStorageBusProxyMode = false;
+  /** Per-save isolated MineAgent private chapter store (keyed by worldId). */
+  private privateChaptersByWorld = new Map<string, MockPrivateChapterState>();
+  private mockIdCounter = 0n;
   private scanCursors = new Map<
     string,
     {
@@ -1835,7 +1875,319 @@ export class MockDataSource implements GameDataSource {
     if (!this.state.quests) {
       throw new AdvisorError("NOT_FOUND", "No quest progress data available.");
     }
-    return this.wrap(structuredClone(this.state.quests));
+    const worldId = computeWorkspaceId(this.state.world);
+    const packNodes = structuredClone(this.state.quests.nodes);
+    const privateChapter = this.privateChaptersByWorld.get(worldId);
+    const privateNodes = privateChapter ? this.materializeMockPrivateNodes(privateChapter, packNodes) : [];
+    return this.wrap({
+      teamId: this.state.quests.teamId,
+      teamName: this.state.quests.teamName,
+      privateChapterId: privateChapter?.chapterId ?? null,
+      privateChapterTitle: privateChapter?.chapterTitle ?? null,
+      nodes: [...packNodes, ...privateNodes],
+    });
+  }
+
+  /** Test hook simulating offline/manual completion inside FTB Quests (item auto-detect or player checkmark). */
+  completeMockQuestManually(questId: string, worldId?: string): boolean {
+    const targetWorld = worldId ?? computeWorkspaceId(this.state.world);
+    const chapter = this.privateChaptersByWorld.get(targetWorld);
+    if (chapter) {
+      const q = chapter.quests.find((entry) => entry.id === questId);
+      if (q) {
+        const now = new Date().toISOString();
+        for (const t of q.tasks) {
+          t.progress = t.count;
+          t.completed = true;
+        }
+        q.completed = true;
+        q.completedAt = now;
+        return true;
+      }
+    }
+    if (this.state.quests) {
+      const pq = this.state.quests.nodes.find((n) => n.id === questId);
+      if (pq) {
+        pq.completed = true;
+        pq.unlocked = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private nextMockQuestId(): string {
+    this.mockIdCounter += 1n;
+    return (8_100_000_000_000_000_000n + this.mockIdCounter).toString();
+  }
+
+  private materializeMockPrivateNodes(chapter: MockPrivateChapterState, packNodes: QuestNode[]): QuestNode[] {
+    const completedSet = new Set<string>(packNodes.filter((n) => n.completed).map((n) => n.id));
+    for (const q of chapter.quests) {
+      if (q.completed || q.tasks.every((t) => t.completed)) {
+        q.completed = true;
+        completedSet.add(q.id);
+      }
+    }
+    // Iterate until fixed point in case of chained completed private quests.
+    return chapter.quests.map((q) => {
+      const unlocked =
+        q.completed ||
+        q.dependencies.length === 0 ||
+        (q.dependencyMode === "any"
+          ? q.dependencies.some((d) => completedSet.has(d))
+          : q.dependencies.every((d) => completedSet.has(d)));
+      const tasks: QuestTaskInfo[] = q.tasks.map((t) => ({
+        id: t.id,
+        type: t.type,
+        ...(t.title ? { title: t.title } : {}),
+        progress: t.progress,
+        maxProgress: t.count,
+        completed: t.completed,
+        ...(t.itemId ? { itemId: t.itemId } : {}),
+        count: t.count,
+        consumeItems: t.consumeItems,
+      }));
+      return {
+        id: q.id,
+        title: q.title,
+        subtitle: q.subtitle,
+        description: [...q.description],
+        chapter: chapter.chapterTitle,
+        chapterId: chapter.chapterId,
+        isPrivate: true,
+        key: q.key,
+        completed: q.completed,
+        unlocked,
+        dependencyMode: q.dependencyMode,
+        dependencies: [...q.dependencies],
+        tasks,
+      };
+    });
+  }
+
+  async privateQuestAction(
+    input: PrivateQuestBridgeInput
+  ): Promise<DataEnvelope<PrivateQuestBridgeResult>> {
+    this.assertSession(input.sessionId);
+    this.assertCapability("quests.progress");
+    this.assertCapability("quests.private");
+    if (!this.state.quests) {
+      throw new AdvisorError("NOT_FOUND", "No quest progress data available.");
+    }
+
+    const worldId = computeWorkspaceId(this.state.world);
+    const packNodes = this.state.quests.nodes;
+    const snapshot = (
+      action: PrivateQuestBridgeInput["action"],
+      extra?: Partial<PrivateQuestBridgeResult>
+    ): DataEnvelope<PrivateQuestBridgeResult> => {
+      const ch = this.privateChaptersByWorld.get(worldId) ?? null;
+      return this.wrap({
+        action,
+        teamId: this.state.quests!.teamId,
+        teamName: this.state.quests!.teamName,
+        chapterId: ch?.chapterId ?? null,
+        chapterTitle: ch?.chapterTitle ?? null,
+        quests: ch ? this.materializeMockPrivateNodes(ch, packNodes) : [],
+        ...extra,
+      });
+    };
+
+    if (input.action === "get") {
+      return snapshot("get");
+    }
+
+    if (input.action === "upsert") {
+      let ch = this.privateChaptersByWorld.get(worldId);
+      if (!ch) {
+        ch = {
+          chapterId: this.nextMockQuestId(),
+          chapterTitle: input.chapterTitle?.trim() || "MineAgent 私人任务",
+          quests: [],
+        };
+        this.privateChaptersByWorld.set(worldId, ch);
+      } else if (input.chapterTitle?.trim()) {
+        ch.chapterTitle = input.chapterTitle.trim();
+      }
+
+      const keyToId = new Map<string, string>(ch.quests.map((q) => [q.key, q.id]));
+      const results: PrivateQuestUpsertItemResult[] = [];
+      const rawDepsByQuestId = new Map<string, string[]>();
+      const prevSigByQuestId = new Map<string, string>();
+      const isNewByQuestId = new Map<string, boolean>();
+
+      const sigOf = (q: MockPrivateQuestState) =>
+        JSON.stringify({
+          title: q.title,
+          subtitle: q.subtitle ?? "",
+          description: q.description ?? [],
+          dependencyMode: q.dependencyMode ?? "all",
+          dependencies: q.dependencies,
+          tasks: q.tasks.map((t) => ({
+            type: t.type,
+            title: t.title ?? "",
+            itemId: t.itemId ?? null,
+            count: t.count,
+            consumeItems: t.consumeItems,
+          })),
+        });
+
+      const touchedQuests: MockPrivateQuestState[] = [];
+      for (const spec of input.quests ?? []) {
+        const normTitle = spec.title.trim().toLowerCase().replace(/\s+/g, " ");
+        let existing =
+          (spec.id ? ch.quests.find((q) => q.id === spec.id) : undefined) ??
+          (spec.key ? ch.quests.find((q) => q.key === spec.key) : undefined) ??
+          ch.quests.find((q) => q.title.trim().toLowerCase().replace(/\s+/g, " ") === normTitle);
+
+        if (!existing && spec.id && packNodes.some((n) => n.id === spec.id)) {
+          throw new AdvisorError("INVALID_ARGUMENT", `Cannot modify pack quest ${spec.id}.`);
+        }
+
+        const isNew = !existing;
+        const prevTasks = existing ? existing.tasks : [];
+        const newTasks: MockPrivateTaskState[] = spec.tasks.map((ts, idx) => {
+          const matched =
+            (ts.id ? prevTasks.find((pt) => pt.id === ts.id && pt.type === ts.type) : undefined) ??
+            (prevTasks[idx]?.type === ts.type ? prevTasks[idx] : undefined);
+          return {
+            id: matched?.id ?? this.nextMockQuestId(),
+            type: ts.type,
+            ...(ts.title ? { title: ts.title } : {}),
+            ...(ts.type === "item" && ts.itemId ? { itemId: ts.itemId } : {}),
+            count: ts.type === "item" ? Math.max(1, ts.count ?? 1) : 1,
+            consumeItems: ts.consumeItems === true,
+            progress: matched?.progress ?? 0,
+            completed: matched?.completed ?? false,
+          };
+        });
+
+        if (isNew) {
+          const id = this.nextMockQuestId();
+          const key = spec.key?.trim() || `q_${id}`;
+          existing = {
+            id,
+            key,
+            title: spec.title.trim(),
+            subtitle: spec.subtitle ?? "",
+            description: [...(spec.description ?? [])],
+            dependencyMode: spec.dependencyMode ?? "all",
+            dependencies: [],
+            tasks: newTasks,
+            completed: false,
+            completedAt: null,
+          };
+          ch.quests.push(existing);
+          prevSigByQuestId.set(existing.id, "");
+          isNewByQuestId.set(existing.id, true);
+        } else {
+          prevSigByQuestId.set(existing!.id, sigOf(existing!));
+          isNewByQuestId.set(existing!.id, false);
+          existing!.title = spec.title.trim();
+          existing!.subtitle = spec.subtitle ?? "";
+          existing!.description = [...(spec.description ?? [])];
+          existing!.dependencyMode = spec.dependencyMode ?? "all";
+          if (spec.key?.trim()) existing!.key = spec.key.trim();
+          existing!.tasks = newTasks;
+        }
+        keyToId.set(existing!.key, existing!.id);
+        rawDepsByQuestId.set(existing!.id, [...(spec.dependencies ?? [])]);
+        touchedQuests.push(existing!);
+      }
+
+      const packIds = new Set(packNodes.map((n) => n.id));
+      const privateIds = new Set(ch.quests.map((q) => q.id));
+      for (const q of touchedQuests) {
+        const rawDeps = rawDepsByQuestId.get(q.id) ?? [];
+        const resolved: string[] = [];
+        for (const dep of rawDeps) {
+          const targetId = keyToId.get(dep) ?? dep;
+          if (targetId === q.id) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Quest "${q.title}" cannot depend on itself.`);
+          }
+          if (!packIds.has(targetId) && !privateIds.has(targetId)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Dependency quest id not found: ${dep}`);
+          }
+          if (!resolved.includes(targetId)) resolved.push(targetId);
+        }
+        q.dependencies = resolved;
+        const isNew = isNewByQuestId.get(q.id) === true;
+        const status = isNew ? "created" : prevSigByQuestId.get(q.id) === sigOf(q) ? "unchanged" : "updated";
+        results.push({ id: q.id, key: q.key, title: q.title, status });
+      }
+
+      return snapshot("upsert", { results });
+    }
+
+    if (input.action === "remove") {
+      const ch = this.privateChaptersByWorld.get(worldId);
+      if (!ch) throw new AdvisorError("NOT_FOUND", "No MineAgent private quests exist in this save.");
+      const idx = ch.quests.findIndex(
+        (q) => (input.questId && q.id === input.questId) || (input.questKey && q.key === input.questKey)
+      );
+      if (idx < 0) {
+        if (input.questId && packNodes.some((n) => n.id === input.questId)) {
+          throw new AdvisorError("INVALID_ARGUMENT", `Cannot remove pack quest ${input.questId}.`);
+        }
+        throw new AdvisorError("NOT_FOUND", "Private quest not found.");
+      }
+      const [removed] = ch.quests.splice(idx, 1);
+      for (const q of ch.quests) {
+        q.dependencies = q.dependencies.filter((d) => d !== removed!.id);
+      }
+      return snapshot("remove", {
+        removedQuestId: removed!.id,
+        removedQuestKey: removed!.key,
+        removedTitle: removed!.title,
+      });
+    }
+
+    // complete_checkmark
+    if (!input.confirmed) {
+      throw new AdvisorError("INVALID_ARGUMENT", "confirmed=true is required for complete_checkmark.");
+    }
+    const ch = this.privateChaptersByWorld.get(worldId);
+    if (!ch) throw new AdvisorError("NOT_FOUND", "No MineAgent private chapter exists in this save.");
+    const quest = ch.quests.find((q) => q.id === input.questId);
+    if (!quest) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Quest "${input.questId}" is not in the current save's MineAgent private chapter.`
+      );
+    }
+    const task = input.taskId
+      ? quest.tasks.find((t) => t.id === input.taskId)
+      : quest.tasks.find((t) => t.type === "checkmark");
+    if (!task) {
+      throw new AdvisorError("NOT_FOUND", "Target checkmark task not found.");
+    }
+    if (task.type !== "checkmark") {
+      throw new AdvisorError("INVALID_ARGUMENT", "Only checkmark tasks support assisted completion.");
+    }
+    const materialized = this.materializeMockPrivateNodes(ch, packNodes).find((n) => n.id === quest.id)!;
+    if (!materialized.unlocked) {
+      throw new AdvisorError("CONFLICT", "Quest dependencies are not yet complete.");
+    }
+    const alreadyCompleted = task.completed;
+    if (!alreadyCompleted) {
+      task.progress = task.count;
+      task.completed = true;
+      if (quest.tasks.every((t) => t.completed)) {
+        quest.completed = true;
+        quest.completedAt = new Date().toISOString();
+      }
+    }
+    return snapshot("complete_checkmark", {
+      applied: !alreadyCompleted,
+      alreadyCompleted,
+      questId: quest.id,
+      taskId: task.id,
+      taskCompleted: task.completed,
+      questCompleted: quest.completed,
+      progress: task.progress,
+      completedAt: quest.completedAt,
+    });
   }
 
   async mapOverlay(input: MapOverlayDataSourceInput): Promise<DataEnvelope<MapOverlayResult>> {

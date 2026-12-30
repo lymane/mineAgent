@@ -5,6 +5,7 @@ import {
   COMMAND_TOOL_NAMES,
   LOCAL_ARCHIVE_TOOL_NAMES,
   PATTERN_OUTPUTTER_TOOL_NAMES,
+  PRIVATE_QUEST_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
   type BlockInspectInput,
   type BlockInspectResult,
@@ -37,6 +38,11 @@ import {
   type PatternOutputterResult,
   type PatternGapPlan,
   type PlayerContext,
+  type PrivateQuestManageAction,
+  type PrivateQuestManageInput,
+  type PrivateQuestManageResult,
+  type PrivateQuestTaskSpec,
+  type PrivateQuestUpsertSpec,
   type QuestNode,
   type QuestPlanFilters,
   type QuestPlanInput,
@@ -119,8 +125,10 @@ const TOOL_ALLOW_LIST = new Set<string>([...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHI
 const UI_TOOL_ALLOW_LIST = new Set<string>(CLIENT_UI_TOOL_NAMES);
 const COMMAND_TOOL_ALLOW_LIST = new Set<string>(COMMAND_TOOL_NAMES);
 const PATTERN_OUTPUTTER_TOOL_ALLOW_LIST = new Set<string>(PATTERN_OUTPUTTER_TOOL_NAMES);
+const PRIVATE_QUEST_TOOL_ALLOW_LIST = new Set<string>(PRIVATE_QUEST_TOOL_NAMES);
 
 const COMMAND_CONFIRMATION_TTL_MS = 120_000;
+const PRIVATE_QUEST_CONFIRMATION_TTL_MS = 120_000;
 const COMMAND_MAX_LENGTH = 1024;
 const UNCONDITIONAL_BLOCKED_COMMANDS = new Set([
   "publish",
@@ -140,6 +148,14 @@ interface PendingCommandConfirmation {
   worldId: string;
   sessionId: string;
   normalizedCommand: string;
+  expiresAtMs: number;
+}
+
+interface PendingPrivateQuestConfirmation {
+  worldId: string;
+  sessionId: string;
+  questId: string;
+  taskId: string;
   expiresAtMs: number;
 }
 
@@ -286,6 +302,7 @@ export interface AdvisorServiceOptions {
   enableClientUiTools?: boolean;
   enableCommandTools?: boolean;
   enablePatternOutputterTools?: boolean;
+  enablePrivateQuestTools?: boolean;
   regionStore?: RegionStore;
   networkAliasStore?: NetworkAliasStore;
   workspaceDir?: string;
@@ -495,7 +512,9 @@ export class AdvisorService {
   private readonly enableClientUiTools: boolean;
   private readonly enableCommandTools: boolean;
   private readonly enablePatternOutputterTools: boolean;
+  private readonly enablePrivateQuestTools: boolean;
   private readonly pendingCommandConfirmations = new Map<string, PendingCommandConfirmation>();
+  private readonly pendingPrivateQuestConfirmations = new Map<string, PendingPrivateQuestConfirmation>();
 
   constructor(
     dataSource: GameDataSource,
@@ -513,6 +532,7 @@ export class AdvisorService {
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
     this.enableCommandTools = options?.enableCommandTools ?? false;
     this.enablePatternOutputterTools = options?.enablePatternOutputterTools ?? false;
+    this.enablePrivateQuestTools = options?.enablePrivateQuestTools ?? false;
   }
 
   getRegionStore(): RegionStore {
@@ -537,6 +557,9 @@ export class AdvisorService {
     if (this.enablePatternOutputterTools) {
       names.push(...PATTERN_OUTPUTTER_TOOL_NAMES);
     }
+    if (this.enablePrivateQuestTools) {
+      names.push(...PRIVATE_QUEST_TOOL_NAMES);
+    }
     return names;
   }
 
@@ -544,7 +567,8 @@ export class AdvisorService {
     if (TOOL_ALLOW_LIST.has(name)) return true;
     if (this.enableClientUiTools && UI_TOOL_ALLOW_LIST.has(name)) return true;
     if (this.enableCommandTools && COMMAND_TOOL_ALLOW_LIST.has(name)) return true;
-    return this.enablePatternOutputterTools && PATTERN_OUTPUTTER_TOOL_ALLOW_LIST.has(name);
+    if (this.enablePatternOutputterTools && PATTERN_OUTPUTTER_TOOL_ALLOW_LIST.has(name)) return true;
+    return this.enablePrivateQuestTools && PRIVATE_QUEST_TOOL_ALLOW_LIST.has(name);
   }
 
   assertToolAllowed(name: string): asserts name is ExposedToolName {
@@ -1002,6 +1026,9 @@ export class AdvisorService {
     if (normalized.frontierOnly !== undefined && typeof normalized.frontierOnly !== "boolean") {
       throw new AdvisorError("INVALID_ARGUMENT", "frontierOnly must be a boolean.");
     }
+    if (normalized.privateOnly !== undefined && typeof normalized.privateOnly !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "privateOnly must be a boolean.");
+    }
 
     const progress = await this.dataSource.getQuestProgress(normalized.sessionId);
     await this.verifyActiveEnvelope(progress, "before returning quest path");
@@ -1049,6 +1076,13 @@ export class AdvisorService {
       }
     }
 
+    if (normalized.privateOnly !== undefined) {
+      appliedFilters.privateOnly = normalized.privateOnly;
+      if (normalized.privateOnly === true) {
+        filtered = filtered.filter((node) => node.isPrivate === true);
+      }
+    }
+
     return {
       worldId: progress.worldId,
       sessionId: progress.sessionId,
@@ -1058,11 +1092,332 @@ export class AdvisorService {
       data: {
         teamId: progress.data.teamId,
         teamName: progress.data.teamName,
+        ...(progress.data.privateChapterId !== undefined
+          ? { privateChapterId: progress.data.privateChapterId }
+          : {}),
+        ...(progress.data.privateChapterTitle !== undefined
+          ? { privateChapterTitle: progress.data.privateChapterTitle }
+          : {}),
         nodes: filtered,
         totalNodeCount: allNodes.length,
         appliedFilters,
       },
     };
+  }
+
+  async questPrivateManage(
+    input: PrivateQuestManageInput
+  ): Promise<DataEnvelope<PrivateQuestManageResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "quest_private_manage input must be a plain object.");
+    }
+    const action = input.action as PrivateQuestManageAction;
+    if (
+      action !== "get" &&
+      action !== "upsert" &&
+      action !== "remove" &&
+      action !== "complete_checkmark"
+    ) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'action must be one of "get", "upsert", "remove", or "complete_checkmark".'
+      );
+    }
+
+    const profile = await this.dataSource.getProfile(input.sessionId);
+    if (!profile.data.world.isSingleplayer || profile.data.world.openToLan) {
+      throw new AdvisorError(
+        "NOT_SINGLEPLAYER",
+        "Private FTB Quests management is only available in a private singleplayer world."
+      );
+    }
+    if (
+      !profile.data.capabilities.includes("quests.progress") ||
+      !profile.data.capabilities.includes("quests.private") ||
+      !this.dataSource.privateQuestAction
+    ) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "FTB Quests private chapter capability (quests.private) is unavailable. Install FTB Quests and the latest MineAgent Bridge, or provide planning steps in chat instead."
+      );
+    }
+
+    if (action === "get") {
+      const res = await this.dataSource.privateQuestAction({
+        action: "get",
+        sessionId: profile.sessionId,
+        locale: input.locale,
+      });
+      await this.verifyActiveEnvelope(res, "before returning private quests");
+      return {
+        ...res,
+        data: { ...res.data, status: "ok", applied: false },
+      };
+    }
+
+    if (action === "upsert") {
+      const validatedQuests = validatePrivateQuestUpserts(input.quests);
+      const res = await this.dataSource.privateQuestAction({
+        action: "upsert",
+        sessionId: profile.sessionId,
+        locale: input.locale,
+        chapterTitle:
+          typeof input.chapterTitle === "string" && input.chapterTitle.trim().length > 0
+            ? input.chapterTitle.trim()
+            : undefined,
+        quests: validatedQuests,
+      });
+      await this.verifyActiveEnvelope(res, "after updating private quests");
+      return {
+        ...res,
+        data: {
+          ...res.data,
+          status: "ok",
+          applied: (res.data.results ?? []).some((r) => r.status !== "unchanged"),
+        },
+      };
+    }
+
+    if (action === "remove") {
+      const questId = typeof input.questId === "string" ? input.questId.trim() : "";
+      const questKey = typeof input.questKey === "string" ? input.questKey.trim() : "";
+      if (!questId && !questKey) {
+        throw new AdvisorError("INVALID_ARGUMENT", "questId or questKey is required for action=remove.");
+      }
+      const res = await this.dataSource.privateQuestAction({
+        action: "remove",
+        sessionId: profile.sessionId,
+        locale: input.locale,
+        ...(questId ? { questId } : {}),
+        ...(questKey ? { questKey } : {}),
+      });
+      await this.verifyActiveEnvelope(res, "after removing private quest");
+      return {
+        ...res,
+        data: { ...res.data, status: "ok", applied: true },
+      };
+    }
+
+    // action === "complete_checkmark": strict evidence + two-step single-use confirmation gate + readback verification.
+    const questId = typeof input.questId === "string" ? input.questId.trim() : "";
+    if (!questId) {
+      throw new AdvisorError("INVALID_ARGUMENT", "questId is required for action=complete_checkmark.");
+    }
+    const requestedTaskId =
+      typeof input.taskId === "string" && input.taskId.trim().length > 0
+        ? input.taskId.trim()
+        : undefined;
+    const evidenceSummary = normalizeStringList(input.evidenceSummary, "evidenceSummary");
+    const unverifiedChecks = normalizeStringList(input.unverifiedChecks, "unverifiedChecks");
+    const playerConfirmed = input.playerConfirmed === true;
+    const providedToken =
+      typeof input.confirmationToken === "string" && input.confirmationToken.trim().length > 0
+        ? input.confirmationToken.trim()
+        : undefined;
+
+    const current = await this.dataSource.privateQuestAction({
+      action: "get",
+      sessionId: profile.sessionId,
+      locale: input.locale,
+    });
+    await this.verifyActiveEnvelope(current, "before checking private quest checkmark target");
+
+    const targetQuest = current.data.quests.find((q) => q.id === questId && q.isPrivate !== false);
+    if (!targetQuest) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Quest "${questId}" is not in the current save's MineAgent private chapter. Only private chapter Checkmark tasks may be completed with agent assistance.`
+      );
+    }
+
+    const allTasks = targetQuest.tasks ?? [];
+    let targetTask = requestedTaskId ? allTasks.find((t) => t.id === requestedTaskId) : undefined;
+    if (requestedTaskId && !targetTask) {
+      throw new AdvisorError("NOT_FOUND", `Task "${requestedTaskId}" was not found on quest "${questId}".`);
+    }
+    if (!targetTask) {
+      const checkmarks = allTasks.filter((t) => t.type === "checkmark");
+      if (checkmarks.length === 0) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `Quest "${questId}" has no Checkmark task. Item or other automatic tasks must be completed natively by FTB Quests.`
+        );
+      }
+      if (checkmarks.length > 1) {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `Quest "${questId}" has multiple Checkmark tasks; specify taskId explicitly.`
+        );
+      }
+      targetTask = checkmarks[0]!;
+    }
+    if (targetTask.type !== "checkmark") {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `Task "${targetTask.id}" is type "${targetTask.type}"; only "checkmark" tasks support assisted completion.`
+      );
+    }
+
+    if (targetTask.completed) {
+      return {
+        ...current,
+        data: {
+          ...current.data,
+          status: "already_completed",
+          applied: false,
+          requiresConfirmation: false,
+          verifiedByReadback: true,
+          targetQuest,
+          targetTaskId: targetTask.id,
+          evidenceSummary,
+          unverifiedChecks,
+          readback: {
+            questId: targetQuest.id,
+            taskId: targetTask.id,
+            taskCompleted: true,
+            questCompleted: targetQuest.completed,
+            progress: targetTask.progress,
+            completedAt: null,
+          },
+          note: "该 Checkmark 任务在 FTB Quests 中已是完成状态，未做重复修改。",
+        },
+      };
+    }
+
+    if (!targetQuest.unlocked) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Quest "${questId}" prerequisites are not yet complete; cannot complete checkmark task.`
+      );
+    }
+
+    if (evidenceSummary.length === 0 || unverifiedChecks.length > 0) {
+      return {
+        ...current,
+        data: {
+          ...current.data,
+          status: "insufficient_evidence",
+          applied: false,
+          requiresConfirmation: false,
+          targetQuest,
+          targetTaskId: targetTask.id,
+          evidenceSummary,
+          unverifiedChecks,
+          note: "证据不足或仍有未核实的验收条件，未修改 FTB 任务进度。请继续取证，或由玩家在 FTB Quests 中自行勾选。",
+        },
+      };
+    }
+
+    this.pruneExpiredPrivateQuestConfirmations();
+    if (!playerConfirmed || !providedToken) {
+      const token = randomUUID();
+      this.pendingPrivateQuestConfirmations.set(token, {
+        worldId: current.worldId,
+        sessionId: current.sessionId,
+        questId: targetQuest.id,
+        taskId: targetTask.id,
+        expiresAtMs: Date.now() + PRIVATE_QUEST_CONFIRMATION_TTL_MS,
+      });
+      return {
+        ...current,
+        data: {
+          ...current.data,
+          status: "confirmation_required",
+          applied: false,
+          requiresConfirmation: true,
+          confirmationToken: token,
+          targetQuest,
+          targetTaskId: targetTask.id,
+          evidenceSummary,
+          unverifiedChecks: [],
+          note: `已核实全部验收条件。请向玩家展示证据并取得明确同意后，携带 playerConfirmed=true 与 confirmationToken 对任务 "${targetQuest.title}" (${targetQuest.id}) 执行代勾。`,
+        },
+      };
+    }
+
+    const pending = this.pendingPrivateQuestConfirmations.get(providedToken);
+    if (!pending) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "confirmationToken is invalid, expired, or already used. Re-request confirmation first."
+      );
+    }
+    if (pending.expiresAtMs <= Date.now()) {
+      this.pendingPrivateQuestConfirmations.delete(providedToken);
+      throw new AdvisorError("CONFLICT", "confirmationToken has expired. Re-request confirmation first.");
+    }
+    if (pending.worldId !== current.worldId || pending.sessionId !== current.sessionId) {
+      this.pendingPrivateQuestConfirmations.delete(providedToken);
+      throw new AdvisorError(
+        "SESSION_EXPIRED",
+        "confirmationToken belongs to a different world or session; confirmation invalidated."
+      );
+    }
+    if (pending.questId !== targetQuest.id || pending.taskId !== targetTask.id) {
+      throw new AdvisorError(
+        "CONFLICT",
+        "confirmationToken does not match the requested questId/taskId."
+      );
+    }
+    this.pendingPrivateQuestConfirmations.delete(providedToken);
+
+    const execRes = await this.dataSource.privateQuestAction({
+      action: "complete_checkmark",
+      sessionId: current.sessionId,
+      locale: input.locale,
+      questId: targetQuest.id,
+      taskId: targetTask.id,
+      confirmed: true,
+    });
+    await this.verifyActiveEnvelope(execRes, "after completing private checkmark task");
+
+    // Mandatory readback from FTB Quests progress view to verify only the intended task completed.
+    const readbackProgress = await this.dataSource.getQuestProgress(current.sessionId);
+    await this.verifyActiveEnvelope(readbackProgress, "while reading back quest progress");
+    const readbackQuest = readbackProgress.data.nodes.find((q) => q.id === targetQuest.id);
+    const readbackTask = readbackQuest?.tasks?.find((t) => t.id === targetTask.id);
+    const taskCompleted = readbackTask?.completed ?? execRes.data.taskCompleted ?? false;
+    const questCompleted = readbackQuest?.completed ?? execRes.data.questCompleted ?? false;
+
+    return {
+      ...execRes,
+      data: {
+        ...execRes.data,
+        status: "completed",
+        applied: execRes.data.applied ?? taskCompleted,
+        requiresConfirmation: false,
+        verifiedByReadback: taskCompleted,
+        targetQuest: readbackQuest ?? targetQuest,
+        targetTaskId: targetTask.id,
+        evidenceSummary,
+        unverifiedChecks: [],
+        readback: {
+          questId: targetQuest.id,
+          taskId: targetTask.id,
+          taskCompleted,
+          questCompleted,
+          progress: readbackTask?.progress ?? execRes.data.progress ?? (taskCompleted ? 1 : 0),
+          completedAt: execRes.data.completedAt ?? null,
+        },
+        note: taskCompleted
+          ? "已在玩家确认后完成指定 Checkmark 任务并回读 FTB Quests 确认状态。"
+          : "已提交代勾请求，但回读尚未确认完成状态，请在游戏内打开 FTB Quests 核对。",
+      },
+    };
+  }
+
+  private pruneExpiredPrivateQuestConfirmations(): void {
+    const now = Date.now();
+    for (const [token, entry] of this.pendingPrivateQuestConfirmations.entries()) {
+      if (entry.expiresAtMs <= now) {
+        this.pendingPrivateQuestConfirmations.delete(token);
+      }
+    }
+    while (this.pendingPrivateQuestConfirmations.size > 64) {
+      const oldest = this.pendingPrivateQuestConfirmations.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingPrivateQuestConfirmations.delete(oldest);
+    }
   }
 
   private async loadExpansionRecipes(
@@ -2903,4 +3258,117 @@ export class AdvisorService {
       } : {}),
     } };
   }
+}
+
+function normalizeStringList(raw: unknown, fieldName: string): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new AdvisorError("INVALID_ARGUMENT", `${fieldName} must be an array of strings.`);
+  }
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const val = raw[i];
+    if (typeof val !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", `${fieldName}[${i}] must be a string.`);
+    }
+    const trimmed = val.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out;
+}
+
+function validatePrivateQuestUpserts(raw: unknown): PrivateQuestUpsertSpec[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new AdvisorError("INVALID_ARGUMENT", "quests must be a non-empty array for action=upsert.");
+  }
+  const out: PrivateQuestUpsertSpec[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isPlainObject(item)) {
+      throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}] must be a plain object.`);
+    }
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    if (!title) {
+      throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].title must be a non-empty string.`);
+    }
+    const depMode = item.dependencyMode === undefined ? "all" : item.dependencyMode;
+    if (depMode !== "all" && depMode !== "any") {
+      throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].dependencyMode must be "all" or "any".`);
+    }
+    const description = normalizeStringList(item.description, `quests[${i}].description`);
+    const dependencies = normalizeStringList(item.dependencies, `quests[${i}].dependencies`);
+
+    if (!Array.isArray(item.tasks) || item.tasks.length === 0) {
+      throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].tasks must be a non-empty array.`);
+    }
+    const tasks: PrivateQuestTaskSpec[] = [];
+    let hasCheckmark = false;
+    for (let t = 0; t < item.tasks.length; t += 1) {
+      const rawTask = item.tasks[t];
+      if (!isPlainObject(rawTask)) {
+        throw new AdvisorError("INVALID_ARGUMENT", `quests[${i}].tasks[${t}] must be a plain object.`);
+      }
+      if (rawTask.type !== "item" && rawTask.type !== "checkmark") {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          `quests[${i}].tasks[${t}].type must be "item" or "checkmark".`
+        );
+      }
+      if (rawTask.type === "checkmark") {
+        hasCheckmark = true;
+        tasks.push({
+          ...(typeof rawTask.id === "string" && rawTask.id.trim() ? { id: rawTask.id.trim() } : {}),
+          type: "checkmark",
+          ...(typeof rawTask.title === "string" && rawTask.title.trim() ? { title: rawTask.title.trim() } : {}),
+        });
+      } else {
+        const itemId = typeof rawTask.itemId === "string" ? rawTask.itemId.trim() : "";
+        if (!itemId) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `quests[${i}].tasks[${t}].itemId is required for item tasks.`
+          );
+        }
+        const count = rawTask.count === undefined ? 1 : rawTask.count;
+        if (typeof count !== "number" || !Number.isInteger(count) || count < 1) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `quests[${i}].tasks[${t}].count must be a positive integer.`
+          );
+        }
+        tasks.push({
+          ...(typeof rawTask.id === "string" && rawTask.id.trim() ? { id: rawTask.id.trim() } : {}),
+          type: "item",
+          itemId,
+          count,
+          consumeItems: rawTask.consumeItems === true,
+          ...(typeof rawTask.title === "string" && rawTask.title.trim() ? { title: rawTask.title.trim() } : {}),
+        });
+      }
+    }
+
+    if (hasCheckmark && description.length === 0) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        `quests[${i}] contains a checkmark task and must include non-empty observable acceptance criteria in description.`
+      );
+    }
+
+    out.push({
+      ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+      ...(typeof item.key === "string" && item.key.trim() ? { key: item.key.trim() } : {}),
+      title,
+      ...(typeof item.subtitle === "string" ? { subtitle: item.subtitle } : {}),
+      description,
+      ...(typeof item.iconItemId === "string" && item.iconItemId.trim()
+        ? { iconItemId: item.iconItemId.trim() }
+        : {}),
+      ...(typeof item.x === "number" && Number.isFinite(item.x) ? { x: item.x } : {}),
+      ...(typeof item.y === "number" && Number.isFinite(item.y) ? { y: item.y } : {}),
+      dependencyMode: depMode,
+      dependencies,
+      tasks,
+    });
+  }
+  return out;
 }
