@@ -78,6 +78,167 @@ export interface PackProfile {
     recipes: RecipeCoverage;
     notes?: string[];
   };
+  activeSession?: PlayLogLiveSessionInfo;
+  playLog?: PlayLogProfileSummary;
+}
+
+export type PlayLogTimingPolicy = "exclude_singleplayer_pause";
+export type PlayLogSessionStatus = "active" | "pending_summary" | "saved" | "skipped";
+export type PlayLogExitKind = "normal_exit" | "abnormal_exit";
+
+export interface PlayLogLiveSessionInfo {
+  startedAt: string;
+  timingPolicy: PlayLogTimingPolicy;
+  wallDurationSeconds: number;
+  activePlaySeconds: number;
+  pausedSeconds: number;
+  paused?: boolean;
+}
+
+export interface PlayLogProfileSummary {
+  pendingSummaryCount: number;
+  pendingSessionIds: string[];
+  latestSavedSessionId?: string;
+  latestSavedAt?: string;
+}
+
+export interface PlayLogQuestItem {
+  id: string;
+  title: string;
+  chapter: string;
+}
+
+export interface PlayLogQuestProgress {
+  available: boolean;
+  teamId?: string;
+  teamName?: string;
+  newlyCompleted: PlayLogQuestItem[];
+  reopened?: PlayLogQuestItem[];
+  totalCompletedCount?: number;
+  totalQuestCount?: number;
+  note?: string;
+}
+
+export interface PlayLogResolvedIssue {
+  topic?: string;
+  cause: string;
+  resolution: string;
+}
+
+export interface PlayLogDraftNotes {
+  completedItems: string[];
+  issuesResolved: PlayLogResolvedIssue[];
+  openIssues: string[];
+  nextSteps: string[];
+  updatedAt?: string;
+}
+
+export interface PlayLogSessionRecord {
+  sessionId: string;
+  worldId: string;
+  status: PlayLogSessionStatus;
+  exitKind?: PlayLogExitKind;
+  endTimeUncertain: boolean;
+  startedAt: string;
+  lastHeartbeatAt?: string;
+  endedAt: string | null;
+  timingPolicy: PlayLogTimingPolicy;
+  wallDurationSeconds: number | null;
+  activePlaySeconds: number | null;
+  pausedSeconds: number | null;
+  serverTicksElapsed?: number;
+  dataRevision?: number;
+  questProgress?: PlayLogQuestProgress;
+  draftNotes?: PlayLogDraftNotes;
+  summary?: string;
+  completedItems: string[];
+  issuesResolved: PlayLogResolvedIssue[];
+  openIssues: string[];
+  nextSteps: string[];
+  skipReason?: string;
+  savedAt?: string;
+  worldArchiveMarkdownLine?: string;
+}
+
+export interface BridgeSessionEventFile {
+  schemaVersion: 1;
+  sessionId: string;
+  worldId?: string;
+  instancePath?: string;
+  saveFolder?: string;
+  savePath?: string;
+  displayName?: string;
+  saveFingerprint?: string;
+  mcVersion?: string;
+  bridgeVersion?: string;
+  openedToLan?: boolean;
+  status: "active" | "ended_normal";
+  startedAt: string;
+  lastHeartbeatAt?: string;
+  endedAt?: string | null;
+  timingPolicy?: PlayLogTimingPolicy;
+  wallDurationSeconds?: number | null;
+  activePlaySeconds?: number | null;
+  pausedSeconds?: number | null;
+  serverTicksElapsed?: number;
+  dataRevision?: number;
+  questProgress?: PlayLogQuestProgress;
+}
+
+export interface WorldPlayLogArchive {
+  schemaVersion: 1;
+  worldId: string;
+  instancePath: string;
+  savePath: string;
+  displayName: string;
+  saveFingerprint?: string;
+  revision: number;
+  updatedAt: string;
+  sessions: PlayLogSessionRecord[];
+}
+
+export interface PlayLogListInput {
+  sessionId?: string;
+  status?: "all" | PlayLogSessionStatus;
+  query?: string;
+  limit?: number;
+  order?: "newest_first" | "oldest_first";
+}
+
+export interface PlayLogListResult {
+  worldId: string;
+  revision: number;
+  timingPolicy: PlayLogTimingPolicy;
+  activeSession: PlayLogSessionRecord | null;
+  pendingSummaries: PlayLogSessionRecord[];
+  entries: PlayLogSessionRecord[];
+  totalSavedCount: number;
+  skippedCount: number;
+}
+
+export interface PlayLogEditInput {
+  sessionId?: string;
+  action: "note" | "save_summary" | "skip";
+  targetSessionId?: string;
+  mode?: "append" | "replace";
+  expectedRevision?: number;
+  summary?: string;
+  completedItems?: string[];
+  issuesResolved?: PlayLogResolvedIssue[];
+  openIssues?: string[];
+  nextSteps?: string[];
+  questProgress?: PlayLogQuestProgress;
+  overwriteExisting?: boolean;
+  reason?: string;
+}
+
+export interface PlayLogEditResult {
+  worldId: string;
+  revision: number;
+  action: "note" | "save_summary" | "skip";
+  duplicate: boolean;
+  session: PlayLogSessionRecord;
+  worldArchiveMarkdownLine?: string;
 }
 
 export interface ItemStack {
@@ -1579,12 +1740,13 @@ export const READ_ONLY_TOOL_NAMES = [
   "quest_plan_path",
   "region_list",
   "region_inspect",
+  "playlog_list",
 ] as const;
 
 export type ReadOnlyToolName = (typeof READ_ONLY_TOOL_NAMES)[number];
 
 /** Local Advisor workspace archive write tools (never mutate Minecraft world/save state). */
-export const LOCAL_ARCHIVE_TOOL_NAMES = ["region_edit"] as const;
+export const LOCAL_ARCHIVE_TOOL_NAMES = ["region_edit", "playlog_edit"] as const;
 
 export type LocalArchiveToolName = (typeof LOCAL_ARCHIVE_TOOL_NAMES)[number];
 

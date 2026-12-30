@@ -1714,7 +1714,7 @@ describe("#34 Singleplayer two-tier world_run_command", () => {
         tools.map((t) => t.name),
         [...READ_ONLY_TOOL_NAMES, ...LOCAL_ARCHIVE_TOOL_NAMES]
       );
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 15);
 
       for (const toolName of ["world_run_command", "run_command"]) {
         const res = await client.callTool({ name: toolName, arguments: { command: "/seed" } });

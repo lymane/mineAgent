@@ -181,6 +181,7 @@ interface AimStatusPayload {
   }>;
   client?: {
     worldLoaded?: boolean;
+    paused?: boolean;
     screen?: string;
     lookingAt?: {
       blockId: string;
@@ -190,6 +191,14 @@ interface AimStatusPayload {
       face?: string;
       dimension?: string;
     } | null;
+  };
+  session?: {
+    startedAt?: string;
+    timingPolicy?: string;
+    wallDurationSeconds?: number;
+    activePlaySeconds?: number;
+    pausedSeconds?: number;
+    paused?: boolean;
   };
   bridge?: {
     id?: string;
@@ -1453,6 +1462,24 @@ export class AimMcpDataSource implements GameDataSource {
       );
     }
 
+    const rawSession = live.status.session;
+    const activeSession =
+      rawSession &&
+      typeof rawSession.startedAt === "string" &&
+      rawSession.startedAt.trim().length > 0 &&
+      typeof rawSession.wallDurationSeconds === "number" &&
+      typeof rawSession.activePlaySeconds === "number" &&
+      typeof rawSession.pausedSeconds === "number"
+        ? {
+            startedAt: rawSession.startedAt,
+            timingPolicy: "exclude_singleplayer_pause" as const,
+            wallDurationSeconds: Math.max(0, Math.round(rawSession.wallDurationSeconds)),
+            activePlaySeconds: Math.max(0, Math.round(rawSession.activePlaySeconds)),
+            pausedSeconds: Math.max(0, Math.round(rawSession.pausedSeconds)),
+            ...(typeof rawSession.paused === "boolean" ? { paused: rawSession.paused } : {}),
+          }
+        : undefined;
+
     return {
       worldId: live.worldId,
       sessionId: live.sessionId,
@@ -1471,6 +1498,7 @@ export class AimMcpDataSource implements GameDataSource {
           recipes: "partial_modded",
           notes,
         },
+        ...(activeSession ? { activeSession } : {}),
       },
     };
   }
@@ -1589,7 +1617,10 @@ export class AimMcpDataSource implements GameDataSource {
         },
         mainHand,
         lookingAt,
-        gamePaused: live.status.client?.screen === "PauseScreen",
+        gamePaused:
+          typeof live.status.client?.paused === "boolean"
+            ? live.status.client.paused
+            : live.status.client?.screen === "PauseScreen",
         equipment,
       },
     };

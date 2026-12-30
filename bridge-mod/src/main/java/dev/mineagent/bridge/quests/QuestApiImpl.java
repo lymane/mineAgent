@@ -7,7 +7,10 @@ import dev.ftb.mods.ftbquests.quest.QuestObjectBase;
 import dev.ftb.mods.ftbquests.quest.ServerQuestFile;
 import dev.ftb.mods.ftbquests.quest.TeamData;
 import dev.ftb.mods.ftbquests.quest.task.Task;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import dev.mineagent.bridge.GameBridge;
+import dev.mineagent.bridge.Json;
 import dev.mineagent.bridge.MineAgentBridge;
 import dev.mineagent.bridge.util.Dist2;
 import net.minecraft.network.chat.Component;
@@ -125,6 +128,42 @@ public final class QuestApiImpl implements QuestApi {
             sb.append("rewards (").append(quest.getRewards().size()).append(")\n");
         }
         return sb.toString();
+    }
+
+    @Override
+    public JsonObject completedSnapshot(String playerName, String locale) {
+        try {
+            ServerQuestFile file = ServerQuestFile.INSTANCE;
+            if (file == null) return null;
+            ServerPlayer player = GameBridge.player(playerName);
+            TeamData data = file.getOrCreateTeamData(player);
+            Map<String, String> lang = loadLangTitles(locale);
+
+            JsonArray completed = Json.arr();
+            int[] totalCount = new int[]{0};
+            file.forAllQuests(quest -> {
+                totalCount[0]++;
+                if (data.getCompletedTime(quest.getId()).isPresent()) {
+                    JsonObject entry = Json.obj();
+                    entry.addProperty("id", String.valueOf(quest.getId()));
+                    entry.addProperty("title", title(quest, lang));
+                    Chapter chapter = quest.getQuestChapter();
+                    entry.addProperty("chapter", chapter == null ? "General" : title(chapter, lang));
+                    completed.add(entry);
+                }
+            });
+
+            JsonObject out = Json.obj();
+            out.addProperty("available", true);
+            out.addProperty("teamId", String.valueOf(data.getTeamId()));
+            out.addProperty("teamName", data.getName());
+            out.addProperty("totalQuestCount", totalCount[0]);
+            out.add("completed", completed);
+            return out;
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.debug("[mineagent] failed to capture completed quest snapshot: {}", t.toString());
+            return null;
+        }
     }
 
     private static final Pattern LANG_ENTRY_PATTERN = Pattern.compile(
