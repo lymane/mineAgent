@@ -93,6 +93,7 @@ export interface PlayLogLiveSessionInfo {
   activePlaySeconds: number;
   pausedSeconds: number;
   paused?: boolean;
+  sessionsDir?: string;
 }
 
 export interface PlayLogProfileSummary {
@@ -199,6 +200,7 @@ export interface WorldPlayLogArchive {
 
 export interface PlayLogListInput {
   sessionId?: string;
+  worldId?: string;
   status?: "all" | PlayLogSessionStatus;
   query?: string;
   limit?: number;
@@ -214,10 +216,12 @@ export interface PlayLogListResult {
   entries: PlayLogSessionRecord[];
   totalSavedCount: number;
   skippedCount: number;
+  offlineMode?: boolean;
 }
 
 export interface PlayLogEditInput {
   sessionId?: string;
+  worldId?: string;
   action: "note" | "save_summary" | "skip";
   targetSessionId?: string;
   mode?: "append" | "replace";
@@ -239,6 +243,7 @@ export interface PlayLogEditResult {
   duplicate: boolean;
   session: PlayLogSessionRecord;
   worldArchiveMarkdownLine?: string;
+  offlineMode?: boolean;
 }
 
 export interface ItemStack {

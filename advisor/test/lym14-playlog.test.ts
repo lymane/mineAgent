@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -546,5 +546,389 @@ describe("LYM-14 auto playlog", () => {
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
+  });
+
+  it("Codex #1: skip without targetSessionId ONLY clears current active session across 0, 1, and 2 pending summaries", async () => {
+    const workspaceDir = makeTempDir("mineagent-lym14-c1-ws-");
+    const sessionsDir = makeTempDir("mineagent-lym14-c1-ev-");
+    const source = new MockDataSource("default");
+    const service = new AdvisorService(source, undefined, { workspaceDir, sessionEventsDir: sessionsDir });
+
+    // Create 2 historical pending_summary sessions: H1 and H2.
+    const p1 = await service.packGetProfile();
+    const h1 = p1.sessionId;
+    writeSessionEvent(sessionsDir, {
+      schemaVersion: 1,
+      sessionId: h1,
+      instancePath: p1.data.world.instancePath,
+      savePath: p1.data.world.savePath,
+      status: "ended_normal",
+      startedAt: "2026-12-30T08:00:00.000Z",
+      endedAt: "2026-12-30T08:10:00.000Z",
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 600,
+      activePlaySeconds: 600,
+      pausedSeconds: 0,
+    });
+
+    // Active session with 1 pending summary (H1)
+    source.restartWorld();
+    const p2 = await service.packGetProfile();
+    const h2 = p2.sessionId;
+    assert.equal(p2.data.playLog?.pendingSummaryCount, 1);
+
+    await service.playLogEdit({
+      sessionId: h2,
+      action: "note",
+      completedItems: ["本局别记标记-1"],
+    });
+    const skipCurrent1 = await service.playLogEdit({
+      sessionId: h2,
+      action: "skip",
+      reason: "user_do_not_record",
+    });
+    assert.equal(skipCurrent1.data.session.sessionId, h2);
+    assert.equal(skipCurrent1.data.session.status, "skipped");
+    assert.equal(skipCurrent1.data.session.draftNotes, undefined);
+
+    const listAfterSkip1 = await service.playLogList({ sessionId: h2 });
+    assert.deepEqual(listAfterSkip1.data.pendingSummaries.map((p) => p.sessionId), [h1]);
+
+    // Now end H2 (becomes skipped, stays skipped) and create a second pending summary H3.
+    source.restartWorld();
+    const p3 = await service.packGetProfile();
+    const h3 = p3.sessionId;
+    writeSessionEvent(sessionsDir, {
+      schemaVersion: 1,
+      sessionId: h3,
+      instancePath: p3.data.world.instancePath,
+      savePath: p3.data.world.savePath,
+      status: "ended_normal",
+      startedAt: "2026-12-30T09:00:00.000Z",
+      endedAt: "2026-12-30T09:10:00.000Z",
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 600,
+      activePlaySeconds: 600,
+      pausedSeconds: 0,
+    });
+
+    // Active session S4 with 2 pending summaries (H1 and H3)
+    source.restartWorld();
+    const p4 = await service.packGetProfile();
+    const s4 = p4.sessionId;
+    assert.equal(p4.data.playLog?.pendingSummaryCount, 2);
+
+    await service.playLogEdit({
+      sessionId: s4,
+      action: "note",
+      completedItems: ["本局别记标记-2"],
+    });
+    const skipCurrent2 = await service.playLogEdit({
+      sessionId: s4,
+      action: "skip",
+      reason: "user_do_not_record",
+    });
+    assert.equal(skipCurrent2.data.session.sessionId, s4);
+    assert.equal(skipCurrent2.data.session.status, "skipped");
+    const listAfterSkip2 = await service.playLogList({ sessionId: s4 });
+    assert.equal(listAfterSkip2.data.pendingSummaries.length, 2);
+    assert.ok(listAfterSkip2.data.pendingSummaries.some((p) => p.sessionId === h1));
+    assert.ok(listAfterSkip2.data.pendingSummaries.some((p) => p.sessionId === h3));
+
+    const rawPlaylog = readFileSync(service.getPlayLogStore().getArchivePath(p4.data.world), "utf8");
+    assert.equal(rawPlaylog.includes("本局别记标记-1"), false);
+    assert.equal(rawPlaylog.includes("本局别记标记-2"), false);
+
+    // Explicitly passing targetSessionId skips only that historical pending summary.
+    const skipExplicit = await service.playLogEdit({
+      sessionId: s4,
+      action: "skip",
+      targetSessionId: h1,
+      reason: "user_skip_old",
+    });
+    assert.equal(skipExplicit.data.session.sessionId, h1);
+    const listAfterExplicit = await service.playLogList({ sessionId: s4 });
+    assert.deepEqual(listAfterExplicit.data.pendingSummaries.map((p) => p.sessionId), [h3]);
+  });
+
+  it("Codex #2: background polling never prematurely finalizes a newly started active session", async () => {
+    const workspaceDir = makeTempDir("mineagent-lym14-c2-ws-");
+    const sessionsDir = makeTempDir("mineagent-lym14-c2-ev-");
+    const source = new MockDataSource("default");
+    const service = new AdvisorService(source, undefined, { workspaceDir, sessionEventsDir: sessionsDir });
+
+    const p1 = await service.packGetProfile();
+    const s1 = p1.sessionId;
+    writeSessionEvent(sessionsDir, {
+      schemaVersion: 1,
+      sessionId: s1,
+      instancePath: p1.data.world.instancePath,
+      savePath: p1.data.world.savePath,
+      status: "ended_normal",
+      startedAt: "2026-12-30T10:00:00.000Z",
+      endedAt: "2026-12-30T10:10:00.000Z",
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 600,
+      activePlaySeconds: 600,
+      pausedSeconds: 0,
+    });
+
+    // S2 has already started and written its active event BEFORE Advisor refreshes pack_get_profile.
+    const s2 = source.restartWorld();
+    writeSessionEvent(sessionsDir, {
+      schemaVersion: 1,
+      sessionId: s2,
+      instancePath: p1.data.world.instancePath,
+      savePath: p1.data.world.savePath,
+      status: "active",
+      startedAt: "2026-12-30T10:11:00.000Z",
+      lastHeartbeatAt: "2026-12-30T10:11:05.000Z",
+      endedAt: null,
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 5,
+      activePlaySeconds: 5,
+      pausedSeconds: 0,
+    });
+
+    // Background poll fires repeatedly while Advisor still only knows cached world from S1.
+    const newlyPending = await service.pollSessionEventsForWorld(p1.data.world);
+    assert.deepEqual(newlyPending.map((p) => p.sessionId), [s1]);
+    await service.pollSessionEventsForWorld(p1.data.world);
+
+    // First live pack_get_profile for S2: S2 MUST still be active and NOT pending_summary.
+    const p2 = await service.packGetProfile();
+    assert.equal(p2.sessionId, s2);
+    assert.deepEqual(p2.data.playLog?.pendingSessionIds, [s1]);
+
+    const listS2 = await service.playLogList({ sessionId: s2 });
+    assert.equal(listS2.data.activeSession?.sessionId, s2);
+    assert.equal(listS2.data.activeSession?.status, "active");
+
+    await assert.rejects(
+      () => service.playLogEdit({ sessionId: s2, action: "save_summary", targetSessionId: s2, summary: "提前结束" }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "CONFLICT"
+    );
+  });
+
+  it("Codex #3: supports offline read, finalize, retry, and cross-world protection after exit when Bridge is offline", async () => {
+    const workspaceDir = makeTempDir("mineagent-lym14-c3-ws-");
+    const sessionsDir = makeTempDir("mineagent-lym14-c3-ev-");
+    let offline = false;
+    const baseSource = new MockDataSource("default");
+    const wrappedSource: typeof baseSource = Object.create(baseSource);
+    wrappedSource.getProfile = async (sessionId?: string) => {
+      if (offline) {
+        throw new AdvisorError("BRIDGE_OFFLINE", "Bridge offline after singleplayer exit.");
+      }
+      return baseSource.getProfile(sessionId);
+    };
+
+    let failWrite = false;
+    const store = new PlayLogStore({
+      baseDir: workspaceDir,
+      sessionEventsDir: sessionsDir,
+      writeFileAtomic: (filePath, content) => {
+        if (failWrite) throw new Error("EIO: disk full");
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, content, "utf8");
+      },
+    });
+    const service = new AdvisorService(wrappedSource, undefined, {
+      workspaceDir,
+      sessionEventsDir: sessionsDir,
+      playLogStore: store,
+    });
+
+    const p1 = await service.packGetProfile();
+    const s1 = p1.sessionId;
+    await service.playLogEdit({
+      sessionId: s1,
+      action: "note",
+      completedItems: ["离线总结测试项"],
+      nextSteps: ["下次上线检查产量"],
+    });
+
+    // Bridge exits cleanly and goes offline.
+    writeSessionEvent(sessionsDir, {
+      schemaVersion: 1,
+      sessionId: s1,
+      instancePath: p1.data.world.instancePath,
+      savePath: p1.data.world.savePath,
+      status: "ended_normal",
+      startedAt: "2026-12-30T11:00:00.000Z",
+      endedAt: "2026-12-30T11:15:00.000Z",
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 900,
+      activePlaySeconds: 840,
+      pausedSeconds: 60,
+    });
+    offline = true;
+
+    // Offline note is rejected.
+    await assert.rejects(
+      () => service.playLogEdit({ action: "note", completedItems: ["不允许离线写草稿"] }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "BRIDGE_OFFLINE"
+    );
+
+    // Offline skip without targetSessionId is rejected.
+    await assert.rejects(
+      () => service.playLogEdit({ worldId: p1.worldId, action: "skip", reason: "user_do_not_record" }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+
+    // Cross-world offline request fails cleanly.
+    await assert.rejects(
+      () => service.playLogEdit({ worldId: "ws_otherworld0", action: "save_summary", targetSessionId: s1, summary: "串档" }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "NOT_FOUND"
+    );
+
+    // Offline list sees pending summary & draft notes.
+    const offlineList = await service.playLogList({ worldId: p1.worldId, status: "pending_summary" });
+    assert.equal(offlineList.data.offlineMode, true);
+    assert.equal(offlineList.data.pendingSummaries.length, 1);
+    assert.deepEqual(offlineList.data.pendingSummaries[0]?.draftNotes?.completedItems, ["离线总结测试项"]);
+
+    // Offline write failure does not lose pending_summary; retry succeeds once.
+    failWrite = true;
+    await assert.rejects(
+      () => service.playLogEdit({ worldId: p1.worldId, action: "save_summary", targetSessionId: s1, summary: "离线总结" }),
+      /EIO/
+    );
+    failWrite = false;
+    const savedOffline = await service.playLogEdit({
+      worldId: p1.worldId,
+      action: "save_summary",
+      targetSessionId: s1,
+      summary: "退出后离线完成总结",
+    });
+    assert.equal(savedOffline.data.offlineMode, true);
+    assert.equal(savedOffline.data.duplicate, false);
+    assert.equal(savedOffline.data.session.status, "saved");
+
+    // Reconnect later to same world: pendingSummaryCount=0 and exactly 1 saved entry.
+    offline = false;
+    baseSource.restartWorld();
+    const p2 = await service.packGetProfile();
+    assert.equal(p2.data.playLog?.pendingSummaryCount, 0);
+    const savedList = await service.playLogList({ sessionId: p2.sessionId, status: "saved" });
+    assert.equal(savedList.data.entries.length, 1);
+    assert.equal(savedList.data.entries[0]?.sessionId, s1);
+  });
+
+  it("PR P2 #1/#2/#3: retires LAN sessions, sanitizes & strips questProgress, and aligns Bridge-advertised sessionsDir", async () => {
+    const workspaceDir = makeTempDir("mineagent-lym14-p2-ws-");
+    const overrideSessionsDir = makeTempDir("mineagent-lym14-p2-override-");
+    const source = new MockDataSource("default");
+    const store = new PlayLogStore({ baseDir: workspaceDir });
+    const service = new AdvisorService(source, undefined, {
+      workspaceDir,
+      playLogStore: store,
+    });
+
+    const p1 = await service.packGetProfile();
+    const s1 = p1.sessionId;
+    await service.playLogEdit({
+      sessionId: s1,
+      action: "note",
+      completedItems: ["开局域网前的私人记录"],
+    });
+
+    // P2 #1: Session transitions to openedToLan -> retired as skipped(opened_to_lan), never pending_summary.
+    writeSessionEvent(overrideSessionsDir, {
+      schemaVersion: 1,
+      sessionId: s1,
+      instancePath: p1.data.world.instancePath,
+      savePath: p1.data.world.savePath,
+      openedToLan: true,
+      status: "ended_normal",
+      startedAt: "2026-12-30T12:00:00.000Z",
+      endedAt: "2026-12-30T12:05:00.000Z",
+      timingPolicy: "exclude_singleplayer_pause",
+      wallDurationSeconds: 300,
+      activePlaySeconds: 300,
+      pausedSeconds: 0,
+    });
+
+    // P2 #3: Discover overrideSessionsDir via activeSession.sessionsDir without env var lock.
+    const s2 = source.restartWorld();
+    const origGetProfile = source.getProfile.bind(source);
+    source.getProfile = async (sessionId?: string) => {
+      const env = await origGetProfile(sessionId);
+      return {
+        ...env,
+        data: {
+          ...env.data,
+          activeSession: {
+            startedAt: "2026-12-30T12:06:00.000Z",
+            timingPolicy: "exclude_singleplayer_pause",
+            wallDurationSeconds: 10,
+            activePlaySeconds: 10,
+            pausedSeconds: 0,
+            sessionsDir: overrideSessionsDir,
+          },
+        },
+      };
+    };
+
+    const p2 = await service.packGetProfile();
+    assert.equal(p2.sessionId, s2);
+    assert.equal(p2.data.playLog?.pendingSummaryCount, 0);
+    const skippedList = await service.playLogList({ sessionId: s2, status: "skipped" });
+    const retired = skippedList.data.entries.find((e) => e.sessionId === s1);
+    assert.ok(retired);
+    assert.equal(retired.skipReason, "opened_to_lan");
+    assert.equal(retired.draftNotes, undefined);
+
+    // P2 #2: Sensitive text inside questProgress is rejected, and MC color codes are stripped.
+    await assert.rejects(
+      () =>
+        service.playLogEdit({
+          sessionId: s2,
+          action: "note",
+          questProgress: {
+            available: true,
+            teamName: "Bearer secret_token_123456",
+            newlyCompleted: [],
+          },
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () =>
+        service.playLogEdit({
+          sessionId: s2,
+          action: "note",
+          questProgress: {
+            available: true,
+            note: "See mineagent.json",
+            newlyCompleted: [{ id: "1", title: "Valid", chapter: "Welcome" }],
+          },
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+    await assert.rejects(
+      () =>
+        service.playLogEdit({
+          sessionId: s2,
+          action: "note",
+          questProgress: {
+            available: true,
+            newlyCompleted: [{ id: "1", title: "Authorization: Bearer supersecret99", chapter: "Welcome" }],
+          },
+        }),
+      (err: unknown) => err instanceof AdvisorError && err.code === "INVALID_ARGUMENT"
+    );
+
+    // Strip formatting codes on clean questProgress.
+    const cleanNote = await service.playLogEdit({
+      sessionId: s2,
+      action: "note",
+      questProgress: {
+        available: true,
+        newlyCompleted: [{ id: "3965600307384070990", title: "&4Invaders&r Bosses", chapter: "&fWelcome" }],
+      },
+    });
+    assert.equal(cleanNote.data.session.questProgress?.newlyCompleted[0]?.title, "Invaders Bosses");
+    assert.equal(cleanNote.data.session.questProgress?.newlyCompleted[0]?.chapter, "Welcome");
   });
 });

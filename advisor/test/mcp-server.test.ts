@@ -592,6 +592,7 @@ describe("createMcpServer (MCP integration)", () => {
         playlog_list: {
           properties: {
             sessionId: "string",
+            worldId: "string",
             status: "string",
             query: "string",
             limit: "number",
@@ -602,6 +603,7 @@ describe("createMcpServer (MCP integration)", () => {
           required: ["action"],
           properties: {
             sessionId: "string",
+            worldId: "string",
             action: "string",
             targetSessionId: "string",
             mode: "string",
@@ -726,6 +728,8 @@ describe("createMcpServer (MCP integration)", () => {
         ],
         playlog_list: [
           "CORRUPT_DATA",
+          "NOT_FOUND",
+          "CONFLICT",
           "INVALID_ARGUMENT",
           "NOT_SINGLEPLAYER",
           "SESSION_EXPIRED",

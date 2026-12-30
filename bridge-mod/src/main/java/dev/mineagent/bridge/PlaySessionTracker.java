@@ -118,7 +118,7 @@ public final class PlaySessionTracker {
 
     private PlaySessionTracker() {}
 
-    private static Path sessionsDir() {
+    public static Path sessionsDir() {
         String prop = System.getProperty("mineagent.sessionsDir");
         if (prop != null && !prop.isBlank()) {
             return Path.of(prop.trim());
@@ -302,6 +302,7 @@ public final class PlaySessionTracker {
         o.addProperty("activePlaySeconds", durations[1]);
         o.addProperty("pausedSeconds", durations[2]);
         o.addProperty("paused", state.pausedNow);
+        o.addProperty("sessionsDir", sessionsDir().toAbsolutePath().normalize().toString());
         return o;
     }
 

@@ -146,9 +146,9 @@ public final class QuestApiImpl implements QuestApi {
                 if (data.getCompletedTime(quest.getId()).isPresent()) {
                     JsonObject entry = Json.obj();
                     entry.addProperty("id", String.valueOf(quest.getId()));
-                    entry.addProperty("title", title(quest, lang));
+                    entry.addProperty("title", stripFormatting(title(quest, lang)));
                     Chapter chapter = quest.getQuestChapter();
-                    entry.addProperty("chapter", chapter == null ? "General" : title(chapter, lang));
+                    entry.addProperty("chapter", chapter == null ? "General" : stripFormatting(title(chapter, lang)));
                     completed.add(entry);
                 }
             });
@@ -164,6 +164,11 @@ public final class QuestApiImpl implements QuestApi {
             MineAgentBridge.LOG.debug("[mineagent] failed to capture completed quest snapshot: {}", t.toString());
             return null;
         }
+    }
+
+    private static String stripFormatting(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[&§][0-9a-fk-orA-FK-OR]", "").trim();
     }
 
     private static final Pattern LANG_ENTRY_PATTERN = Pattern.compile(

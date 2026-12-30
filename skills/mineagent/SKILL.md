@@ -45,7 +45,8 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | 明确建成、拆除、完成、取消、暂缓、改变计划或解决问题 | 更新对应条目并保留变更原因；同轮多项变更按宿主能力合并提交，保持每条事实可单独更正的粒度。 |
 | 「上次做了什么 / 为什么换了电线 / 下次继续做什么」 | 先调 `playlog_list` 按时间或关键词检索当前 `worldId` 的已保存游玩日志（并留意是否存在 `pending_summary` 待补总结会话及异常退出·结束时间不确定标记），再结合单一主记忆源的当前档案作答；带入任务进度变化时保留原始任务 ID 字符串。 |
 | 游玩中已确认完成事项、故障原因与解决办法、遗留问题或下一步（且未说「别记」）；或收到退出通知 / 重连发现 `pending_summary` | 游玩中调 `playlog_edit(action="note")` 记录精简草稿（严禁写入原始对话、临时背包快照或连接配置/令牌）；世界正常退出后（或下次重连同一存档自动检出待总结时）调 `playlog_edit(action="save_summary")` 总结保存（有 LYM-13/FTB 任务进度变化时自动带入，无任务也可记录），并按 `worldArchiveMarkdownLine` 幂等同步到单一主记忆源。重复 `save_summary` 会按 `(worldId, sessionId)` 去重并返回 `duplicate: true`。 |
-| 玩家明确说「别记」 | 严禁调用 `playlog_edit(action="note"/"save_summary")` 或写入主记忆源；若整次会话或已有草稿需作废，调 `playlog_edit(action="skip", reason="user_do_not_record")` 清除草稿且不落盘。 |
+| 玩家明确说「别记」 | 严禁调用 `playlog_edit(action="note"/"save_summary")` 或写入主记忆源；若本局需要作废已有草稿，调 `playlog_edit(action="skip", reason="user_do_not_record")`（在线省略 `targetSessionId` 仅清空并跳过**当前活跃会话**，完整保留历史 `pending_summary`）；若要跳过某条历史待总结，必须显式传入其 `targetSessionId`。 |
+| 正常退出世界后收到 `playlog_pending_summary` 通知且 Bridge 已离线 | 可直接携通知给出的已核实 `worldId` 与 `targetSessionId` 调用 `playlog_list` 读取草稿并调用 `playlog_edit(action="save_summary")` 立即落盘（`offlineMode: true`；离线模式下拒绝 `note` 和跨档写入）；若宿主无法主动唤起，则保留至下次重连同一存档自动补记。 |
 | 「接着上次」「帮我设计产线」 | 先读当前目标、已有设施与建设偏好，再按需查询历史记录、`playlog_list`、`quest_plan_path` 与当前生效 `recipe_lookup`。 |
 | 「为什么放弃核电」「上次为什么换线」 | 检索当前 `worldId` 的历史决定与原因，回答时标明已知时间与依据。 |
 | 假设、讨论中选项、尚未被采纳的建议、玩家说「别记」 | 留在当前对话讨论，**零主动记忆写入**。 |

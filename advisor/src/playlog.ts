@@ -12,7 +12,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { computeSaveFingerprint } from "./aim-mcp-data-source.js";
 import type {
   BridgeSessionEventFile,
@@ -50,6 +50,10 @@ export interface PlayLogStoreOptions {
 export function resolveDefaultSessionEventsDir(): string {
   const envDir = process.env.MINEAGENT_SESSION_EVENTS_DIR?.trim();
   return envDir && envDir.length > 0 ? envDir : join(homedir(), ".mineagent", "sessions");
+}
+
+function stripMcFormatting(text: string): string {
+  return text.replace(/[&§][0-9a-fk-or]/gi, "").trim();
 }
 
 function defaultAtomicWrite(filePath: string, content: string): void {
@@ -139,6 +143,7 @@ export function assertPlayLogContentSafe(input: {
   issuesResolved?: readonly PlayLogResolvedIssue[];
   openIssues?: readonly string[];
   nextSteps?: readonly string[];
+  questProgress?: unknown;
 }): void {
   if (input.summary !== undefined) {
     assertTextSafe(input.summary, "summary");
@@ -156,6 +161,22 @@ export function assertPlayLogContentSafe(input: {
   }
   for (const [idx, item] of (input.nextSteps ?? []).entries()) {
     assertTextSafe(item, `nextSteps[${idx}]`);
+  }
+  if (input.questProgress !== undefined && isPlainObject(input.questProgress)) {
+    const qp = input.questProgress;
+    if (typeof qp.teamId === "string") assertTextSafe(qp.teamId, "questProgress.teamId");
+    if (typeof qp.teamName === "string") assertTextSafe(qp.teamName, "questProgress.teamName");
+    if (typeof qp.note === "string") assertTextSafe(qp.note, "questProgress.note");
+    for (const key of ["newlyCompleted", "reopened"] as const) {
+      const arr = qp[key];
+      if (!Array.isArray(arr)) continue;
+      for (const [idx, item] of arr.entries()) {
+        if (!isPlainObject(item)) continue;
+        if (typeof item.id === "string") assertTextSafe(item.id, `questProgress.${key}[${idx}].id`);
+        if (typeof item.title === "string") assertTextSafe(item.title, `questProgress.${key}[${idx}].title`);
+        if (typeof item.chapter === "string") assertTextSafe(item.chapter, `questProgress.${key}[${idx}].chapter`);
+      }
+    }
   }
 }
 
@@ -200,11 +221,14 @@ function normalizeQuestItems(raw: unknown): PlayLogQuestItem[] {
     const id = typeof item.id === "string" ? item.id.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const cleanTitle =
+      typeof item.title === "string" ? stripMcFormatting(item.title) : "";
+    const cleanChapter =
+      typeof item.chapter === "string" ? stripMcFormatting(item.chapter) : "";
     out.push({
       id,
-      title: typeof item.title === "string" && item.title.trim() ? item.title.trim() : id,
-      chapter:
-        typeof item.chapter === "string" && item.chapter.trim() ? item.chapter.trim() : "General",
+      title: cleanTitle || id,
+      chapter: cleanChapter || "General",
     });
   }
   return out;
@@ -274,7 +298,7 @@ export function formatPlayLogWorldMarkdownLine(record: PlayLogSessionRecord): st
   }
   if (record.questProgress?.available && record.questProgress.newlyCompleted.length > 0) {
     const qText = record.questProgress.newlyCompleted
-      .map((q) => `${q.title}（${q.chapter}, id=${q.id}）`)
+      .map((q) => `${stripMcFormatting(q.title)}（${stripMcFormatting(q.chapter)}, id=${q.id}）`)
       .join("、");
     bodyParts.push(`任务进度：新增完成 ${qText}`);
   }
@@ -404,6 +428,17 @@ function resolveEventWorldId(event: BridgeSessionEventFile): string | null {
   return null;
 }
 
+function worldIdentityFromArchive(archive: WorldPlayLogArchive): WorldIdentity {
+  return {
+    instancePath: archive.instancePath,
+    savePath: archive.savePath,
+    displayName: archive.displayName || archive.worldId,
+    ...(archive.saveFingerprint ? { saveFingerprint: archive.saveFingerprint } : {}),
+    isSingleplayer: true,
+    openToLan: false,
+  };
+}
+
 function matchesSearch(record: PlayLogSessionRecord, needle: string): boolean {
   const haystack: string[] = [
     record.sessionId,
@@ -437,13 +472,16 @@ function compareNewestFirst(a: PlayLogSessionRecord, b: PlayLogSessionRecord): n
 export class PlayLogStore {
   private readonly baseDir: string;
   private readonly sessionEventsDir: string | null;
+  private readonly explicitSessionEventsDir: boolean;
   private readonly inMemory: boolean;
   private readonly writeFileAtomic: AtomicWriteFn;
   private readonly memoryArchives = new Map<string, WorldPlayLogArchive>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  private discoveredSessionsDirs = new Set<string>();
 
   constructor(options?: PlayLogStoreOptions) {
     this.baseDir = options?.baseDir?.trim() || resolveDefaultWorkspaceDir();
+    this.explicitSessionEventsDir = options?.sessionEventsDir !== undefined;
     this.sessionEventsDir =
       options?.sessionEventsDir === undefined
         ? resolveDefaultSessionEventsDir()
@@ -458,6 +496,41 @@ export class PlayLogStore {
 
   getArchivePath(world: WorldIdentity): string {
     return join(this.baseDir, computeWorkspaceId(world), "playlog.json");
+  }
+
+  private resolveCandidateEventDirs(overrideDir?: string | null): string[] {
+    const dirs: string[] = [];
+    const seen = new Set<string>();
+    const pushDir = (d: string | null | undefined) => {
+      if (!d || !d.trim()) return;
+      const norm = resolve(d.trim());
+      const key = process.platform === "win32" ? norm.toLowerCase() : norm;
+      if (seen.has(key)) return;
+      seen.add(key);
+      dirs.push(norm);
+    };
+
+    if (this.explicitSessionEventsDir) {
+      pushDir(this.sessionEventsDir);
+      // Allow explicit dynamic override only when it is not null and caller explicitly passed a non-null dir.
+      if (this.sessionEventsDir !== null && overrideDir) {
+        pushDir(overrideDir);
+      }
+    } else {
+      // Production mode (no env/option lock): merge Bridge-advertised sessionsDir with default dir.
+      pushDir(overrideDir);
+      for (const discovered of this.discoveredSessionsDirs) {
+        pushDir(discovered);
+      }
+      pushDir(this.sessionEventsDir);
+    }
+    return dirs;
+  }
+
+  registerDiscoveredSessionsDir(dir: string | undefined): void {
+    if (!dir || !dir.trim()) return;
+    if (this.explicitSessionEventsDir && this.sessionEventsDir === null) return;
+    this.discoveredSessionsDirs.add(resolve(dir.trim()));
   }
 
   private async withLock<T>(worldId: string, fn: () => Promise<T> | T): Promise<T> {
@@ -518,49 +591,126 @@ export class PlayLogStore {
     this.writeFileAtomic(filePath, JSON.stringify(archive, null, 2) + "\n");
   }
 
-  private readMatchingEventFiles(worldId: string): BridgeSessionEventFile[] {
-    if (!this.sessionEventsDir || !existsSync(this.sessionEventsDir)) {
-      return [];
-    }
-    let files: string[];
-    try {
-      files = readdirSync(this.sessionEventsDir);
-    } catch {
-      return [];
-    }
-    const events: BridgeSessionEventFile[] = [];
-    for (const file of files) {
-      if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
-      const fullPath = join(this.sessionEventsDir, file);
+  private readAllEventFiles(overrideDir?: string | null): BridgeSessionEventFile[] {
+    const dirs = this.resolveCandidateEventDirs(overrideDir);
+    const bySession = new Map<string, BridgeSessionEventFile>();
+    for (const dir of dirs) {
+      if (!existsSync(dir)) continue;
+      let files: string[];
       try {
-        const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as unknown;
-        if (!isPlainObject(parsed)) continue;
-        if (parsed.schemaVersion !== 1) continue;
-        if (typeof parsed.sessionId !== "string" || !parsed.sessionId.trim()) continue;
-        if (parsed.status !== "active" && parsed.status !== "ended_normal") continue;
-        if (typeof parsed.startedAt !== "string" || !parsed.startedAt.trim()) continue;
-        if (parsed.openedToLan === true) continue;
-        const event = parsed as unknown as BridgeSessionEventFile;
-        const eventWorldId = resolveEventWorldId(event);
-        if (eventWorldId !== worldId) continue;
-        events.push(event);
+        files = readdirSync(dir);
       } catch {
-        // Ignore unreadable or partially written event files without crashing.
+        continue;
+      }
+      for (const file of files) {
+        if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
+        const fullPath = join(dir, file);
+        try {
+          const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as unknown;
+          if (!isPlainObject(parsed)) continue;
+          if (parsed.schemaVersion !== 1) continue;
+          if (typeof parsed.sessionId !== "string" || !parsed.sessionId.trim()) continue;
+          if (parsed.status !== "active" && parsed.status !== "ended_normal") continue;
+          if (typeof parsed.startedAt !== "string" || !parsed.startedAt.trim()) continue;
+          const event = parsed as unknown as BridgeSessionEventFile;
+          const prev = bySession.get(event.sessionId);
+          // Prefer openedToLan or ended_normal over stale active if duplicates appear across dirs.
+          if (!prev) {
+            bySession.set(event.sessionId, event);
+          } else if (
+            (event.openedToLan === true && prev.openedToLan !== true) ||
+            (event.status === "ended_normal" && prev.status !== "ended_normal")
+          ) {
+            bySession.set(event.sessionId, event);
+          }
+        } catch {
+          // Ignore unreadable or partially written event files without crashing.
+        }
       }
     }
-    return events;
+    return [...bySession.values()];
+  }
+
+  private readMatchingEventFiles(worldId: string, overrideDir?: string | null): BridgeSessionEventFile[] {
+    return this.readAllEventFiles(overrideDir).filter((event) => resolveEventWorldId(event) === worldId);
+  }
+
+  /**
+   * Resolves a verified WorldIdentity for offline read/finalize flows by checking
+   * existing playlog.json archives first, then matching ended_normal session events.
+   */
+  resolveKnownWorldById(worldId: string, overrideSessionsDir?: string | null): WorldIdentity | null {
+    const trimmed = worldId.trim();
+    if (!trimmed) return null;
+
+    if (this.inMemory) {
+      const mem = this.memoryArchives.get(trimmed);
+      if (mem) return worldIdentityFromArchive(mem);
+    } else {
+      const filePath = join(this.baseDir, trimmed, "playlog.json");
+      if (existsSync(filePath)) {
+        const rawText = readFileSync(filePath, "utf8");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          throw new AdvisorError(
+            "CORRUPT_DATA",
+            `Play log archive at "${filePath}" contains invalid JSON.`,
+            { reason: "corrupt_playlog_file", filePath, preservedOriginal: true }
+          );
+        }
+        const archive = validateArchiveSchema(parsed, filePath);
+        return worldIdentityFromArchive(archive);
+      }
+    }
+
+    const matching = this.readMatchingEventFiles(trimmed, overrideSessionsDir).find(
+      (ev) => ev.status === "ended_normal" && ev.openedToLan !== true && ev.instancePath && ev.savePath
+    );
+    if (matching && matching.instancePath && matching.savePath) {
+      const fp = matching.saveFingerprint?.trim() || computeSaveFingerprint(matching.savePath);
+      return {
+        instancePath: matching.instancePath,
+        savePath: matching.savePath,
+        displayName: matching.displayName ?? matching.saveFolder ?? trimmed,
+        ...(fp ? { saveFingerprint: fp } : {}),
+        isSingleplayer: true,
+        openToLan: false,
+      };
+    }
+
+    return null;
   }
 
   private applyEventToArchive(
     archive: WorldPlayLogArchive,
     event: BridgeSessionEventFile,
-    activeSessionId?: string
+    activeSessionId: string | undefined,
+    mode: "live_verify" | "background_poll"
   ): { changed: boolean; newlyPending: PlayLogSessionRecord | null } {
-    if (event.openedToLan === true) {
-      return { changed: false, newlyPending: null };
-    }
     const sessionId = event.sessionId.trim();
     const existing = archive.sessions.find((s) => s.sessionId === sessionId);
+
+    // P2 #1: Retire an already-archived private session when it transitions to LAN.
+    if (event.openedToLan === true) {
+      if (!existing || existing.status === "saved" || existing.status === "skipped") {
+        return { changed: false, newlyPending: null };
+      }
+      existing.status = "skipped";
+      existing.skipReason = "opened_to_lan";
+      existing.summary = undefined;
+      existing.completedItems = [];
+      existing.issuesResolved = [];
+      existing.openIssues = [];
+      existing.nextSteps = [];
+      existing.worldArchiveMarkdownLine = undefined;
+      delete existing.draftNotes;
+      delete existing.exitKind;
+      existing.endTimeUncertain = false;
+      return { changed: true, newlyPending: null };
+    }
+
     // Strict idempotent dedup: never reopen or overwrite saved or skipped sessions.
     if (existing && (existing.status === "saved" || existing.status === "skipped")) {
       return { changed: false, newlyPending: null };
@@ -639,15 +789,26 @@ export class PlayLogStore {
       return { changed: true, newlyPending: structuredClone(created) };
     }
 
-    // Active event
+    // Active event handling:
+    // In background_poll mode we NEVER infer abnormal_exit for another active session,
+    // because the cached sessionId may be stale while the player already launched a new session.
+    if (mode === "background_poll") {
+      return { changed: false, newlyPending: null };
+    }
+
     const isCurrentActive = activeSessionId !== undefined && sessionId === activeSessionId;
     if (isCurrentActive) {
       if (existing) {
-        // Never downgrade a pending_summary back to active on stale active event replay.
-        if (existing.status === "pending_summary") {
+        // Never downgrade a confirmed normal_exit pending_summary back to active on stale replay.
+        if (existing.status === "pending_summary" && existing.exitKind === "normal_exit") {
           return { changed: false, newlyPending: null };
         }
         const prevJson = JSON.stringify(existing);
+        // Self-heal if a session was mistakenly marked abnormal_exit before live_verify confirmed it active.
+        existing.status = "active";
+        delete existing.exitKind;
+        existing.endTimeUncertain = false;
+        existing.endedAt = null;
         existing.startedAt = event.startedAt;
         if (event.lastHeartbeatAt) existing.lastHeartbeatAt = event.lastHeartbeatAt;
         existing.timingPolicy = timingPolicy;
@@ -687,10 +848,9 @@ export class PlayLogStore {
       return { changed: true, newlyPending: null };
     }
 
-    // Stale active event for a DIFFERENT sessionId (abnormal exit without ended_normal).
+    // Stale active event for a DIFFERENT sessionId (live_verify confirmed another session is now active).
     if (existing) {
       if (existing.status === "pending_summary") {
-        // Do not overwrite a confirmed normal_exit with an older active heartbeat.
         if (existing.exitKind === "normal_exit") {
           return { changed: false, newlyPending: null };
         }
@@ -711,7 +871,6 @@ export class PlayLogStore {
         return { changed: JSON.stringify(existing) !== prevJson, newlyPending: null };
       }
 
-      // Transition old active session to abnormal_exit pending_summary.
       existing.status = "pending_summary";
       existing.exitKind = "abnormal_exit";
       existing.endTimeUncertain = true;
@@ -751,6 +910,22 @@ export class PlayLogStore {
     return { changed: true, newlyPending: structuredClone(abnormal) };
   }
 
+  /**
+   * Background polling mode: ingests ONLY confirmed `ended_normal` and `openedToLan` events.
+   * Never marks any `active` session as `abnormal_exit`, preventing premature finalization
+   * when a new session starts before the next live `pack_get_profile`.
+   */
+  async pollEndedSessionEvents(
+    world: WorldIdentity,
+    options?: { overrideSessionEventsDir?: string | null; nowIso?: string }
+  ): Promise<{ summary: PlayLogProfileSummary; newlyPending: PlayLogSessionRecord[] }> {
+    return this.syncWorldSession(world, undefined, {
+      mode: "background_poll",
+      overrideSessionEventsDir: options?.overrideSessionEventsDir,
+      nowIso: options?.nowIso,
+    });
+  }
+
   async syncWorldSession(
     world: WorldIdentity,
     activeSessionId?: string,
@@ -758,9 +933,17 @@ export class PlayLogStore {
       dataRevision?: number;
       liveSession?: PlayLogLiveSessionInfo;
       nowIso?: string;
+      mode?: "live_verify" | "background_poll";
+      overrideSessionEventsDir?: string | null;
     }
   ): Promise<{ summary: PlayLogProfileSummary; newlyPending: PlayLogSessionRecord[] }> {
+    const mode = options?.mode ?? (activeSessionId ? "live_verify" : "background_poll");
+    if (options?.liveSession?.sessionsDir) {
+      this.registerDiscoveredSessionsDir(options.liveSession.sessionsDir);
+    }
+    const overrideDir = options?.overrideSessionEventsDir ?? options?.liveSession?.sessionsDir;
     const worldId = computeWorkspaceId(world);
+
     return this.withLock(worldId, () => {
       const archive = this.loadArchive(world);
       const nowIso = options?.nowIso ?? new Date().toISOString();
@@ -768,15 +951,15 @@ export class PlayLogStore {
       const newlyPending: PlayLogSessionRecord[] = [];
 
       // 1. Ingest Bridge session event files matching this worldId ONLY.
-      const events = this.readMatchingEventFiles(worldId);
+      const events = this.readMatchingEventFiles(worldId, overrideDir);
       for (const event of events) {
-        const res = this.applyEventToArchive(archive, event, activeSessionId);
+        const res = this.applyEventToArchive(archive, event, activeSessionId, mode);
         if (res.changed) changed = true;
         if (res.newlyPending) newlyPending.push(res.newlyPending);
       }
 
-      // 2. Any leftover active session in archive with a different sessionId exited abnormally.
-      if (activeSessionId) {
+      if (mode === "live_verify" && activeSessionId) {
+        // 2. Any leftover active session in archive with a different sessionId exited abnormally.
         for (const rec of archive.sessions) {
           if (rec.status === "active" && rec.sessionId !== activeSessionId) {
             rec.status = "pending_summary";
@@ -787,10 +970,8 @@ export class PlayLogStore {
             newlyPending.push(structuredClone(rec));
           }
         }
-      }
 
-      // 3. Ensure current activeSessionId exists as active (if not already saved/skipped/pending).
-      if (activeSessionId) {
+        // 3. Ensure current activeSessionId exists as active (self-healing abnormal_exit if needed).
         let active = archive.sessions.find((s) => s.sessionId === activeSessionId);
         if (!active) {
           active = {
@@ -825,7 +1006,6 @@ export class PlayLogStore {
           if (options?.dataRevision !== undefined) {
             active.dataRevision = options.dataRevision;
           }
-          // Only persist if meaningful fields changed (avoid noisy disk writes on every heartbeat check).
           if (JSON.stringify(active) !== prevJson) {
             changed = true;
           }
@@ -859,9 +1039,10 @@ export class PlayLogStore {
     if (eventWorldId !== null && eventWorldId !== worldId) {
       return { changed: false, newlyPending: null };
     }
+    const mode = activeSessionId ? "live_verify" : "background_poll";
     return this.withLock(worldId, () => {
       const archive = this.loadArchive(world);
-      const res = this.applyEventToArchive(archive, event, activeSessionId);
+      const res = this.applyEventToArchive(archive, event, activeSessionId, mode);
       if (res.changed) {
         archive.instancePath = world.instancePath;
         archive.savePath = world.savePath;
@@ -875,7 +1056,7 @@ export class PlayLogStore {
     });
   }
 
-  async list(world: WorldIdentity, input?: PlayLogListInput): Promise<PlayLogListResult> {
+  async list(world: WorldIdentity, input?: PlayLogListInput, offlineMode = false): Promise<PlayLogListResult> {
     const worldId = computeWorkspaceId(world);
     return this.withLock(worldId, () => {
       const archive = this.loadArchive(world);
@@ -912,6 +1093,7 @@ export class PlayLogStore {
         entries: structuredClone(entries),
         totalSavedCount,
         skippedCount,
+        ...(offlineMode ? { offlineMode: true } : {}),
       };
     });
   }
@@ -927,6 +1109,7 @@ export class PlayLogStore {
       issuesResolved: input.issuesResolved,
       openIssues: input.openIssues,
       nextSteps: input.nextSteps,
+      questProgress: input.questProgress,
     });
     const worldId = computeWorkspaceId(world);
     return this.withLock(worldId, () => {
@@ -1035,7 +1218,8 @@ export class PlayLogStore {
   async saveSummary(
     world: WorldIdentity,
     input: PlayLogEditInput,
-    fallbackQuestProgress?: PlayLogQuestProgress
+    fallbackQuestProgress?: PlayLogQuestProgress,
+    offlineMode = false
   ): Promise<PlayLogEditResult> {
     assertPlayLogContentSafe({
       summary: input.summary,
@@ -1043,6 +1227,7 @@ export class PlayLogStore {
       issuesResolved: input.issuesResolved,
       openIssues: input.openIssues,
       nextSteps: input.nextSteps,
+      questProgress: input.questProgress,
     });
     const worldId = computeWorkspaceId(world);
     return this.withLock(worldId, () => {
@@ -1103,6 +1288,7 @@ export class PlayLogStore {
           ...(rec.worldArchiveMarkdownLine
             ? { worldArchiveMarkdownLine: rec.worldArchiveMarkdownLine }
             : {}),
+          ...(offlineMode ? { offlineMode: true } : {}),
         };
       }
 
@@ -1127,7 +1313,7 @@ export class PlayLogStore {
           : dedupeStrings(draft?.nextSteps ?? rec.nextSteps);
       const questProgress =
         (input.questProgress ? normalizeQuestProgress(input.questProgress) : undefined) ??
-        rec.questProgress ??
+        (rec.questProgress ? normalizeQuestProgress(rec.questProgress) : undefined) ??
         fallbackQuestProgress;
 
       rec.status = "saved";
@@ -1156,6 +1342,7 @@ export class PlayLogStore {
         duplicate: false,
         session: structuredClone(rec),
         worldArchiveMarkdownLine: rec.worldArchiveMarkdownLine,
+        ...(offlineMode ? { offlineMode: true } : {}),
       };
     });
   }
@@ -1163,7 +1350,8 @@ export class PlayLogStore {
   async skipSession(
     world: WorldIdentity,
     activeSessionId: string | undefined,
-    input: PlayLogEditInput
+    input: PlayLogEditInput,
+    offlineMode = false
   ): Promise<PlayLogEditResult> {
     const worldId = computeWorkspaceId(world);
     return this.withLock(worldId, () => {
@@ -1176,21 +1364,30 @@ export class PlayLogStore {
         );
       }
 
-      let targetId = input.targetSessionId?.trim();
-      if (!targetId) {
-        const pending = archive.sessions.filter((s) => s.status === "pending_summary");
-        if (pending.length === 1) {
-          targetId = pending[0]!.sessionId;
-        } else if (activeSessionId) {
-          targetId = activeSessionId;
-        } else {
-          throw new AdvisorError("NOT_FOUND", "No target session found to skip.");
-        }
+      const explicitTarget = input.targetSessionId?.trim();
+      let targetId: string;
+      if (explicitTarget) {
+        targetId = explicitTarget;
+      } else if (activeSessionId) {
+        // Explicit contract: omitting targetSessionId while in an active session ALWAYS targets
+        // the current active session so prior pending summaries are never accidentally cleared.
+        targetId = activeSessionId;
+      } else {
+        throw new AdvisorError(
+          "INVALID_ARGUMENT",
+          "targetSessionId is required when skipping a session while offline."
+        );
       }
 
       let rec = archive.sessions.find((s) => s.sessionId === targetId);
       const nowIso = new Date().toISOString();
       if (!rec) {
+        if (explicitTarget && targetId !== activeSessionId) {
+          throw new AdvisorError(
+            "NOT_FOUND",
+            `Session "${targetId}" was not found in active world "${worldId}".`
+          );
+        }
         rec = {
           sessionId: targetId,
           worldId,
@@ -1210,6 +1407,18 @@ export class PlayLogStore {
         };
         archive.sessions.push(rec);
       } else {
+        if (offlineMode && rec.status === "active") {
+          throw new AdvisorError(
+            "CONFLICT",
+            `Session "${targetId}" is still active; cannot skip it while Bridge is offline.`
+          );
+        }
+        if (rec.status === "saved" && !input.overwriteExisting) {
+          throw new AdvisorError(
+            "CONFLICT",
+            `Session "${targetId}" is already saved. Pass overwriteExisting=true to explicitly clear it.`
+          );
+        }
         if (rec.status === "skipped") {
           return {
             worldId,
@@ -1217,6 +1426,7 @@ export class PlayLogStore {
             action: "skip",
             duplicate: true,
             session: structuredClone(rec),
+            ...(offlineMode ? { offlineMode: true } : {}),
           };
         }
         rec.status = "skipped";
@@ -1244,6 +1454,7 @@ export class PlayLogStore {
         action: "skip",
         duplicate: false,
         session: structuredClone(rec),
+        ...(offlineMode ? { offlineMode: true } : {}),
       };
     });
   }

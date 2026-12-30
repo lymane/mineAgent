@@ -155,6 +155,7 @@ interface ResolvedAimEndpoint {
   url: string;
   token?: string;
   instancePath: string;
+  sessionsDir?: string;
 }
 
 interface AimStatusPayload {
@@ -199,6 +200,7 @@ interface AimStatusPayload {
     activePlaySeconds?: number;
     pausedSeconds?: number;
     paused?: boolean;
+    sessionsDir?: string;
   };
   bridge?: {
     id?: string;
@@ -867,6 +869,7 @@ export class AimMcpDataSource implements GameDataSource {
     }
 
     let configPath = this.options.configPath;
+    let discoveredSessionsDir: string | undefined;
     if (!configPath) {
       let activePath: string;
       if (this.options.activeJsonPath) {
@@ -893,8 +896,15 @@ export class AimMcpDataSource implements GameDataSource {
         );
       }
       try {
-        const active = JSON.parse(readFileSync(activePath, "utf8")) as { configPath?: string };
+        const active = JSON.parse(readFileSync(activePath, "utf8")) as {
+          configPath?: string;
+          sessionsDir?: string;
+        };
         configPath = active.configPath;
+        discoveredSessionsDir =
+          typeof active.sessionsDir === "string" && active.sessionsDir.trim().length > 0
+            ? active.sessionsDir.trim()
+            : undefined;
       } catch (err) {
         throw new AdvisorError(
           "BRIDGE_OFFLINE",
@@ -923,6 +933,7 @@ export class AimMcpDataSource implements GameDataSource {
         url: this.options.url ?? `http://${host}:${port}/mcp`,
         token: this.options.token ?? cfg.token,
         instancePath,
+        ...(discoveredSessionsDir ? { sessionsDir: discoveredSessionsDir } : {}),
       };
       if (this.cachedEndpoint && this.cachedEndpoint.url !== endpoint.url) {
         this.mcpSessionId = null;
@@ -1463,6 +1474,10 @@ export class AimMcpDataSource implements GameDataSource {
     }
 
     const rawSession = live.status.session;
+    const effectiveSessionsDir =
+      (typeof rawSession?.sessionsDir === "string" && rawSession.sessionsDir.trim().length > 0
+        ? rawSession.sessionsDir.trim()
+        : undefined) ?? live.endpoint.sessionsDir;
     const activeSession =
       rawSession &&
       typeof rawSession.startedAt === "string" &&
@@ -1477,6 +1492,7 @@ export class AimMcpDataSource implements GameDataSource {
             activePlaySeconds: Math.max(0, Math.round(rawSession.activePlaySeconds)),
             pausedSeconds: Math.max(0, Math.round(rawSession.pausedSeconds)),
             ...(typeof rawSession.paused === "boolean" ? { paused: rawSession.paused } : {}),
+            ...(effectiveSessionsDir ? { sessionsDir: effectiveSessionsDir } : {}),
           }
         : undefined;
 

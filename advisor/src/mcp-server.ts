@@ -549,13 +549,17 @@ const TOOL_DEFINITIONS = [
   {
     name: "playlog_list",
     description:
-      "Read-only query of per-world play logs (playlog.json) inside DataEnvelope (worldId, sessionId, dataRevision), returning activeSession, pendingSummaries (normal exit and abnormal exit with endTimeUncertain: true), saved entries sorted by time, and pause-excluded timing policy (exclude_singleplayer_pause). Use this to answer 'what did we do last time', 'why did we replace that cable', or 'what is next' and to inspect pending ended sessions needing summary. Never mutates state. Fails with CORRUPT_DATA (preserves original file), INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Read-only query of per-world play logs (playlog.json) inside DataEnvelope (worldId, sessionId, dataRevision), returning activeSession, pendingSummaries (normal exit and abnormal exit with endTimeUncertain: true), saved entries sorted by time, and pause-excluded timing policy (exclude_singleplayer_pause). After a normal exit when Bridge is offline, pass the verified worldId (or rely on the instance's last verified world) to inspect ended sessions and draft notes (offlineMode: true). Fails with CORRUPT_DATA (preserves original file), NOT_FOUND, CONFLICT, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: {
           type: "string",
-          description: "Active sessionId from pack_get_profile.",
+          description: "Active sessionId from pack_get_profile (omit when reading offline after exit).",
+        },
+        worldId: {
+          type: "string",
+          description: "Optional verified worldId to scope offline reads after exit or verify against the active world.",
         },
         status: {
           type: "string",
@@ -695,14 +699,18 @@ const LOCAL_ARCHIVE_TOOL_DEFINITIONS = [
   {
     name: "playlog_edit",
     description:
-      "Record concise confirmed session draft notes (action='note'), finalize a pending ended session summary (action='save_summary'), or mark a session skipped when the user says 'do not record' (action='skip') in Advisor's world-isolated playlog.json archive (never modifies Minecraft world saves) inside DataEnvelope (worldId, sessionId, dataRevision). Rejects tokens, connection configs, raw inventory snapshots, and raw chat transcripts. Deduplicates strictly by (worldId, sessionId); repeating save_summary returns duplicate=true without creating a second entry. Cannot finalize an active session before exiting the world (CONFLICT). Fails with CONFLICT, CORRUPT_DATA, NOT_FOUND, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
+      "Record concise confirmed session draft notes (action='note'), finalize a pending ended session summary (action='save_summary'), or mark a session skipped when the user says 'do not record' (action='skip') in Advisor's world-isolated playlog.json archive (never modifies Minecraft world saves) inside DataEnvelope (worldId, sessionId, dataRevision). For action='skip', omitting targetSessionId while online ALWAYS targets the current active session so prior pending summaries are preserved; pass targetSessionId explicitly to skip a historical pending session. After normal exit when Bridge is offline, pass the verified worldId + targetSessionId to save_summary or skip immediately (offlineMode: true); offline action='note' fails with BRIDGE_OFFLINE. Rejects tokens, connection configs, raw inventory snapshots, and raw chat transcripts across note and questProgress fields. Deduplicates strictly by (worldId, sessionId). Fails with CONFLICT, CORRUPT_DATA, NOT_FOUND, INVALID_ARGUMENT, NOT_SINGLEPLAYER, SESSION_EXPIRED, BRIDGE_OFFLINE, or TIMEOUT.",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
         sessionId: {
           type: "string",
-          description: "Active sessionId from pack_get_profile.",
+          description: "Active sessionId from pack_get_profile (omit when finalizing offline after exit).",
+        },
+        worldId: {
+          type: "string",
+          description: "Optional verified worldId to scope offline save_summary/skip after exit or guard against cross-world writes.",
         },
         action: {
           type: "string",
@@ -1144,7 +1152,7 @@ export async function notifyPendingPlayLogSummary(
         pausedSeconds: session.pausedSeconds,
         timingPolicy: session.timingPolicy,
         message:
-          "Singleplayer session ended. Summarize confirmed progress, resolved issues, quest changes, and next steps with playlog_edit(action='save_summary').",
+          `Singleplayer session ended. Inspect with playlog_list(worldId="${session.worldId}", status="pending_summary") and summarize confirmed progress, resolved issues, quest changes, and next steps with playlog_edit(action="save_summary", worldId="${session.worldId}", targetSessionId="${session.sessionId}").`,
       },
     });
     return true;
@@ -1549,6 +1557,7 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
           return asJsonResult(
             await service.playLogList({
               sessionId: optionalString(args, "sessionId"),
+              worldId: optionalNonEmptyString(args, "worldId"),
               status,
               query: optionalString(args, "query"),
               limit: optionalPositiveInt(args, "limit"),
@@ -1586,6 +1595,7 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
           return asJsonResult(
             await service.playLogEdit({
               sessionId: optionalString(args, "sessionId"),
+              worldId: optionalNonEmptyString(args, "worldId"),
               action,
               targetSessionId: optionalNonEmptyString(args, "targetSessionId"),
               mode,
@@ -1718,7 +1728,7 @@ if (isMain) {
       const last = service.getLastKnownWorld();
       if (!last) return;
       void service
-        .pollSessionEventsForWorld(last.world, last.sessionId)
+        .pollSessionEventsForWorld(last.world, last.sessionsDir)
         .then(async (newlyPending) => {
           for (const pending of newlyPending) {
             const key = `${pending.worldId}:${pending.sessionId}`;

@@ -94,7 +94,7 @@ import { NetworkAliasStore } from "./networks.js";
 import { analyzePatternGaps } from "./pattern-gaps.js";
 import { PlayLogStore } from "./playlog.js";
 import { RegionStore } from "./regions.js";
-import type { RecipePreferenceStore } from "./workspace.js";
+import { computeWorkspaceId, type RecipePreferenceStore } from "./workspace.js";
 
 export interface BomToolInput {
   targetItemId: string;
@@ -515,7 +515,12 @@ export class AdvisorService {
     string,
     { baseline: Map<string, PlayLogQuestItem>; latest: Map<string, PlayLogQuestItem>; teamId: string; teamName: string; totalQuestCount: number }
   >();
-  private lastKnownWorld: { world: WorldIdentity; sessionId: string } | null = null;
+  private lastKnownWorld: {
+    world: WorldIdentity;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null = null;
 
   constructor(
     dataSource: GameDataSource,
@@ -562,13 +567,74 @@ export class AdvisorService {
     return this.playLogStore;
   }
 
-  getLastKnownWorld(): { world: WorldIdentity; sessionId: string } | null {
+  getLastKnownWorld(): {
+    world: WorldIdentity;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null {
     return this.lastKnownWorld
       ? {
           world: structuredClone(this.lastKnownWorld.world),
           sessionId: this.lastKnownWorld.sessionId,
+          dataRevision: this.lastKnownWorld.dataRevision,
+          ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
         }
       : null;
+  }
+
+  private rememberActiveWorld(verified: DataEnvelope<PackProfile>): void {
+    const sessionsDir = verified.data.activeSession?.sessionsDir;
+    this.lastKnownWorld = {
+      world: structuredClone(verified.data.world),
+      sessionId: verified.sessionId,
+      dataRevision: verified.dataRevision,
+      ...(sessionsDir ? { sessionsDir } : {}),
+    };
+    if (sessionsDir) {
+      this.playLogStore.registerDiscoveredSessionsDir(sessionsDir);
+    }
+  }
+
+  private resolveOfflinePlayLogWorld(requestedWorldId?: string): {
+    world: WorldIdentity;
+    worldId: string;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null {
+    const trimmed = requestedWorldId?.trim();
+    if (trimmed) {
+      if (this.lastKnownWorld && computeWorkspaceId(this.lastKnownWorld.world) === trimmed) {
+        return {
+          world: structuredClone(this.lastKnownWorld.world),
+          worldId: trimmed,
+          sessionId: this.lastKnownWorld.sessionId,
+          dataRevision: this.lastKnownWorld.dataRevision,
+          ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+        };
+      }
+      const resolved = this.playLogStore.resolveKnownWorldById(
+        trimmed,
+        this.lastKnownWorld?.sessionsDir
+      );
+      if (!resolved) return null;
+      return {
+        world: resolved,
+        worldId: trimmed,
+        sessionId: "offline",
+        dataRevision: 0,
+        ...(this.lastKnownWorld?.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+      };
+    }
+    if (!this.lastKnownWorld) return null;
+    return {
+      world: structuredClone(this.lastKnownWorld.world),
+      worldId: computeWorkspaceId(this.lastKnownWorld.world),
+      sessionId: this.lastKnownWorld.sessionId,
+      dataRevision: this.lastKnownWorld.dataRevision,
+      ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+    };
   }
 
   async ingestBridgeSessionEvent(
@@ -579,11 +645,17 @@ export class AdvisorService {
     return this.playLogStore.ingestEvent(world, event, activeSessionId);
   }
 
+  /**
+   * Background poll strictly for confirmed ended_normal / openedToLan events.
+   * Never uses a cached active sessionId to infer abnormal_exit for another session.
+   */
   async pollSessionEventsForWorld(
     world: WorldIdentity,
-    activeSessionId?: string
+    overrideSessionsDir?: string | null
   ): Promise<PlayLogSessionRecord[]> {
-    const res = await this.playLogStore.syncWorldSession(world, activeSessionId);
+    const res = await this.playLogStore.pollEndedSessionEvents(world, {
+      overrideSessionEventsDir: overrideSessionsDir ?? this.lastKnownWorld?.sessionsDir,
+    });
     return res.newlyPending;
   }
 
@@ -707,10 +779,7 @@ export class AdvisorService {
     }
     const profile = await this.dataSource.getProfile(sessionId);
     const verified = await this.verifyActiveEnvelope(profile, "before returning pack profile");
-    this.lastKnownWorld = {
-      world: structuredClone(verified.data.world),
-      sessionId: verified.sessionId,
-    };
+    this.rememberActiveWorld(verified);
     try {
       const synced = await this.playLogStore.syncWorldSession(
         verified.data.world,
@@ -719,6 +788,7 @@ export class AdvisorService {
           dataRevision: verified.dataRevision,
           liveSession: verified.data.activeSession,
           nowIso: verified.sampledAt,
+          mode: "live_verify",
         }
       );
       return {
@@ -3057,6 +3127,9 @@ export class AdvisorService {
     if (raw.sessionId !== undefined && typeof raw.sessionId !== "string") {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
     }
+    if (raw.worldId !== undefined && (typeof raw.worldId !== "string" || !raw.worldId.trim())) {
+      throw new AdvisorError("INVALID_ARGUMENT", "worldId must be a non-empty string.");
+    }
     if (
       raw.status !== undefined &&
       raw.status !== "all" &&
@@ -3087,18 +3160,54 @@ export class AdvisorService {
       throw new AdvisorError("INVALID_ARGUMENT", 'order must be "newest_first" or "oldest_first".');
     }
 
-    const profile = await this.dataSource.getProfile(raw.sessionId);
-    const verified = await this.verifyActiveEnvelope(profile, "before listing play logs");
-    this.lastKnownWorld = {
-      world: structuredClone(verified.data.world),
-      sessionId: verified.sessionId,
-    };
+    let verified: DataEnvelope<PackProfile>;
+    try {
+      const profile = await this.dataSource.getProfile(raw.sessionId);
+      verified = await this.verifyActiveEnvelope(profile, "before listing play logs");
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "BRIDGE_OFFLINE") {
+        const offline = this.resolveOfflinePlayLogWorld(raw.worldId);
+        if (!offline) {
+          if (raw.worldId?.trim()) {
+            throw new AdvisorError(
+              "NOT_FOUND",
+              `No saved play log archive or ended session event found for worldId "${raw.worldId.trim()}".`
+            );
+          }
+          throw err;
+        }
+        await this.playLogStore.pollEndedSessionEvents(offline.world, {
+          overrideSessionEventsDir: offline.sessionsDir,
+        });
+        const data = await this.playLogStore.list(offline.world, raw, true);
+        return {
+          worldId: offline.worldId,
+          sessionId: offline.sessionId,
+          dataRevision: offline.dataRevision,
+          source: this.dataSource.kind,
+          sampledAt: new Date().toISOString(),
+          data,
+        };
+      }
+      throw err;
+    }
+
+    if (raw.worldId !== undefined && raw.worldId.trim() !== verified.worldId) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Requested worldId "${raw.worldId.trim()}" does not match active world "${verified.worldId}".`,
+        { requestedWorldId: raw.worldId.trim(), activeWorldId: verified.worldId }
+      );
+    }
+
+    this.rememberActiveWorld(verified);
     await this.playLogStore.syncWorldSession(verified.data.world, verified.sessionId, {
       dataRevision: verified.dataRevision,
       liveSession: verified.data.activeSession,
       nowIso: verified.sampledAt,
+      mode: "live_verify",
     });
-    const data = await this.playLogStore.list(verified.data.world, raw);
+    const data = await this.playLogStore.list(verified.data.world, raw, false);
     return {
       worldId: verified.worldId,
       sessionId: verified.sessionId,
@@ -3115,6 +3224,9 @@ export class AdvisorService {
     }
     if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.worldId !== undefined && (typeof input.worldId !== "string" || !input.worldId.trim())) {
+      throw new AdvisorError("INVALID_ARGUMENT", "worldId must be a non-empty string.");
     }
     if (
       input.action !== "note" &&
@@ -3185,16 +3297,64 @@ export class AdvisorService {
       throw new AdvisorError("INVALID_ARGUMENT", "reason must be a string.");
     }
 
-    const profile = await this.dataSource.getProfile(input.sessionId);
-    const verified = await this.verifyActiveEnvelope(profile, `before playlog_edit(${input.action})`);
-    this.lastKnownWorld = {
-      world: structuredClone(verified.data.world),
-      sessionId: verified.sessionId,
-    };
+    let verified: DataEnvelope<PackProfile>;
+    try {
+      const profile = await this.dataSource.getProfile(input.sessionId);
+      verified = await this.verifyActiveEnvelope(profile, `before playlog_edit(${input.action})`);
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "BRIDGE_OFFLINE") {
+        if (input.action === "note") {
+          throw err;
+        }
+        const offline = this.resolveOfflinePlayLogWorld(input.worldId);
+        if (!offline) {
+          if (input.worldId?.trim()) {
+            throw new AdvisorError(
+              "NOT_FOUND",
+              `No saved play log archive or ended session event found for worldId "${input.worldId.trim()}".`
+            );
+          }
+          throw err;
+        }
+        await this.playLogStore.pollEndedSessionEvents(offline.world, {
+          overrideSessionEventsDir: offline.sessionsDir,
+        });
+        let data: PlayLogEditResult;
+        if (input.action === "save_summary") {
+          const targetId = input.targetSessionId?.trim();
+          const fallbackQuest = targetId
+            ? this.buildFallbackQuestProgress(offline.worldId, targetId)
+            : undefined;
+          data = await this.playLogStore.saveSummary(offline.world, input, fallbackQuest, true);
+        } else {
+          data = await this.playLogStore.skipSession(offline.world, undefined, input, true);
+        }
+        return {
+          worldId: offline.worldId,
+          sessionId: offline.sessionId,
+          dataRevision: offline.dataRevision,
+          source: this.dataSource.kind,
+          sampledAt: new Date().toISOString(),
+          data,
+        };
+      }
+      throw err;
+    }
+
+    if (input.worldId !== undefined && input.worldId.trim() !== verified.worldId) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Requested worldId "${input.worldId.trim()}" does not match active world "${verified.worldId}".`,
+        { requestedWorldId: input.worldId.trim(), activeWorldId: verified.worldId }
+      );
+    }
+
+    this.rememberActiveWorld(verified);
     await this.playLogStore.syncWorldSession(verified.data.world, verified.sessionId, {
       dataRevision: verified.dataRevision,
       liveSession: verified.data.activeSession,
       nowIso: verified.sampledAt,
+      mode: "live_verify",
     });
 
     let data: PlayLogEditResult;
@@ -3212,13 +3372,15 @@ export class AdvisorService {
       data = await this.playLogStore.saveSummary(
         verified.data.world,
         input,
-        fallbackQuest
+        fallbackQuest,
+        false
       );
     } else {
       data = await this.playLogStore.skipSession(
         verified.data.world,
         verified.sessionId,
-        input
+        input,
+        false
       );
     }
 
