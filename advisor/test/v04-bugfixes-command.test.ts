@@ -6,6 +6,7 @@ import { after, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AdvisorService } from "../src/advisor-service.js";
+import { analyzePatternGaps } from "../src/pattern-gaps.js";
 import { AimMcpDataSource } from "../src/aim-mcp-data-source.js";
 import { calculateBom } from "../src/bom.js";
 import {
@@ -735,6 +736,300 @@ describe("#38 BOM recursive recipe detour & 25-item BFS prioritization", () => {
     assert.ok(!defaults.materials.some((m) => m.itemKey === "chisel_chipped_integration:metal_iron_bolted"));
     const explicit = calculateBom({ targetItemId: "minecraft:hopper", quantity: 2, recipes, inventory: [], preferredRecipes: { "minecraft:iron_ingot": "chisel_chipped_integration:convert/iron_metal_to_ingot" } });
     assert.ok(explicit.materials.some((m) => m.itemKey === "chisel_chipped_integration:metal_iron_bolted"));
+  });
+
+  it("ATM10 Sky realistic dispenser(2) & hopper(8) + analyze_gaps avoid excessive_utilities, hemp_fiber, chisel, hostilenetworks, and occultism detours", () => {
+    const fullAtmRecipes: RecipeRecord[] = [
+      // Detours placed intentionally FIRST
+      {
+        recipeId: "excessive_utilities:cobblestone_from_compressed",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "excessive_utilities:compressed_cobblestone", candidates: ["excessive_utilities:compressed_cobblestone"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:cobblestone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "excessive_utilities:compressed_cobblestone",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:cobblestone", candidates: ["minecraft:cobblestone"], amount: 9 }],
+        outputs: [{ itemId: "excessive_utilities:compressed_cobblestone", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "immersiveengineering:crafting/string",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "immersiveengineering:hemp_fiber", candidates: ["immersiveengineering:hemp_fiber"], amount: 3 }],
+        outputs: [{ itemId: "minecraft:string", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "chisel_chipped_integration:convert/redstone_gem_to_dust",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "chisel_chipped_integration:gem_redstone_arrayed_bricks", candidates: ["chisel_chipped_integration:gem_redstone_arrayed_bricks"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:redstone",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "minecraft:redstone_block", candidates: ["minecraft:redstone_block"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:redstone_from_smelting_redstone_ore",
+        process: "minecraft:smelting",
+        inputs: [{ itemId: "minecraft:redstone_ore", candidates: ["minecraft:redstone_ore"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "hostilenetworks:loot_fabricator/redstone",
+        process: "hostilenetworks:loot_fabricator",
+        inputs: [{ itemId: "hostilenetworks:overworld_prediction", candidates: ["hostilenetworks:overworld_prediction"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 16 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "hostilenetworks:loot_fabricator/string",
+        process: "hostilenetworks:loot_fabricator",
+        inputs: [{ itemId: "hostilenetworks:overworld_prediction", candidates: ["hostilenetworks:overworld_prediction"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:string", amount: 8 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "chisel_chipped_integration:convert/iron_metal_to_ingot",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "chisel_chipped_integration:metal_iron_bolted", candidates: ["chisel_chipped_integration:metal_iron_bolted"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "chipped:iron_ingot_from_deco",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "chipped:iron_deco_block", candidates: ["chipped:iron_deco_block"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "rechiseled:iron_ingot_from_deco",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "rechiseled:iron_tiles", candidates: ["rechiseled:iron_tiles"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:iron_block_to_ingots",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "minecraft:iron_block", candidates: ["minecraft:iron_block"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      // Multi-step modded iron chain
+      {
+        recipeId: "mekanism:processing/iron/ingot/from_dust_smelting",
+        process: "minecraft:smelting",
+        inputs: [{ itemId: "mekanism:dust_iron", candidates: ["mekanism:dust_iron"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "mekanism:processing/iron/dust/from_dirty_dust",
+        process: "mekanism:enriching",
+        inputs: [{ itemId: "mekanism:dirty_dust_iron", candidates: ["mekanism:dirty_dust_iron"], amount: 1 }],
+        outputs: [{ itemId: "mekanism:dust_iron", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "mekanism:processing/iron/dirty_dust/from_raw",
+        process: "mekanism:crushing",
+        inputs: [{ itemId: "minecraft:raw_iron", candidates: ["minecraft:raw_iron"], amount: 1 }],
+        outputs: [{ itemId: "mekanism:dirty_dust_iron", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      ...atmRecipes,
+      {
+        recipeId: "minecraft:stick",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:oak_planks", candidates: ["minecraft:oak_planks"], amount: 2 }],
+        outputs: [{ itemId: "minecraft:stick", amount: 4 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    const dispenserBom = calculateBom({
+      targetItemId: "minecraft:dispenser",
+      quantity: 2,
+      recipes: fullAtmRecipes,
+      inventory: [],
+    });
+    assert.deepEqual(
+      dispenserBom.steps.map((s) => s.recipeId),
+      ["minecraft:dispenser", "minecraft:bow", "minecraft:stick", "minecraft:oak_planks"]
+    );
+    const dispMats = new Map(dispenserBom.materials.map((m) => [m.itemKey, m.grossRequired]));
+    assert.equal(dispMats.get("minecraft:cobblestone"), 14);
+    assert.equal(dispMats.get("minecraft:redstone"), 2);
+    assert.equal(dispMats.get("minecraft:string"), 6);
+    assert.equal(dispMats.get("minecraft:oak_log"), 1);
+    for (const key of dispMats.keys()) {
+      assert.equal(
+        /excessive_utilities|hemp_fiber|chisel_chipped_integration|hostilenetworks|redstone_ore|miner_foliot/.test(key),
+        false,
+        `Unexpected detour material in dispenser BOM: ${key}`
+      );
+    }
+
+    // Hopper(8) with warehouse/player inventory deduction
+    const hopperBom = calculateBom({
+      targetItemId: "minecraft:hopper",
+      quantity: 8,
+      recipes: fullAtmRecipes,
+      inventory: [
+        { itemId: "minecraft:iron_ingot", count: 5 },
+        { itemId: "minecraft:chest", count: 2 },
+      ],
+    });
+    assert.deepEqual(
+      hopperBom.steps.map((s) => s.recipeId),
+      [
+        "minecraft:hopper",
+        "minecraft:iron_ingot_from_smelting_raw_iron",
+        "minecraft:chest",
+        "minecraft:oak_planks",
+      ]
+    );
+    const hopMats = new Map(hopperBom.materials.map((m) => [m.itemKey, m]));
+    assert.equal(hopMats.get("minecraft:raw_iron")?.netDeficit, 35);
+    assert.equal(hopMats.get("minecraft:oak_log")?.netDeficit, 12);
+    for (const key of hopMats.keys()) {
+      assert.equal(
+        /metal_iron_bolted|chisel|chipped|rechiseled|excessive_utilities|hostilenetworks|miner_foliot|mekanism/.test(key),
+        false,
+        `Unexpected detour material in hopper BOM: ${key}`
+      );
+    }
+
+    // analyze_gaps parity (even with existing furnace patterns & reviewRoutes=true)
+    const gapPlan = analyzePatternGaps({
+      networkId: "ae2:minecraft:overworld:4133,94,56",
+      networkKind: "ae2",
+      targetItemId: "minecraft:hopper",
+      quantity: 4,
+      recipes: fullAtmRecipes,
+      existingPatterns: [],
+      duplicatePatterns: [],
+      networkInventory: [],
+      reviewRoutes: true,
+      extractUnresolved: () => [],
+    });
+    const baseMatKeys = gapPlan.baseMaterials.map((m) => m.itemKey);
+    assert.equal(baseMatKeys.includes("minecraft:raw_iron"), true);
+    assert.equal(baseMatKeys.includes("minecraft:oak_log"), true);
+    assert.equal(baseMatKeys.some((k) => /metal_iron_bolted|chisel|chipped|rechiseled|mekanism/.test(k)), false);
+    const ironChoice = gapPlan.routeChoices?.find((c) => c.itemKey === "minecraft:iron_ingot");
+    assert.equal(ironChoice?.recommendedRecipeId, "minecraft:iron_ingot_from_smelting_raw_iron");
+    assert.equal(ironChoice?.options[0]?.recipeId, "minecraft:iron_ingot_from_smelting_raw_iron");
+
+    // Stock-aware unpacking: sufficient excessive_utilities:compressed_cobblestone or redstone_block unpacks cleanly;
+    // partial stock falls back to raw_material without cycles.
+    const sufficientUnpack = calculateBom({
+      targetItemId: "minecraft:dispenser",
+      quantity: 2,
+      recipes: fullAtmRecipes,
+      inventory: [
+        { itemId: "excessive_utilities:compressed_cobblestone", count: 2 },
+        { itemId: "minecraft:redstone_block", count: 1 },
+      ],
+    });
+    assert.deepEqual(sufficientUnpack.pendingConfirmation, []);
+    assert.equal(sufficientUnpack.steps.some((s) => s.recipeId === "excessive_utilities:cobblestone_from_compressed"), true);
+    assert.equal(sufficientUnpack.steps.some((s) => s.recipeId === "minecraft:redstone"), true);
+
+    const partialUnpack = calculateBom({
+      targetItemId: "minecraft:dispenser",
+      quantity: 2,
+      recipes: fullAtmRecipes,
+      inventory: [{ itemId: "excessive_utilities:compressed_cobblestone", count: 1 }],
+    });
+    assert.deepEqual(partialUnpack.pendingConfirmation, []);
+    assert.equal(partialUnpack.steps.some((s) => s.recipeId === "excessive_utilities:cobblestone_from_compressed"), false);
+    assert.equal(partialUnpack.materials.some((m) => m.reason === "cycle_external"), false);
+
+    // Explicit preferredRecipes overrides every guard/tier including decorative/IE/hostilenetworks
+    const forced = calculateBom({
+      targetItemId: "minecraft:dispenser",
+      quantity: 1,
+      recipes: fullAtmRecipes,
+      inventory: [],
+      preferredRecipes: {
+        "minecraft:string": "immersiveengineering:crafting/string",
+        "minecraft:redstone": "hostilenetworks:loot_fabricator/redstone",
+      },
+    });
+    assert.equal(forced.materials.some((m) => m.itemKey === "immersiveengineering:hemp_fiber"), true);
+    assert.equal(forced.materials.some((m) => m.itemKey === "hostilenetworks:overworld_prediction"), true);
+    assert.equal(forced.recipeSelections.find((s) => s.itemKey === "minecraft:string")?.usedPreferred, true);
+    assert.equal(forced.recipeSelections.find((s) => s.itemKey === "minecraft:redstone")?.usedPreferred, true);
+  });
+
+  it("AdvisorService BFS over AimMcpDataSource does not chase hemp_fiber, compressed_cobblestone, chisel bricks, or hostilenetworks predictions", async () => {
+    const recipeTables: Record<string, string[]> = {
+      "minecraft:dispenser": [
+        "minecraft:dispenser  -> 1x minecraft:dispenser  <- 7x minecraft:cobblestone + 1x minecraft:bow + 1x minecraft:redstone",
+      ],
+      "minecraft:cobblestone": [
+        "excessive_utilities:cobblestone_from_compressed  -> 9x minecraft:cobblestone  <- 1x excessive_utilities:compressed_cobblestone",
+      ],
+      "minecraft:bow": [
+        "minecraft:bow  -> 1x minecraft:bow  <- 3x minecraft:stick + 3x minecraft:string",
+      ],
+      "minecraft:string": [
+        "immersiveengineering:crafting/string  -> 1x minecraft:string  <- 3x immersiveengineering:hemp_fiber",
+        "hostilenetworks:loot_fabricator/string  -> 8x minecraft:string  <- 1x hostilenetworks:overworld_prediction",
+      ],
+      "minecraft:redstone": [
+        "chisel_chipped_integration:convert/redstone_gem_to_dust  -> 9x minecraft:redstone  <- 1x chisel_chipped_integration:gem_redstone_arrayed_bricks",
+        "hostilenetworks:loot_fabricator/redstone  -> 16x minecraft:redstone  <- 1x hostilenetworks:overworld_prediction",
+        "minecraft:redstone  -> 9x minecraft:redstone  <- 1x minecraft:redstone_block",
+      ],
+    };
+
+    const queriedItems: string[] = [];
+    const source = new AimMcpDataSource({
+      bridgeMode: "bridge",
+      url: "http://127.0.0.1:38122/mcp",
+      token: "tok",
+      instancePath: "C:\\nonexistent-lym-4-bfs",
+      fetchFn: makeStubBridgeFetch({
+        onRecipe: (args) => {
+          const item = String(args.item ?? "");
+          queriedItems.push(item);
+          const lines = recipeTables[item] ?? [];
+          return [
+            `item: ${item}`,
+            `== produced by (${lines.length}) ==`,
+            ...(lines.length > 0 ? lines.map((l) => `  ${l}`) : ["  (none)"]),
+          ].join("\n");
+        },
+      }),
+    });
+    const service = new AdvisorService(source);
+    const res = await service.bomCalculate({
+      targetItemId: "minecraft:dispenser",
+      quantity: 2,
+      useVisibleInventory: false,
+    });
+
+    assert.deepEqual(res.data.bom.steps.map((s) => s.recipeId), ["minecraft:dispenser", "minecraft:bow"]);
+    for (const forbidden of [
+      "immersiveengineering:hemp_fiber",
+      "excessive_utilities:compressed_cobblestone",
+      "chisel_chipped_integration:gem_redstone_arrayed_bricks",
+      "hostilenetworks:overworld_prediction",
+    ]) {
+      assert.equal(queriedItems.includes(forbidden), false, `BFS should not query ${forbidden}`);
+    }
   });
 
   it("AdvisorService.bomCalculate over AimMcpDataSource prioritizes Tier 0-1 BFS inputs (>25 recipes) and honors explicit preferredRecipes", async () => {

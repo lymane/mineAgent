@@ -1,4 +1,4 @@
-import { calculateBom, makeItemKey } from "./bom.js";
+import { calculateBom, makeItemKey, rankBomRecipes } from "./bom.js";
 import type {
   ItemStack,
   NetworkDuplicatePattern,
@@ -142,9 +142,12 @@ export function analyzePatternGaps(params: {
     const recipe = recipeById.get(step.recipeId);
     if (!recipe || recipe.incomplete) continue;
     if (params.reviewRoutes && !usedPreferences.has(step.outputKey)) {
-      const options = params.recipes.filter((option) => !option.incomplete && option.outputs.some((output) =>
-        makeItemKey(output.itemId, output.componentsKey) === step.outputKey && (output.chance ?? 1) >= 1
-      ));
+      const options = rankBomRecipes(
+        params.recipes.filter((option) => !option.incomplete && option.outputs.some((output) =>
+          makeItemKey(output.itemId, output.componentsKey) === step.outputKey && (output.chance ?? 1) >= 1
+        )),
+        step.outputKey
+      );
       if (options.length > 1) {
         const recommended = options.find((option) => existingProcesses.has(machineFor(option))) ?? recipe;
         routeChoices.push({

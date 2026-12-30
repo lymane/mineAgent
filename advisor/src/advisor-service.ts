@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { calculateBom, classifyRecipeTier, makeItemKey, rankBomRecipes, type BomResult } from "./bom.js";
+import { calculateBom, makeItemKey, selectDefaultBfsRecipe, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
   COMMAND_TOOL_NAMES,
@@ -1128,8 +1128,9 @@ export class AdvisorService {
         makeItemKey(output.itemId, output.componentsKey) === itemKey && (output.chance ?? 1) >= 1 && output.amount > 0
       ));
       const preferredId = options.preferredRecipes?.[itemKey];
+      const isRoot = itemKey === targetKey;
       const selected = candidates.find((recipe) => recipe.recipeId === preferredId) ??
-        rankBomRecipes(candidates, itemKey).find((recipe) => classifyRecipeTier(recipe) <= 2);
+        selectDefaultBfsRecipe(candidates, itemKey, isRoot);
       if (!selected) continue;
 
       for (const ingredient of selected.inputs) {
