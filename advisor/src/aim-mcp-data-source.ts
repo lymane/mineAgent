@@ -2,6 +2,7 @@ import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, cl
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { rankBomRecipes } from "./bom.js";
 import type {
   BlockInspectInput,
   BlockInspectResult,
@@ -501,12 +502,17 @@ export function parseAimInventoryText(text: string): ParsedAimInventory {
 export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unparsedCount: number } {
   const lines = text.split(/\r?\n/);
   let inProducedBy = false;
+  let targetItemId: string | undefined;
   const recipes: RecipeRecord[] = [];
   let unparsedCount = 0;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
+    if (trimmed.startsWith("item:")) {
+      targetItemId = trimmed.slice(5).trim() || undefined;
+      continue;
+    }
     if (trimmed.startsWith("== produced by")) {
       inProducedBy = true;
       continue;
@@ -605,73 +611,10 @@ export function parseAimRecipeText(text: string): { recipes: RecipeRecord[]; unp
     });
   }
 
-  // Prefer complete standard crafting / direct / raw_* / normal ore recipes over deepslate,
-  // decompression/unpacking, and miner/generator routes when BOM selects a default route.
-  const recipePriority = (r: RecipeRecord): number => {
-    if (r.incomplete) return 60;
-    const id = r.recipeId.toLowerCase();
-    const proc = r.process.toLowerCase();
-    const inputIds = r.inputs.map((i) => (i.itemId ?? "").toLowerCase());
+  // Reuse the canonical BOM default ranking heuristic across AIM/Bridge parsing and BOM calculation.
+  const sorted = rankBomRecipes(recipes, targetItemId);
 
-    const isMinerOrGenerator =
-      id.startsWith("occultism:miner") ||
-      id.includes("miner_foliot") ||
-      id.includes("miner_djinni") ||
-      id.includes("miner_afrit") ||
-      id.includes("miner_marid") ||
-      (id.startsWith("exdeorum:") && id.includes("sieve")) ||
-      proc === "exdeorum:sieve" ||
-      proc === "occultism:miner" ||
-      id.startsWith("productivebees:") ||
-      id.startsWith("mysticalagriculture:") ||
-      id.startsWith("industrialforegoing:laser_drill") ||
-      id.startsWith("botanypots:");
-    if (isMinerOrGenerator) {
-      return 50;
-    }
-
-    const isDecompressOrUnpack =
-      id.includes("decompress") ||
-      id.includes("uncompress") ||
-      id.includes("uncraft") ||
-      id.includes("recycling") ||
-      id.includes("transmutation") ||
-      id.includes("_from_compressed") ||
-      id.includes("_from_nuggets") ||
-      /_from_.*_block(?:$|[/_])/.test(id) ||
-      id.startsWith("allthecompressed:") ||
-      id.startsWith("exdeorum:compressed_") ||
-      inputIds.some(
-        (inId) => inId.startsWith("allthecompressed:") || inId.startsWith("exdeorum:compressed_")
-      );
-    if (isDecompressOrUnpack) {
-      return 45;
-    }
-
-    const isDeepslateOre =
-      (id.includes("deepslate_") && id.includes("_ore")) ||
-      inputIds.some((inId) => inId.includes("deepslate_") && inId.includes("_ore"));
-    if (isDeepslateOre) {
-      return 35;
-    }
-
-    if (id.startsWith("allthemods:") || id.startsWith("kubejs:")) return 5;
-    if (id.startsWith("minecraft:") && !id.includes("_from_")) return 10;
-    if (
-      id.includes("_from_smelting_raw_") ||
-      id.includes("_from_blasting_raw_") ||
-      (id.startsWith("minecraft:") && id.includes("_from_raw_"))
-    ) {
-      return 12;
-    }
-    if (id.startsWith("minecraft:") && id.includes("_ore")) return 15;
-    if (proc.startsWith("minecraft:crafting")) return 18;
-    if (id.startsWith("minecraft:")) return 20;
-    return 25;
-  };
-  recipes.sort((a, b) => recipePriority(a) - recipePriority(b));
-
-  return { recipes, unparsedCount };
+  return { recipes: sorted, unparsedCount };
 }
 
 function inferProcessFromRecipeId(recipeId: string): string {

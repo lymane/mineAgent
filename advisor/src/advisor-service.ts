@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { calculateBom, classifyRecipeTier, makeItemKey, rankBomRecipes, type BomResult } from "./bom.js";
+import { calculateBom, makeItemKey, selectDefaultBfsRecipe, type BomResult } from "./bom.js";
 import {
   CLIENT_UI_TOOL_NAMES,
   COMMAND_TOOL_NAMES,
@@ -1128,8 +1128,9 @@ export class AdvisorService {
         makeItemKey(output.itemId, output.componentsKey) === itemKey && (output.chance ?? 1) >= 1 && output.amount > 0
       ));
       const preferredId = options.preferredRecipes?.[itemKey];
+      const isRoot = itemKey === targetKey;
       const selected = candidates.find((recipe) => recipe.recipeId === preferredId) ??
-        rankBomRecipes(candidates, itemKey).find((recipe) => classifyRecipeTier(recipe) <= 2);
+        selectDefaultBfsRecipe(candidates, itemKey, isRoot);
       if (!selected) continue;
 
       for (const ingredient of selected.inputs) {
@@ -2815,6 +2816,7 @@ export class AdvisorService {
     }
 
     let gapPlan: PatternGapPlan | undefined;
+    let bridgeSelectedRecipeIds: string[] | undefined = input.selectedRecipeIds;
     if (input.action === "preview") {
       const preferredRecipes = validatePreferredRecipes(input.preferredRecipes ?? {});
       let analysis = await this.storageNetworkPatterns({
@@ -2841,10 +2843,18 @@ export class AdvisorService {
         if (selected.length !== choices.length) {
           throw new AdvisorError("INVALID_ARGUMENT", "Select exactly one available recipe for every routeChoice.");
         }
+        const chosenItems = new Set<string>();
         for (const recipeId of selected) {
           const choice = choices.find((route) => route.options.some((option) => option.recipeId === recipeId));
           if (!choice) throw new AdvisorError("INVALID_ARGUMENT", `selectedRecipeIds contains an unavailable route: ${recipeId}`);
+          if (chosenItems.has(choice.itemKey)) {
+            throw new AdvisorError("INVALID_ARGUMENT", `Select exactly one available recipe for routeChoice "${choice.itemKey}".`);
+          }
+          chosenItems.add(choice.itemKey);
           preferredRecipes[choice.itemKey] = recipeId;
+        }
+        if (chosenItems.size !== choices.length) {
+          throw new AdvisorError("INVALID_ARGUMENT", "Select exactly one available recipe for every routeChoice.");
         }
         analysis = await this.storageNetworkPatterns({
           action: "analyze_gaps", sessionId: profile.sessionId, dataRevision: profile.dataRevision,
@@ -2856,6 +2866,10 @@ export class AdvisorService {
         if (!gapPlan || gapPlan.patternsIncompleteReason) {
           throw new AdvisorError("CONFLICT", gapPlan?.patternsIncompleteReason ?? "Pattern analysis is unavailable.");
         }
+        // Bridge applies selectedRecipeIds as a strict whitelist over candidates; since Advisor has
+        // already resolved routeChoices into gapPlan.missingPatterns, clear it so unambiguous
+        // intermediates (e.g. minecraft:bow) are not silently filtered out.
+        bridgeSelectedRecipeIds = undefined;
       }
     }
     const result = await this.dataSource.patternOutputter({
@@ -2872,7 +2886,7 @@ export class AdvisorService {
       ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
       ...(input.radiusXZ !== undefined ? { radiusXZ: input.radiusXZ } : {}),
       ...(gapPlan ? { candidates: gapPlan.missingPatterns } : {}),
-      ...(input.selectedRecipeIds !== undefined ? { selectedRecipeIds: input.selectedRecipeIds } : {}),
+      ...(bridgeSelectedRecipeIds !== undefined ? { selectedRecipeIds: bridgeSelectedRecipeIds } : {}),
       ...(input.includePreviouslyEmitted !== undefined
         ? { includePreviouslyEmitted: input.includePreviouslyEmitted }
         : {}),

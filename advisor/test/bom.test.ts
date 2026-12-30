@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   calculateBom,
+  classifyRecipeTier,
+  isVanillaBaseGatherableItem,
   makeItemKey,
+  rankBomRecipes,
+  selectDefaultBfsRecipe,
   type PreferredRecipeFallbackReason,
   type RecipeSelection,
 } from "../src/bom.js";
@@ -535,5 +539,248 @@ describe("calculateBom", () => {
 
     const sharedSel = findSelection(firstCraftResult.recipeSelections, "pack:shared");
     assert.equal(sharedSel.adoptedRecipeId, "pack:shared_primary");
+  });
+});
+
+describe("LYM-4 multi-level default recipe selection heuristics", () => {
+  it("recognizes vanilla base gatherables and excludes crafted/smelted items", () => {
+    for (const raw of [
+      "minecraft:raw_iron",
+      "minecraft:raw_gold#foo=1",
+      "minecraft:oak_log",
+      "minecraft:crimson_stem",
+      "minecraft:iron_ore",
+      "minecraft:deepslate_redstone_ore",
+      "minecraft:cobblestone",
+      "minecraft:redstone",
+      "minecraft:string",
+      "minecraft:coal",
+      "minecraft:diamond",
+      "minecraft:feather",
+    ]) {
+      assert.equal(isVanillaBaseGatherableItem(raw), true, `Expected ${raw} to be base gatherable`);
+    }
+    for (const crafted of [
+      "minecraft:oak_planks",
+      "minecraft:stick",
+      "minecraft:chest",
+      "minecraft:bow",
+      "minecraft:hopper",
+      "minecraft:dispenser",
+      "minecraft:iron_ingot",
+      "minecraft:gold_ingot",
+      "minecraft:copper_ingot",
+      "minecraft:glass",
+      "minecraft:stone",
+      "minecraft:charcoal",
+      "minecraft:white_wool",
+      "immersiveengineering:hemp_fiber",
+    ]) {
+      assert.equal(isVanillaBaseGatherableItem(crafted), false, `Expected ${crafted} NOT to be base gatherable`);
+    }
+  });
+
+  it("prefers shorter vanilla-input expansion chain among same-tier crafting routes", () => {
+    const recipes: RecipeRecord[] = [
+      // Longer modded chain (placed FIRST to ensure heuristic chooses shorter vanilla chain)
+      {
+        recipeId: "pack:gadget_modded_route",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "pack:exotic_frame", candidates: ["pack:exotic_frame"], amount: 1 }],
+        outputs: [{ itemId: "pack:gadget", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "pack:exotic_frame",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "pack:exotic_wire", candidates: ["pack:exotic_wire"], amount: 2 }],
+        outputs: [{ itemId: "pack:exotic_frame", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "pack:exotic_wire",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "pack:exotic_dust", candidates: ["pack:exotic_dust"], amount: 2 }],
+        outputs: [{ itemId: "pack:exotic_wire", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      // Shorter vanilla-input route
+      {
+        recipeId: "pack:gadget_vanilla_route",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:iron_ingot", candidates: ["minecraft:iron_ingot"], amount: 2 }],
+        outputs: [{ itemId: "pack:gadget", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:iron_ingot_from_smelting_raw_iron",
+        process: "minecraft:smelting",
+        inputs: [{ itemId: "minecraft:raw_iron", candidates: ["minecraft:raw_iron"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:iron_ingot", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    const result = calculateBom({
+      targetItemId: "pack:gadget",
+      quantity: 1,
+      recipes,
+      inventory: [],
+    });
+
+    assert.deepEqual(
+      result.steps.map((s) => s.recipeId),
+      ["pack:gadget_vanilla_route", "minecraft:iron_ingot_from_smelting_raw_iron"]
+    );
+    assert.deepEqual(
+      result.materials.map((m) => m.itemKey),
+      ["minecraft:raw_iron"]
+    );
+  });
+
+  it("still crafts decorative and generator mod items when targeted directly", () => {
+    const recipes: RecipeRecord[] = [
+      {
+        recipeId: "chisel_chipped_integration:metal_iron_bolted",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "minecraft:iron_ingot", candidates: ["minecraft:iron_ingot"], amount: 4 }],
+        outputs: [{ itemId: "chisel_chipped_integration:metal_iron_bolted", amount: 4 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "hostilenetworks:sim_chamber",
+        process: "minecraft:crafting_shaped",
+        inputs: [
+          { itemId: "minecraft:iron_ingot", candidates: ["minecraft:iron_ingot"], amount: 4 },
+          { itemId: "minecraft:obsidian", candidates: ["minecraft:obsidian"], amount: 2 },
+        ],
+        outputs: [{ itemId: "hostilenetworks:sim_chamber", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      // Cross-mod external output from generator mod MUST be Tier 4
+      {
+        recipeId: "hostilenetworks:loot_fabricator/redstone",
+        process: "hostilenetworks:loot_fabricator",
+        inputs: [{ itemId: "hostilenetworks:overworld_prediction", candidates: ["hostilenetworks:overworld_prediction"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 16 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    assert.equal(classifyRecipeTier(recipes[0]!, "chisel_chipped_integration:metal_iron_bolted"), 0);
+    assert.equal(classifyRecipeTier(recipes[1]!, "hostilenetworks:sim_chamber"), 0);
+    assert.equal(classifyRecipeTier(recipes[2]!, "minecraft:redstone"), 4);
+
+    const bolted = calculateBom({
+      targetItemId: "chisel_chipped_integration:metal_iron_bolted",
+      quantity: 4,
+      recipes,
+      inventory: [],
+    });
+    assert.deepEqual(bolted.steps.map((s) => s.recipeId), ["chisel_chipped_integration:metal_iron_bolted"]);
+
+    const sim = calculateBom({
+      targetItemId: "hostilenetworks:sim_chamber",
+      quantity: 1,
+      recipes,
+      inventory: [],
+    });
+    assert.deepEqual(sim.steps.map((s) => s.recipeId), ["hostilenetworks:sim_chamber"]);
+  });
+
+  it("stops raw vanilla sub-ingredients at raw_material while allowing root target crafting", () => {
+    const recipes: RecipeRecord[] = [
+      {
+        recipeId: "immersiveengineering:crafting/string",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "immersiveengineering:hemp_fiber", candidates: ["immersiveengineering:hemp_fiber"], amount: 3 }],
+        outputs: [{ itemId: "minecraft:string", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:bow",
+        process: "minecraft:crafting_shaped",
+        inputs: [
+          { itemId: "minecraft:stick", candidates: ["minecraft:stick"], amount: 3 },
+          { itemId: "minecraft:string", candidates: ["minecraft:string"], amount: 3 },
+        ],
+        outputs: [{ itemId: "minecraft:bow", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    const bowBom = calculateBom({
+      targetItemId: "minecraft:bow",
+      quantity: 1,
+      recipes,
+      inventory: [],
+    });
+    assert.deepEqual(bowBom.steps.map((s) => s.recipeId), ["minecraft:bow"]);
+    assert.equal(bowBom.materials.some((m) => m.itemKey === "minecraft:string"), true);
+    assert.equal(bowBom.materials.some((m) => m.itemKey === "immersiveengineering:hemp_fiber"), false);
+
+    // As root target, non-detour recipe can still expand normally.
+    const stringRootBom = calculateBom({
+      targetItemId: "minecraft:string",
+      quantity: 2,
+      recipes,
+      inventory: [],
+    });
+    assert.deepEqual(stringRootBom.steps.map((s) => s.recipeId), ["immersiveengineering:crafting/string"]);
+    assert.equal(stringRootBom.materials.find((m) => m.itemKey === "immersiveengineering:hemp_fiber")?.grossRequired, 6);
+
+    // selectDefaultBfsRecipe mirrors the same root vs sub-ingredient boundary.
+    assert.equal(selectDefaultBfsRecipe([recipes[0]!], "minecraft:string", false), undefined);
+    assert.equal(selectDefaultBfsRecipe([recipes[0]!], "minecraft:string", true)?.recipeId, "immersiveengineering:crafting/string");
+  });
+
+  it("ranks vanilla raw_* smelting ahead of foreign crafting workarounds and structural block unpacks", () => {
+    const recipes: RecipeRecord[] = [
+      {
+        recipeId: "chisel_chipped_integration:convert/redstone_gem_to_dust",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "chisel_chipped_integration:gem_redstone_arrayed_bricks", candidates: ["chisel_chipped_integration:gem_redstone_arrayed_bricks"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:redstone",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "minecraft:redstone_block", candidates: ["minecraft:redstone_block"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "minecraft:redstone_from_smelting_redstone_ore",
+        process: "minecraft:smelting",
+        inputs: [{ itemId: "minecraft:redstone_ore", candidates: ["minecraft:redstone_ore"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:redstone", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "excessive_utilities:cobblestone_decompress",
+        process: "minecraft:crafting_shapeless",
+        inputs: [{ itemId: "excessive_utilities:compressed_cobblestone", candidates: ["excessive_utilities:compressed_cobblestone"], amount: 1 }],
+        outputs: [{ itemId: "minecraft:cobblestone", amount: 9 }],
+        source: "runtime:RecipeManager",
+      },
+      {
+        recipeId: "immersiveengineering:crafting/string",
+        process: "minecraft:crafting_shaped",
+        inputs: [{ itemId: "immersiveengineering:hemp_fiber", candidates: ["immersiveengineering:hemp_fiber"], amount: 3 }],
+        outputs: [{ itemId: "minecraft:string", amount: 1 }],
+        source: "runtime:RecipeManager",
+      },
+    ];
+
+    assert.equal(classifyRecipeTier(recipes[0]!, "minecraft:redstone"), 3);
+    assert.equal(classifyRecipeTier(recipes[1]!, "minecraft:redstone"), 2);
+    assert.equal(classifyRecipeTier(recipes[2]!, "minecraft:redstone"), 2);
+    assert.equal(classifyRecipeTier(recipes[3]!, "minecraft:cobblestone"), 3);
+    assert.equal(classifyRecipeTier(recipes[4]!, "minecraft:string"), 1);
+
+    const rankedRedstone = rankBomRecipes(recipes.slice(0, 3), "minecraft:redstone");
+    assert.equal(rankedRedstone[0]?.recipeId, "minecraft:redstone");
+    assert.equal(rankedRedstone[2]?.recipeId, "chisel_chipped_integration:convert/redstone_gem_to_dust");
   });
 });
