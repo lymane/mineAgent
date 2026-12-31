@@ -465,6 +465,11 @@ const TOOL_DEFINITIONS = [
           description:
             "Optional boolean; when true, includes only unlocked and uncompleted quest nodes (unlocked && !completed).",
         },
+        privateOnly: {
+          type: "boolean",
+          description:
+            "Optional boolean; when true, includes only quests in the current save's MineAgent private chapter.",
+        },
       },
     },
   },
@@ -1132,6 +1137,64 @@ const PATTERN_OUTPUTTER_TOOL = {
   },
 };
 
+const PRIVATE_QUEST_MANAGE_TOOL = {
+  name: "quest_private_manage",
+  description:
+    "Create, inspect, update, remove, or assist-complete Checkmark tasks inside the current singleplayer save's MineAgent private chapter in FTB Quests. Never modifies pack quests or global config/ftbquests/quests/ files; progress stays solely in FTB Quests TeamData. For action=\"complete_checkmark\", only private Checkmark tasks with sufficient live evidence (non-empty evidenceSummary and empty unverifiedChecks) and explicit player confirmation (two-step single-use confirmationToken bound to the task definition, criteria, and evidence; any change invalidates the token) are completed, followed by mandatory FTB readback. Fails with CAPABILITY_UNAVAILABLE when FTB Quests is absent (provide planning suggestions in chat instead).",
+  annotations: { readOnlyHint: false },
+  inputSchema: {
+    type: "object",
+    required: ["action"],
+    properties: {
+      action: { enum: ["get", "upsert", "remove", "complete_checkmark"], type: "string" },
+      sessionId: { type: "string" },
+      locale: { type: "string" },
+      chapterTitle: { type: "string" },
+      quests: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["title", "tasks"],
+          properties: {
+            id: { type: "string" },
+            key: { type: "string" },
+            title: { type: "string" },
+            subtitle: { type: "string" },
+            description: { type: "array", items: { type: "string" } },
+            iconItemId: { type: "string" },
+            x: { type: "number" },
+            y: { type: "number" },
+            dependencyMode: { enum: ["all", "any"], type: "string" },
+            dependencies: { type: "array", items: { type: "string" } },
+            tasks: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["type"],
+                properties: {
+                  id: { type: "string" },
+                  type: { enum: ["item", "checkmark"], type: "string" },
+                  title: { type: "string" },
+                  itemId: { type: "string" },
+                  count: { type: "integer", minimum: 1 },
+                  consumeItems: { type: "boolean" },
+                },
+              },
+            },
+          },
+        },
+      },
+      questId: { type: "string" },
+      questKey: { type: "string" },
+      taskId: { type: "string" },
+      evidenceSummary: { type: "array", items: { type: "string" } },
+      unverifiedChecks: { type: "array", items: { type: "string" } },
+      playerConfirmed: { type: "boolean" },
+      confirmationToken: { type: "string" },
+    },
+  },
+};
+
 export async function notifyPendingPlayLogSummary(
   server: Server,
   session: PlayLogSessionRecord
@@ -1176,6 +1239,7 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
       ...(enableClientUiTools ? UI_TOOL_DEFINITIONS : []),
       ...(enableCommandTools ? COMMAND_TOOL_DEFINITIONS : []),
       ...(service.isToolAllowed("pattern_outputter") ? [PATTERN_OUTPUTTER_TOOL] : []),
+      ...(service.isToolAllowed("quest_private_manage") ? [PRIVATE_QUEST_MANAGE_TOOL] : []),
     ],
   }));
 
@@ -1262,8 +1326,41 @@ export function createMcpServer(service: AdvisorService, options?: CreateMcpServ
               targetQuestId: optionalNonEmptyString(args, "targetQuestId"),
               chapter: optionalNonEmptyString(args, "chapter"),
               frontierOnly: optionalBoolean(args, "frontierOnly"),
+              privateOnly: optionalBoolean(args, "privateOnly"),
             })
           );
+        case "quest_private_manage": {
+          const action = requiredNonEmptyString(args, "action");
+          if (
+            action !== "get" &&
+            action !== "upsert" &&
+            action !== "remove" &&
+            action !== "complete_checkmark"
+          ) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              '"action" must be "get", "upsert", "remove", or "complete_checkmark".'
+            );
+          }
+          return asJsonResult(
+            await service.questPrivateManage({
+              action,
+              sessionId: optionalString(args, "sessionId"),
+              locale: optionalNonEmptyString(args, "locale"),
+              chapterTitle: optionalNonEmptyString(args, "chapterTitle"),
+              quests: Array.isArray(args.quests)
+                ? (args.quests as Array<Record<string, unknown>> as never)
+                : undefined,
+              questId: optionalNonEmptyString(args, "questId"),
+              questKey: optionalNonEmptyString(args, "questKey"),
+              taskId: optionalNonEmptyString(args, "taskId"),
+              evidenceSummary: optionalStringArray(args, "evidenceSummary"),
+              unverifiedChecks: optionalStringArray(args, "unverifiedChecks"),
+              playerConfirmed: optionalBoolean(args, "playerConfirmed"),
+              confirmationToken: optionalNonEmptyString(args, "confirmationToken"),
+            })
+          );
+        }
         case "region_list": {
           const kind = optionalNonEmptyString(args, "kind");
           if (kind !== undefined && kind !== "all" && kind !== "regions" && kind !== "waypoints") {
@@ -1710,10 +1807,19 @@ if (isMain) {
         ? false
         : mode === "bridge";
 
+  const rawEnablePrivateQuests = process.env.MINEAGENT_ENABLE_PRIVATE_QUEST_TOOLS?.trim().toLowerCase();
+  const enablePrivateQuestTools =
+    rawEnablePrivateQuests === "1" || rawEnablePrivateQuests === "true"
+      ? true
+      : rawEnablePrivateQuests === "0" || rawEnablePrivateQuests === "false"
+        ? false
+        : mode === "bridge";
+
   const service = new AdvisorService(source, undefined, {
     enableClientUiTools,
     enableCommandTools,
     enablePatternOutputterTools: mode === "bridge",
+    enablePrivateQuestTools,
   });
   const server = createMcpServer(service, {
     enableClientUiTools,

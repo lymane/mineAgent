@@ -33,6 +33,7 @@ public final class MineAgentBridge {
         if (!toolsRegistered) {
             ReadOnlyTools.registerAll(TOOLS);
             CommandTools.registerAll(TOOLS);
+            PrivateQuestTools.registerAll(TOOLS);
             dev.mineagent.bridge.pattern.PatternOutputterTools.registerAll(TOOLS);
             toolsRegistered = true;
         }

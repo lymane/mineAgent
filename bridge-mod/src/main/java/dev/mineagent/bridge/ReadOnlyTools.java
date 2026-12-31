@@ -283,6 +283,8 @@ public final class ReadOnlyTools {
         ToolRegistry.strProp(summary, "chapter", "Only chapters matching this title substring or exact chapter id.");
         ToolRegistry.intProp(summary, "limit", "Max quests to list (default 200, cap 500).");
         ToolRegistry.strProp(summary, "locale", "Quest lang file locale under config/ftbquests/quests/lang/<locale>.snbt (default zh_cn).");
+        ToolRegistry.strProp(summary, "format", "Output format: 'text' (default) or 'json' (full structured graph without 500-quest truncation).");
+        ToolRegistry.boolProp(summary, "privateOnly", "When format='json', return only quests in the current save's MineAgent private chapter.");
 
         reg(registry, "mc_quests",
                 "Read the FTB Quests tree with completion state for the player's team.",
@@ -291,6 +293,14 @@ public final class ReadOnlyTools {
                     QuestApi api = QuestSupport.get();
                     if (api == null || !api.available()) {
                         return McpResult.error("quest file not loaded (no world yet, or FTB Quests unavailable)");
+                    }
+                    String format = Json.str(args, "format", "text");
+                    if ("json".equalsIgnoreCase(format)) {
+                        return McpResult.text(Json.GSON_WITH_NULLS.toJson(api.queryGraph(
+                                Json.str(args, "player", null),
+                                Json.str(args, "chapter", null),
+                                Json.str(args, "locale", "zh_cn"),
+                                Json.b(args, "privateOnly", false))));
                     }
                     return McpResult.text(api.summary(
                             Json.str(args, "player", null),

@@ -539,6 +539,7 @@ describe("createMcpServer (MCP integration)", () => {
             targetQuestId: "string",
             chapter: "string",
             frontierOnly: "boolean",
+            privateOnly: "boolean",
           },
         },
         region_list: {

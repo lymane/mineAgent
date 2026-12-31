@@ -39,8 +39,13 @@ import type {
   PackProfile,
   PlayerContext,
   PlayerEquipmentSnapshot,
+  PatternOutputterBridgeInput,
+  PatternOutputterResult,
+  PrivateQuestBridgeInput,
+  PrivateQuestBridgeResult,
   QuestNode,
   QuestProgress,
+  QuestTaskInfo,
   RecipeIngredient,
   RecipeQueryInput,
   RecipeQueryResult,
@@ -49,8 +54,6 @@ import type {
   RegionInspectRegionMeta,
   RegionInventoryDetails,
   RegionScanResult,
-  PatternOutputterBridgeInput,
-  PatternOutputterResult,
   RunCommandBridgeInput,
   RunCommandResult,
   ScanRegionInput,
@@ -127,6 +130,9 @@ export const AIM_COMMAND_TOOLS = new Set<string>(["mc_run_command"]);
 
 /** Optional singleplayer-only ME Pattern Outputter tool names. */
 export const AIM_PATTERN_OUTPUTTER_TOOLS = new Set<string>(["mc_pattern_outputter"]);
+
+/** Optional singleplayer-only private FTB Quests management tool names. */
+export const AIM_PRIVATE_QUEST_TOOLS = new Set<string>(["mc_private_quests"]);
 
 export type BridgeMode = "auto" | "bridge" | "aim";
 
@@ -765,6 +771,88 @@ function parseSingleQuestBlock(block: string, out: Map<string, ParsedSnbtQuestMe
   out.set(decId, { id: decId, dependencies, dependencyMode });
 }
 
+export function parseBridgeQuestsJson(rawText: string): QuestProgress | null {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.nodes)) return null;
+
+  const nodes: QuestNode[] = [];
+  for (const entry of obj.nodes) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const n = entry as Record<string, unknown>;
+    if (n.id === undefined || n.title === undefined) continue;
+    const tasks: QuestTaskInfo[] | undefined = Array.isArray(n.tasks)
+      ? n.tasks
+          .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object" && !Array.isArray(t)))
+          .map((t) => ({
+            id: String(t.id),
+            type: t.type === "item" || t.type === "checkmark" ? t.type : "other",
+            ...(typeof t.rawType === "string" ? { rawType: t.rawType } : {}),
+            ...(typeof t.title === "string" ? { title: t.title } : {}),
+            progress: typeof t.progress === "number" ? t.progress : 0,
+            maxProgress: typeof t.maxProgress === "number" ? t.maxProgress : 1,
+            completed: Boolean(t.completed),
+            ...(typeof t.itemId === "string" ? { itemId: t.itemId } : {}),
+            ...(typeof t.count === "number" ? { count: t.count } : {}),
+            ...(typeof t.consumeItems === "boolean" ? { consumeItems: t.consumeItems } : {}),
+            ...(typeof t.missingItem === "boolean" ? { missingItem: t.missingItem } : {}),
+          }))
+      : undefined;
+
+    nodes.push({
+      id: String(n.id),
+      title: String(n.title),
+      ...(typeof n.subtitle === "string" ? { subtitle: n.subtitle } : {}),
+      ...(Array.isArray(n.description)
+        ? { description: n.description.filter((d): d is string => typeof d === "string") }
+        : {}),
+      chapter: typeof n.chapter === "string" ? n.chapter : "General",
+      ...(typeof n.chapterId === "string" ? { chapterId: n.chapterId } : {}),
+      ...(typeof n.isPrivate === "boolean" ? { isPrivate: n.isPrivate } : {}),
+      ...(typeof n.key === "string" ? { key: n.key } : {}),
+      ...(typeof n.definitionHash === "string" ? { definitionHash: n.definitionHash } : {}),
+      completed: Boolean(n.completed),
+      ...(typeof n.started === "boolean" ? { started: n.started } : {}),
+      unlocked: Boolean(n.unlocked),
+      dependencyMode: n.dependencyMode === "any" ? "any" : "all",
+      dependencies: Array.isArray(n.dependencies) ? n.dependencies.map((d) => String(d)) : [],
+      ...(Array.isArray(n.missingDependencies)
+        ? { missingDependencies: n.missingDependencies.map((d) => String(d)) }
+        : {}),
+      ...(Array.isArray(n.warnings)
+        ? { warnings: n.warnings.filter((w): w is string => typeof w === "string") }
+        : {}),
+      ...(typeof n.blockedByMissingRefs === "boolean"
+        ? { blockedByMissingRefs: n.blockedByMissingRefs }
+        : {}),
+      ...(tasks ? { tasks } : {}),
+    });
+  }
+
+  return {
+    teamId: typeof obj.teamId === "string" ? obj.teamId : "unknown",
+    teamName: typeof obj.teamName === "string" ? obj.teamName : "unknown",
+    ...(obj.privateChapterId !== undefined
+      ? { privateChapterId: typeof obj.privateChapterId === "string" ? obj.privateChapterId : null }
+      : {}),
+    ...(obj.privateChapterTitle !== undefined
+      ? { privateChapterTitle: typeof obj.privateChapterTitle === "string" ? obj.privateChapterTitle : null }
+      : {}),
+    ...(obj.privateChapterError !== undefined
+      ? { privateChapterError: typeof obj.privateChapterError === "string" ? obj.privateChapterError : null }
+      : {}),
+    nodes,
+  };
+}
+
 export function parseAimQuestsText(
   text: string,
   snbtMeta?: Map<string, ParsedSnbtQuestMeta>
@@ -1137,6 +1225,50 @@ export class AimMcpDataSource implements GameDataSource {
     }
   }
 
+  private async callPrivateQuestTool(
+    endpoint: ResolvedAimEndpoint,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<string> {
+    if (!AIM_PRIVATE_QUEST_TOOLS.has(toolName)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Upstream tool "${toolName}" is not in the private quest allow-list.`
+      );
+    }
+    try {
+      return await this.callAllowedUpstreamTool(endpoint, toolName, args);
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "CAPABILITY_UNAVAILABLE") {
+        const msg = err.message;
+        const lower = msg.toLowerCase();
+        if (
+          msg.includes("CONFLICT:") ||
+          lower.includes("definition changed since confirmation") ||
+          lower.includes("corrupted or unreadable") ||
+          lower.includes("dependencies are not yet complete") ||
+          lower.includes("missing dependencies or missing item")
+        ) {
+          throw new AdvisorError("CONFLICT", msg);
+        }
+        if (
+          msg.includes("INVALID_ARGUMENT:") ||
+          lower.includes("duplicate task id") ||
+          lower.includes("cannot modify pack quest") ||
+          lower.includes("cannot remove pack quest") ||
+          lower.includes("do not match the same private quest") ||
+          lower.includes("refer to different private quests")
+        ) {
+          throw new AdvisorError("INVALID_ARGUMENT", msg);
+        }
+        if (msg.includes("NOT_FOUND:")) {
+          throw new AdvisorError("NOT_FOUND", msg);
+        }
+      }
+      return this.mapClientOrCommandError(err);
+    }
+  }
+
   private async callAllowedUpstreamTool(
     endpoint: ResolvedAimEndpoint,
     toolName: string,
@@ -1410,6 +1542,9 @@ export class AimMcpDataSource implements GameDataSource {
     const hasFtbQuests = toolNames.has("mc_quests") && mods.some((m) => m.id === "ftbquests");
     if (hasFtbQuests) {
       capabilities.push("quests.progress");
+      if (live.source === "native_bridge" && toolNames.has("mc_private_quests") && !live.status.openToLan) {
+        capabilities.push("quests.private");
+      }
     }
     if (toolNames.has("mc_jei_bookmark")) {
       capabilities.push("ui.jei_bookmark");
@@ -2298,19 +2433,42 @@ export class AimMcpDataSource implements GameDataSource {
     if (!toolNames.has("mc_quests")) {
       throw new AdvisorError(
         "CAPABILITY_UNAVAILABLE",
-        "FTB Quests (mc_quests) is not available in the active Minecraft instance."
+        "FTB Quests (mc_quests) is not available in the active Minecraft instance. You can still plan steps in chat."
       );
     }
 
     const player = live.status.players?.[0];
-    const text = await this.callReadOnlyTool(live.endpoint, "mc_quests", {
-      ...(player?.name ? { player: player.name } : {}),
-      limit: 500,
-      locale: "zh_cn",
-    });
+    let progress: QuestProgress | null = null;
 
-    const snbtMeta = this.loadSnbtQuestMetaCached(live.endpoint.instancePath);
-    const progress = parseAimQuestsText(text, snbtMeta);
+    if (live.source === "native_bridge") {
+      try {
+        const jsonText = await this.callReadOnlyTool(live.endpoint, "mc_quests", {
+          ...(player?.name ? { player: player.name } : {}),
+          format: "json",
+          locale: "zh_cn",
+        });
+        progress = parseBridgeQuestsJson(jsonText);
+      } catch (err) {
+        const canFallbackToText =
+          err instanceof AdvisorError &&
+          (err.code === "INVALID_ARGUMENT" ||
+            (err.code === "CAPABILITY_UNAVAILABLE" &&
+              /unexpected property 'format'|invalid arguments/i.test(err.message)));
+        if (!canFallbackToText) {
+          throw err;
+        }
+      }
+    }
+
+    if (!progress) {
+      const text = await this.callReadOnlyTool(live.endpoint, "mc_quests", {
+        ...(player?.name ? { player: player.name } : {}),
+        limit: 500,
+        locale: "zh_cn",
+      });
+      const snbtMeta = this.loadSnbtQuestMetaCached(live.endpoint.instancePath);
+      progress = parseAimQuestsText(text, snbtMeta);
+    }
 
     return {
       worldId: live.worldId,
@@ -2319,6 +2477,64 @@ export class AimMcpDataSource implements GameDataSource {
       source: live.source,
       sampledAt: live.sampledAt,
       data: progress,
+    };
+  }
+
+  async privateQuestAction(
+    input: PrivateQuestBridgeInput
+  ): Promise<DataEnvelope<PrivateQuestBridgeResult>> {
+    const live = await this.getLiveContext(input.sessionId);
+    const { toolNames } = await this.getKnowledgeCached(live.endpoint, live.sessionId);
+    if (!toolNames.has("mc_quests") || !toolNames.has("mc_private_quests") || live.source !== "native_bridge") {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        'FTB Quests private chapter management ("mc_private_quests") is unavailable in the active Minecraft instance. You can provide planning suggestions in chat instead.'
+      );
+    }
+
+    const player = live.status.players?.[0];
+    const args: Record<string, unknown> = { action: input.action };
+    if (player?.name) args.player = player.name;
+    if (input.locale !== undefined) args.locale = input.locale;
+    if (input.chapterTitle !== undefined) args.chapterTitle = input.chapterTitle;
+    if (input.quests !== undefined) args.quests = input.quests;
+    if (input.questId !== undefined) args.questId = input.questId;
+    if (input.questKey !== undefined) args.questKey = input.questKey;
+    if (input.taskId !== undefined) args.taskId = input.taskId;
+    if (input.confirmed !== undefined) args.confirmed = input.confirmed;
+    if (input.expectedDefinitionHash !== undefined) {
+      args.expectedDefinitionHash = input.expectedDefinitionHash;
+    }
+
+    const rawText = await this.callPrivateQuestTool(live.endpoint, "mc_private_quests", args);
+    let parsed: PrivateQuestBridgeResult;
+    try {
+      parsed = JSON.parse(rawText) as PrivateQuestBridgeResult;
+    } catch (err) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        `Failed to parse mc_private_quests response: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AdvisorError(
+        "CAPABILITY_UNAVAILABLE",
+        "mc_private_quests returned non-object JSON payload"
+      );
+    }
+
+    const after = await this.getLiveContext(live.sessionId);
+    if (after.worldId !== live.worldId || after.sessionId !== live.sessionId) {
+      throw new AdvisorError("SESSION_EXPIRED", "World or session changed during private quest operation.");
+    }
+
+    return {
+      worldId: after.worldId,
+      sessionId: after.sessionId,
+      dataRevision: after.dataRevision,
+      source: after.source,
+      sampledAt: after.sampledAt,
+      data: parsed,
     };
   }
 

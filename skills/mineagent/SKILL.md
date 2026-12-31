@@ -48,6 +48,8 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 | 玩家明确说「别记」 | 严禁调用 `playlog_edit(action="note"/"save_summary")` 或写入主记忆源；若本局需要作废已有草稿，调 `playlog_edit(action="skip", reason="user_do_not_record")`（在线省略 `targetSessionId` 仅清空并跳过**当前活跃会话**，完整保留历史 `pending_summary`）；若要跳过某条历史待总结，必须显式传入其 `targetSessionId`。 |
 | 正常退出世界后收到 `playlog_pending_summary` 通知且 Bridge 已离线 | 可直接携通知给出的已核实 `worldId` 与 `targetSessionId` 调用 `playlog_list` 读取草稿并调用 `playlog_edit(action="save_summary")` 立即落盘（`offlineMode: true`；离线模式下拒绝 `note` 和跨档写入）；若宿主无法主动唤起，则保留至下次重连同一存档自动补记。 |
 | 「接着上次」「帮我设计产线」 | 先读当前目标、已有设施与建设偏好，再按需查询历史记录、`playlog_list`、`quest_plan_path` 与当前生效 `recipe_lookup`。 |
+| 「我想全自动生产钻石」等私人目标拆解 | 先调 `quest_plan_path` 读当前进度（含原整合包任务 ID）；若 `capabilities` 含 `"quests.private"`，调 `quest_private_manage(action="upsert")` 写入 FTB Quests 的 MineAgent 专属章节（可自动检测目标用 `item` 任务，不可自动检测目标用 `checkmark` 任务并把可观察验收条件写进 `description`；重试复用专属章节与稳定 key/title 防重）。**禁止另存独立进度清单**；缺少 FTB Quests 时如实提示能力缺失，改在对话内给出规划建议。 |
+| 「产线完成了吗」「帮我验收一下 / 代勾」 | 先调 `quest_private_manage(action="get")` 或 `quest_plan_path(privateOnly=true)` 读取任务描述（只读，不改变进度），按条件调 `region_inspect`、`world_inspect_block`、`storage_get_inventory`、`storage_network_list`/`jobs` 等可用工具逐条取证，明确区分「已核实事实」与「仍需玩家检查的部分」（仅库存有钻石不能证明产线持续运行）。仅在证据充分（`evidenceSummary` 非空且 `unverifiedChecks` 为空）且玩家明确同意后，才对专属章节内的指定 `checkmark` 任务走 `quest_private_manage(action="complete_checkmark")` 两步单次令牌确认并回读 FTB 确认结果。 |
 | 「为什么放弃核电」「上次为什么换线」 | 检索当前 `worldId` 的历史决定与原因，回答时标明已知时间与依据。 |
 | 假设、讨论中选项、尚未被采纳的建议、玩家说「别记」 | 留在当前对话讨论，**零主动记忆写入**。 |
 | 「上次说错了，只有一台」vs「昨天拆了一台」 | 两者均更新当前数量；前者更正误报条目（不伪造拆建事件），后者记录真实变化及拆除原因。 |
@@ -70,7 +72,7 @@ description: Minecraft 单机整合包参谋。处理存档/会话核对、配�
 
 - **记忆管理与世界档案**：选定 4 级记忆方式、读写 `.mineagent/worlds/<worldId>/WORLD.md`、Hindsight `mineagent-<worldId>` 分库、纠错/恢复与跨档复用边界 → 读取 [`references/memory.md`](references/memory.md)。
 - **配方、区域库存与 BOM 算料**：配方分页与版本绑定、库存覆盖（`scope="nearby"|"regions"`、`includePlayer`、`omittedScopeReasons`）、`makeItemKey`、单次/持久 `preferredRecipes` 与 M9.3 不确定性表达（`provisional_partial` / `unknown_inventory` / `unresolved_recipes`） → 读取 [`references/crafting.md`](references/crafting.md)。
-- **任务、分区与地图联动规划**：`quest_plan_path` 过滤、`all`/`any` 分支、Java long 字符串 ID 保真、无任务降级，以及 `region_list`/`region_edit`/`ui_map_overlay`（含 `ui_highlight` 无地图降级与指纹冲突隔离） → 读取 [`references/planning.md`](references/planning.md)。
+- **任务、分区与地图联动规划**：`quest_plan_path` 过滤（含 `privateOnly`）、`all`/`any` 分支、Java long 字符串 ID 保真、无任务降级、私人任务线（`quest_private_manage` 专属章节管理与产线验收两步安全代勾），以及 `region_list`/`region_edit`/`ui_map_overlay`（含 `ui_highlight` 无地图降级与指纹冲突隔离） → 读取 [`references/planning.md`](references/planning.md)。
 - **机器、区域设备与产线排障**：核对当前能力边界（含 `world.inspect_block`、`world.inspect_area`、`player.equipment`、`world.run_command`）、单方块与 `region_inspect`（`position_adjacent` vs `verified_connected`）、`world_run_command` 单机两级安全边界、标准非破坏性排查顺序与闭环更新档案 → 读取 [`references/diagnosis.md`](references/diagnosis.md)。
 
 ## 统一错误码应对

@@ -5,12 +5,15 @@ import dev.mineagent.bridge.client.ClientApi;
 import dev.mineagent.bridge.pattern.PatternOutputter;
 import dev.mineagent.bridge.client.PatternOutputterScreen;
 import dev.mineagent.bridge.util.Dist2;
+import net.minecraft.server.level.ServerLevel;
+import net.neoforged.bus.api.EventPriority;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.OnDatapackSyncEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
@@ -41,6 +44,26 @@ public final class MineAgentMod {
             MineAgentBridge.LOG.info("[mineagent] world loaded: {}", event.getServer().overworld().dimension().location());
             MineAgentBridge.reloadConfig();
         });
+        bus.addListener(EventPriority.LOWEST, (ServerStartedEvent event) ->
+                QuestSupport.onServerStarted(event.getServer()));
+
+        bus.addListener((ServerTickEvent.Post event) ->
+                QuestSupport.onServerTick(event.getServer()));
+
+        bus.addListener(EventPriority.HIGHEST, (LevelEvent.Save event) -> {
+            if (event.getLevel() instanceof ServerLevel sl) {
+                QuestSupport.onBeforeLevelSave(sl.getServer());
+            }
+        });
+
+        bus.addListener(EventPriority.HIGHEST, (ServerStoppingEvent event) -> {
+            // Capture final progress before detaching the private chapter for FTB's save.
+            try {
+                PlaySessionTracker.onServerStopping(event.getServer());
+            } finally {
+                QuestSupport.onServerStopping(event.getServer());
+            }
+        });
 
         bus.addListener((PlayerEvent.PlayerLoggedInEvent event) -> {
             if (event.getEntity() instanceof ServerPlayer sp && GameBridge.running()) {
@@ -61,9 +84,7 @@ public final class MineAgentMod {
         });
 
         bus.addListener((ServerStoppingEvent event) -> {
-            // 1. Finalize and atomically persist session exit event while server and world state are still attached.
-            PlaySessionTracker.onServerStopping(event.getServer());
-            // 2. Clear scan continuations and client UI overlays.
+            // Clear scan continuations and client UI overlays.
             NearbyScanner.clearContinuations();
             RegionScanner.clearContinuations();
             ClientApi client = ClientSupport.get();
@@ -71,7 +92,7 @@ public final class MineAgentMod {
                 client.clearHighlights();
             }
             MapSupport.clearJourneyMapOverlays();
-            // 3. Withdraw discovery pointer before detaching the server facade.
+            // Withdraw discovery pointer before detaching the server facade.
             BridgeDiscovery.withdraw();
             GameBridge.detach();
         });
