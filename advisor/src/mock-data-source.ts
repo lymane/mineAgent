@@ -2183,18 +2183,40 @@ export class MockDataSource implements GameDataSource {
           declaredBatchKeys.add(reqKey);
         }
         const normTitle = spec.title.trim().toLowerCase().replace(/\s+/g, " ");
-        const existingById = spec.id ? ch.quests.find((q) => q.id === spec.id) : undefined;
-        if (spec.id && !existingById && packNodes.some((n) => n.id === spec.id)) {
-          throw new AdvisorError("INVALID_ARGUMENT", `Cannot modify pack quest ${spec.id}.`);
+        let existing: MockPrivateQuestState | undefined;
+        if (spec.id) {
+          const existingById = ch.quests.find((q) => q.id === spec.id);
+          if (!existingById) {
+            if (packNodes.some((n) => n.id === spec.id)) {
+              throw new AdvisorError("INVALID_ARGUMENT", `Cannot modify pack quest ${spec.id}.`);
+            }
+            throw new AdvisorError(
+              "NOT_FOUND",
+              `Private quest id "${spec.id}" not found (it may have been removed); omit id to create a new quest.`
+            );
+          }
+          if (reqKey) {
+            const existingByKey = ch.quests.find((q) => q.key === reqKey);
+            if (existingByKey && existingByKey.id !== existingById.id) {
+              throw new AdvisorError("INVALID_ARGUMENT", "Quest id and key refer to different private quests.");
+            }
+          }
+          existing = existingById;
+        } else if (reqKey) {
+          existing = ch.quests.find((q) => q.key === reqKey);
+          // Explicit key mismatch creates a new quest instead of overwriting another quest with the same title.
+        } else {
+          const titleMatches = ch.quests.filter(
+            (q) => q.title.trim().toLowerCase().replace(/\s+/g, " ") === normTitle
+          );
+          if (titleMatches.length > 1) {
+            throw new AdvisorError(
+              "INVALID_ARGUMENT",
+              `Multiple private quests share title "${spec.title}"; specify key or id.`
+            );
+          }
+          existing = titleMatches[0];
         }
-        const existingByKey = reqKey ? ch.quests.find((q) => q.key === reqKey) : undefined;
-        if (existingById && existingByKey && existingById.id !== existingByKey.id) {
-          throw new AdvisorError("INVALID_ARGUMENT", "Quest id and key refer to different private quests.");
-        }
-        let existing =
-          existingById ??
-          existingByKey ??
-          ch.quests.find((q) => q.title.trim().toLowerCase().replace(/\s+/g, " ") === normTitle);
         if (existing && touchedQuestIds.has(existing.id)) {
           throw new AdvisorError("INVALID_ARGUMENT", `Duplicate quest target in upsert batch: ${existing.id}`);
         }

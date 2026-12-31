@@ -1129,4 +1129,130 @@ describe("LYM-13 private FTB Quests chapter management", () => {
       );
     }
   });
+
+  it("rejects stale quest id, preserves distinct keys sharing a title, stays idempotent on same key, and flags ambiguous title-only updates", async () => {
+    const source = new MockDataSource("default");
+    const service = new AdvisorService(source, undefined, { enablePrivateQuestTools: true });
+    const profile = await service.packGetProfile();
+    const packPrereqId = "7382910485719283745";
+
+    // 1. Create A ("备料", line_a, 5 diamonds), capture A.id, then remove A.
+    const createdA = await service.questPrivateManage({
+      action: "upsert",
+      sessionId: profile.sessionId,
+      quests: [
+        {
+          key: "line_a",
+          title: "备料",
+          tasks: [{ type: "item", itemId: "minecraft:diamond", count: 5, consumeItems: false }],
+        },
+      ],
+    });
+    const staleIdA = createdA.data.quests[0]!.id;
+    await service.questPrivateManage({
+      action: "remove",
+      sessionId: profile.sessionId,
+      questId: staleIdA,
+      questKey: "line_a",
+    });
+
+    // 2. Create B ("备料", line_b, 60 diamonds, with pack prereq) and complete B manually.
+    const createdB = await service.questPrivateManage({
+      action: "upsert",
+      sessionId: profile.sessionId,
+      quests: [
+        {
+          key: "line_b",
+          title: "备料",
+          dependencies: [packPrereqId],
+          tasks: [{ type: "item", itemId: "minecraft:diamond", count: 60, consumeItems: false }],
+        },
+      ],
+    });
+    const questB = createdB.data.quests[0]!;
+    assert.equal(source.completeMockQuestManually(questB.id), true);
+
+    // 3. Retry upsert with deleted A.id + key=line_a + 5 diamonds -> MUST fail NOT_FOUND and leave B untouched.
+    await assert.rejects(
+      () =>
+        service.questPrivateManage({
+          action: "upsert",
+          sessionId: profile.sessionId,
+          quests: [
+            {
+              id: staleIdA,
+              key: "line_a",
+              title: "备料",
+              tasks: [{ type: "item", itemId: "minecraft:diamond", count: 5, consumeItems: false }],
+            },
+          ],
+        }),
+      (err: unknown) => (err as { code?: string }).code === "NOT_FOUND"
+    );
+
+    const afterStale = await service.questPrivateManage({ action: "get", sessionId: profile.sessionId });
+    assert.equal(afterStale.data.quests.length, 1);
+    const bAfterStale = afterStale.data.quests[0]!;
+    assert.equal(bAfterStale.id, questB.id);
+    assert.equal(bAfterStale.key, "line_b");
+    assert.equal(bAfterStale.tasks![0]!.count, 60);
+    assert.deepEqual(bAfterStale.dependencies, [packPrereqId]);
+    assert.equal(bAfterStale.completed, true);
+
+    // 4. Omit id, pass explicit new key=line_a with same title "备料" -> MUST create A alongside B, never overwrite B.
+    const createdANew = await service.questPrivateManage({
+      action: "upsert",
+      sessionId: profile.sessionId,
+      quests: [
+        {
+          key: "line_a",
+          title: "备料",
+          tasks: [{ type: "item", itemId: "minecraft:diamond", count: 5, consumeItems: false }],
+        },
+      ],
+    });
+    assert.equal(createdANew.data.quests.length, 2);
+    assert.deepEqual(createdANew.data.results?.map((r) => r.status), ["created"]);
+    const bCheck = createdANew.data.quests.find((q) => q.key === "line_b")!;
+    const aCheck = createdANew.data.quests.find((q) => q.key === "line_a")!;
+    assert.equal(bCheck.id, questB.id);
+    assert.equal(bCheck.tasks![0]!.count, 60);
+    assert.equal(bCheck.completed, true);
+    assert.notEqual(aCheck.id, questB.id);
+    assert.equal(aCheck.tasks![0]!.count, 5);
+    assert.equal(aCheck.completed, false);
+
+    // 5. Repeat upsert with same key=line_b -> idempotent unchanged, count stays 2.
+    const idempotentB = await service.questPrivateManage({
+      action: "upsert",
+      sessionId: profile.sessionId,
+      quests: [
+        {
+          key: "line_b",
+          title: "备料",
+          dependencies: [packPrereqId],
+          tasks: [{ type: "item", itemId: "minecraft:diamond", count: 60, consumeItems: false }],
+        },
+      ],
+    });
+    assert.equal(idempotentB.data.quests.length, 2);
+    assert.equal(idempotentB.data.applied, false);
+    assert.deepEqual(idempotentB.data.results?.map((r) => r.status), ["unchanged"]);
+
+    // 6. Title-only upsert when two quests share "备料" -> MUST reject ambiguous match.
+    await assert.rejects(
+      () =>
+        service.questPrivateManage({
+          action: "upsert",
+          sessionId: profile.sessionId,
+          quests: [
+            {
+              title: "备料",
+              tasks: [{ type: "item", itemId: "minecraft:diamond", count: 10, consumeItems: false }],
+            },
+          ],
+        }),
+      (err: unknown) => (err as { code?: string }).code === "INVALID_ARGUMENT"
+    );
+  });
 });

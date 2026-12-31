@@ -123,12 +123,6 @@ public final class QuestApiImpl implements QuestApi {
         ServerQuestFile file = ServerQuestFile.INSTANCE;
         if (file == null) return;
 
-        // Clear any legacy-NBT dirty flag set by pack load in non-editing mode so saveNow() never leaks private chapters.
-        if (!anyOnlinePlayerCanEdit(server, file) && isShouldSave(file)) {
-            MineAgentBridge.LOG.info("[mineagent] clearing initial FTB Quests shouldSave flag in non-editing mode to protect global pack files");
-            setShouldSave(file, false);
-        }
-
         LoadResult result = loadPrivateDef(server);
         if (result.state == LoadState.LOADED && result.def != null) {
             this.activeDef = result.def;
@@ -181,17 +175,22 @@ public final class QuestApiImpl implements QuestApi {
     @Override
     public void onBeforeLevelSave(MinecraftServer server) {
         ServerQuestFile file = ServerQuestFile.INSTANCE;
-        if (file == null || activeChapterId == 0L) return;
-        if (!isShouldSave(file)) return;
+        if (file == null || (activeChapterId == 0L && injectedTranslations.isEmpty())) return;
+        if (!isShouldSave(file) && !anyInjectedTranslationTableDirty(file)) return;
 
-        if (!anyOnlinePlayerCanEdit(server, file)) {
-            // Non-editing mode: block global config/ftbquests/quests/ writes; TeamData still saves independently.
-            setShouldSave(file, false);
-        } else {
-            // Editing mode: temporarily unmount the private chapter so only pack chapters are saved, then remount next tick.
-            unmountSilently(file);
-            pendingRemount = true;
+        // Preserve FTB's own shouldSave and TranslationTable.saveNeeded intent so legitimate pack edits
+        // (including edits made before turning off editing_mode) still persist to disk.
+        // Save per-save TeamData first, silently detach private objects/translations, and remount next tick.
+        for (TeamData td : file.getAllTeamData()) {
+            try {
+                td.saveIfChanged();
+            } catch (RuntimeException e) {
+                MineAgentBridge.LOG.warn("[mineagent] failed to save TeamData {} before save-time isolation: {}",
+                        td.getTeamId(), e.toString());
+            }
         }
+        unmountSilently(file);
+        pendingRemount = true;
     }
 
     @Override
@@ -199,8 +198,9 @@ public final class QuestApiImpl implements QuestApi {
         pendingMount = false;
         pendingRemount = false;
         ServerQuestFile file = ServerQuestFile.INSTANCE;
-        if (file != null) {
-            // Save all TeamData progress BEFORE unmounting so per-save FTB progress is never lost.
+        if (file != null && (activeChapterId != 0L || !injectedTranslations.isEmpty())) {
+            // Save all TeamData progress BEFORE unmounting so per-save FTB progress is never lost,
+            // while preserving FTB's own shouldSave / saveNeeded flags so pack edits persist on shutdown.
             for (TeamData td : file.getAllTeamData()) {
                 try {
                     td.saveIfChanged();
@@ -209,12 +209,7 @@ public final class QuestApiImpl implements QuestApi {
                             td.getTeamId(), e.toString());
                 }
             }
-            if (activeChapterId != 0L || !injectedTranslations.isEmpty()) {
-                unmountSilently(file);
-            }
-            if (!anyOnlinePlayerCanEdit(server, file)) {
-                setShouldSave(file, false);
-            }
+            unmountSilently(file);
         }
         activeDef = null;
         activeChapterId = 0L;
@@ -323,6 +318,10 @@ public final class QuestApiImpl implements QuestApi {
     public JsonObject queryGraph(String playerName, String chapterFilter, String locale, boolean privateOnly) {
         ServerQuestFile file = ServerQuestFile.INSTANCE;
         if (file == null) throw new IllegalStateException("quest file not loaded");
+        if (pendingRemount && activeDef != null && activeChapterId == 0L) {
+            pendingRemount = false;
+            mountAndSync(GameBridge.server(), file, activeDef, true);
+        }
         ServerPlayer player = GameBridge.player(playerName);
         TeamData data = file.getOrCreateTeamData(player);
         String effectiveLocale = normalizeLocale(locale);
@@ -397,6 +396,10 @@ public final class QuestApiImpl implements QuestApi {
 
         // Fail closed when private_quests.json is corrupted/unreadable; re-check so manual repair recovers automatically.
         ensurePrivateDefLoadedOrThrow(server, file);
+        if (pendingRemount && activeDef != null && activeChapterId == 0L) {
+            pendingRemount = false;
+            mountAndSync(server, file, activeDef, true);
+        }
 
         return switch (action) {
             case "get" -> buildPrivateSnapshot(file, data, locale, "get", null, null);
@@ -473,16 +476,14 @@ public final class QuestApiImpl implements QuestApi {
             }
         }
 
-        // First pass: create/match quest entries and build key/title -> questId maps.
+        // First pass: create/match quest entries and build id/key -> quest maps.
         Map<String, PrivateQuestDef> byKey = new LinkedHashMap<>();
         Map<Long, PrivateQuestDef> byId = new LinkedHashMap<>();
-        Map<String, PrivateQuestDef> byNormTitle = new HashMap<>();
         for (PrivateQuestDef existing : baseDef.quests) {
             byId.put(existing.id, existing);
             if (existing.key != null && !existing.key.isBlank()) {
                 byKey.put(existing.key.trim(), existing);
             }
-            byNormTitle.put(normalizeKeyText(existing.title), existing);
         }
 
         record ParsedSpec(
@@ -539,23 +540,44 @@ public final class QuestApiImpl implements QuestApi {
                 throw new IllegalArgumentException("INVALID_ARGUMENT: quests[" + i + "].tasks must be a non-empty array");
             }
 
-            PrivateQuestDef existingById = null;
+            PrivateQuestDef existing = null;
             if (reqIdStr != null && !reqIdStr.isBlank()) {
                 long parsedId = parseQuestIdStrict(reqIdStr);
-                existingById = byId.get(parsedId);
-                if (existingById == null && file.getBase(parsedId) != null) {
+                PrivateQuestDef existingById = byId.get(parsedId);
+                if (existingById == null) {
+                    if (file.getBase(parsedId) != null) {
+                        throw new IllegalArgumentException(
+                                "INVALID_ARGUMENT: cannot modify pack quest " + parsedId + "; only MineAgent private chapter quests may be updated");
+                    }
                     throw new IllegalArgumentException(
-                            "INVALID_ARGUMENT: cannot modify pack quest " + parsedId + "; only MineAgent private chapter quests may be updated");
+                            "NOT_FOUND: private quest id " + parsedId + " not found (it may have been removed); omit id to create a new quest");
                 }
-            }
-            PrivateQuestDef existingByKey = reqKey != null ? byKey.get(reqKey) : null;
-            if (existingById != null && existingByKey != null && existingById.id != existingByKey.id) {
-                throw new IllegalArgumentException(
-                        "INVALID_ARGUMENT: quest id and key refer to different private quests");
-            }
-            PrivateQuestDef existing = existingById != null ? existingById : existingByKey;
-            if (existing == null) {
-                existing = byNormTitle.get(normalizeKeyText(reqTitle));
+                if (reqKey != null) {
+                    PrivateQuestDef existingByKey = byKey.get(reqKey);
+                    if (existingByKey != null && existingByKey.id != existingById.id) {
+                        throw new IllegalArgumentException(
+                                "INVALID_ARGUMENT: quest id and key refer to different private quests");
+                    }
+                }
+                existing = existingById;
+            } else if (reqKey != null) {
+                existing = byKey.get(reqKey);
+                // When an explicit key does not match, create a new quest instead of overwriting another quest with the same title.
+            } else {
+                String normTitle = normalizeKeyText(reqTitle);
+                List<PrivateQuestDef> titleMatches = new ArrayList<>();
+                for (PrivateQuestDef candidate : baseDef.quests) {
+                    if (normalizeKeyText(candidate.title).equals(normTitle)) {
+                        titleMatches.add(candidate);
+                    }
+                }
+                if (titleMatches.size() > 1) {
+                    throw new IllegalArgumentException(
+                            "INVALID_ARGUMENT: multiple private quests share title '" + reqTitle + "'; specify key or id");
+                }
+                if (titleMatches.size() == 1) {
+                    existing = titleMatches.get(0);
+                }
             }
             if (existing != null && !touchedQuestIds.add(existing.id)) {
                 throw new IllegalArgumentException(
@@ -584,7 +606,6 @@ public final class QuestApiImpl implements QuestApi {
                 baseDef.quests.add(qd);
                 byId.put(qd.id, qd);
                 byKey.put(qd.key, qd);
-                byNormTitle.put(normalizeKeyText(qd.title), qd);
                 touchedQuestIds.add(qd.id);
             } else {
                 qd = existing;
@@ -604,7 +625,6 @@ public final class QuestApiImpl implements QuestApi {
                     qd.x = reqX;
                     qd.y = reqY;
                 }
-                byNormTitle.put(normalizeKeyText(qd.title), qd);
             }
             keyToQuestId.put(qd.key, qd.id);
 
@@ -1387,9 +1407,6 @@ public final class QuestApiImpl implements QuestApi {
         });
 
         file.clearCachedData();
-        if (!anyOnlinePlayerCanEdit(server, file)) {
-            setShouldSave(file, false);
-        }
         if (syncPlayers) {
             broadcastQuestSync(server, file);
         }
@@ -1531,24 +1548,20 @@ public final class QuestApiImpl implements QuestApi {
         }
     }
 
-    private static void setShouldSave(ServerQuestFile file, boolean value) {
-        if (SERVER_SHOULD_SAVE_FIELD == null) return;
-        try {
-            SERVER_SHOULD_SAVE_FIELD.setBoolean(file, value);
-        } catch (IllegalAccessException ignored) {
-            // ignore
+    private boolean anyInjectedTranslationTableDirty(ServerQuestFile file) {
+        if (injectedTranslations.isEmpty() || TRANSLATION_SAVE_NEEDED_FIELD == null) {
+            return false;
         }
-    }
-
-    private static boolean anyOnlinePlayerCanEdit(MinecraftServer server, ServerQuestFile file) {
-        if (server == null || file == null) return false;
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        Map<String, TranslationTable> tables = getTranslationMap(file.getTranslationManager());
+        if (tables == null) return false;
+        for (String loc : injectedTranslations.keySet()) {
+            TranslationTable table = tables.get(loc);
+            if (table == null) continue;
             try {
-                TeamData td = file.getOrCreateTeamData(player);
-                if (td != null && td.getCanEdit(player)) {
+                if (TRANSLATION_SAVE_NEEDED_FIELD.getBoolean(table)) {
                     return true;
                 }
-            } catch (RuntimeException ignored) {
+            } catch (IllegalAccessException ignored) {
                 // ignore
             }
         }
