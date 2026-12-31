@@ -64,13 +64,18 @@ public final class DiagnosisPonderUI extends PonderUI {
     @Override
     protected void init() {
         acquirePlayerEnhancements();
-        super.init();
-        if (!started) {
-            started = true;
-            PonderScene scene = compiled.scene();
-            if (scene != null) {
-                scene.begin();
+        try {
+            super.init();
+            if (!started) {
+                started = true;
+                PonderScene scene = compiled.scene();
+                if (scene != null) {
+                    scene.begin();
+                }
             }
+        } catch (Throwable t) {
+            releasePlayerEnhancements();
+            throw t;
         }
     }
 

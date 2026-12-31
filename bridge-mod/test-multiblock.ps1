@@ -48,3 +48,21 @@ Write-Host "Running FluidTankValidatorTest..." -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) {
     throw "FluidTankValidatorTest failed with exit code $LASTEXITCODE"
 }
+
+Write-Host "Running StructureCaptureOfflineTest..." -ForegroundColor Cyan
+& "$jdk\bin\java.exe" -cp $testClasses dev.mineagent.bridge.multiblock.StructureCaptureOfflineTest
+if ($LASTEXITCODE -ne 0) {
+    throw "StructureCaptureOfflineTest failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Running CreateTankAdapterTest..." -ForegroundColor Cyan
+& "$jdk\bin\java.exe" -cp $testClasses dev.mineagent.bridge.multiblock.CreateTankAdapterTest
+if ($LASTEXITCODE -ne 0) {
+    throw "CreateTankAdapterTest failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Running DiagnosisLifecycleTest..." -ForegroundColor Cyan
+& "$jdk\bin\java.exe" -cp $testClasses dev.mineagent.bridge.multiblock.DiagnosisLifecycleTest
+if ($LASTEXITCODE -ne 0) {
+    throw "DiagnosisLifecycleTest failed with exit code $LASTEXITCODE"
+}

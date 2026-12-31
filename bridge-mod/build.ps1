@@ -190,6 +190,8 @@ if ($SkipMissingCreateMods) {
         Write-Host "Using Create jar: $($createJar.Name)" -ForegroundColor DarkGray
         $extractedPonderJar = Extract-JarJarEntry $createJar.FullName 'META-INF/jarjar/ponder-neoforge-*.jar' $depJars
         if ($extractedPonderJar) {
+            # Create's FluidTankBlockEntity extends Ponder's VirtualBlockEntity even when playback adapter is skipped.
+            $classpathJars += $extractedPonderJar
             Write-Host "Extracted Ponder jar from Create: $(Split-Path $extractedPonderJar -Leaf)" -ForegroundColor DarkGray
         }
         $extractedFlywheelJar = Extract-JarJarEntry $createJar.FullName 'META-INF/jarjar/flywheel-neoforge-*.jar' $depJars
@@ -239,7 +241,9 @@ if ($SkipMissingPonderMods) {
         $ponderJar = Extract-JarJarEntry $resolvedPondererLib 'META-INF/jarjar/*ponder*.jar' $depJars
     }
     if ($ponderJar) {
-        $classpathJars += $ponderJar
+        if ($classpathJars -notcontains $ponderJar) {
+            $classpathJars += $ponderJar
+        }
         $hasPonderJar = $true
         Write-Host "Using Ponder jar: $(Split-Path $ponderJar -Leaf)" -ForegroundColor DarkGray
     }

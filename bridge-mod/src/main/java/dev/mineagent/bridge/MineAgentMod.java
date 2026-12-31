@@ -2,6 +2,7 @@
 package dev.mineagent.bridge;
 
 import dev.mineagent.bridge.client.ClientApi;
+import dev.mineagent.bridge.client.MultiblockClientHooks;
 import dev.mineagent.bridge.pattern.PatternOutputter;
 import dev.mineagent.bridge.client.PatternOutputterScreen;
 import dev.mineagent.bridge.util.Dist2;
@@ -24,7 +25,10 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 public final class MineAgentMod {
     public MineAgentMod(IEventBus modEventBus, ModContainer container) {
         PatternOutputter.register(modEventBus);
-        if (Dist2.isClient()) PatternOutputterScreen.register(modEventBus);
+        if (Dist2.isClient()) {
+            PatternOutputterScreen.register(modEventBus);
+            MultiblockClientHooks.register(modEventBus);
+        }
         try {
             BridgeConfig.load(Dist2.configDir());
             MineAgentBridge.LOG.info("[mineagent] v{} starting on {}", MineAgentBridge.VERSION, Dist2.string());
@@ -41,6 +45,7 @@ public final class MineAgentMod {
         IEventBus bus = NeoForge.EVENT_BUS;
         bus.addListener((ServerStartedEvent event) -> {
             GameBridge.attach(event.getServer());
+            MultiblockDiagnosisManager.onServerStarted(event.getServer());
             PlaySessionTracker.onServerStarted(event.getServer(), GameBridge.worldSessionId());
             MineAgentBridge.LOG.info("[mineagent] world loaded: {}", event.getServer().overworld().dimension().location());
             MineAgentBridge.reloadConfig();
@@ -75,19 +80,28 @@ public final class MineAgentMod {
         bus.addListener((PlayerEvent.PlayerLoggedOutEvent event) -> {
             if (event.getEntity() instanceof ServerPlayer sp && GameBridge.running()) {
                 PlaySessionTracker.onPlayerLoggedOut(sp);
+                MultiblockDiagnosisManager.invalidate("player_logged_out");
+            }
+        });
+
+        bus.addListener((PlayerEvent.PlayerChangedDimensionEvent event) -> {
+            if (event.getEntity() instanceof ServerPlayer && GameBridge.running()) {
+                MultiblockDiagnosisManager.invalidate("dimension_changed");
             }
         });
 
         bus.addListener((ServerTickEvent.Post event) -> {
             if (GameBridge.running()) {
+                MultiblockDiagnosisManager.onServerTick(event.getServer());
                 PlaySessionTracker.onServerTick(event.getServer());
             }
         });
 
         bus.addListener((ServerStoppingEvent event) -> {
-            // Clear scan continuations and client UI overlays.
+            // Clear scan continuations, diagnosis records, and client UI overlays.
             NearbyScanner.clearContinuations();
             RegionScanner.clearContinuations();
+            MultiblockDiagnosisManager.invalidate("server_stopping");
             ClientApi client = ClientSupport.get();
             if (client != null) {
                 client.clearHighlights();
@@ -103,6 +117,7 @@ public final class MineAgentMod {
             // event.getPlayer() == null indicates a broadcast /reload sync to all players.
             if (event.getPlayer() == null && GameBridge.running()) {
                 int rev = GameBridge.bumpDataRevision();
+                MultiblockDiagnosisManager.invalidate("datapack_reload");
                 PlaySessionTracker.onDataRevisionChanged(rev);
                 MineAgentBridge.LOG.info("[mineagent] datapack reload detected; dataRevision={}", rev);
             }

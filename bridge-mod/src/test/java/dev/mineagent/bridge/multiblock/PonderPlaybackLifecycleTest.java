@@ -5,7 +5,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pure JDK 21 offline regression tests for LYM-23:
@@ -66,6 +70,11 @@ public final class PonderPlaybackLifecycleTest {
         test("tracked_streams_and_cleanup", PonderPlaybackLifecycleTest::trackedStreamsAndCleanup);
         test("lifecycle_compile_open_replay_close_recompile", PonderPlaybackLifecycleTest::lifecycleFullFlow);
         test("lifecycle_compile_failure_releases_and_records_error", PonderPlaybackLifecycleTest::lifecycleCompileFailure);
+        test("present_cancelled_rolls_back_and_allows_retry", PonderPlaybackLifecycleTest::presentCancelledRollsBackAndAllowsRetry);
+        test("present_replaced_preserves_replacement_and_newer_session", PonderPlaybackLifecycleTest::presentReplacedPreservesNewerSession);
+        test("present_exception_rolls_back_and_recovers", PonderPlaybackLifecycleTest::presentExceptionRollsBackAndRecovers);
+        test("present_compile_only_open_screen_false_preserved", PonderPlaybackLifecycleTest::presentCompileOnlyPreserved);
+        test("guarded_client_runner_blocks_late_tasks_after_timeout_and_interrupt", PonderPlaybackLifecycleTest::guardedRunnerBlocksLateTasks);
         test("section_62_fixture_coordinates_and_steps", PonderPlaybackLifecycleTest::section62Fixture);
 
         System.out.println("SUMMARY: passed=" + passed + " failed=" + failed);
@@ -221,6 +230,262 @@ public final class PonderPlaybackLifecycleTest {
         assertEquals(null, lc.stats().lastError(), "lastError cleared");
         assertTrue(lc.notifySessionClosed(ok), "notifySessionClosed closes active handle");
         assertEquals(1, ok.closeCalls.get(), "ok session closed");
+    }
+
+    private static void presentCancelledRollsBackAndAllowsRetry() {
+        DiagnosisStructureRegistry reg = new DiagnosisStructureRegistry();
+        RecordingSink sink = new RecordingSink();
+        DiagnosisPlaybackLifecycle<FakeSession> lc = new DiagnosisPlaybackLifecycle<>(reg, sink);
+        StructureSnapshot snap = sampleSnapshot();
+        AtomicReference<FakeSession> firstRef = new AtomicReference<>();
+
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> cancelled = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_001",
+                snap,
+                () -> new byte[] { 1 },
+                () -> {
+                    FakeSession fs = new FakeSession();
+                    firstRef.set(fs);
+                    return fs;
+                },
+                true,
+                (handle, open) -> DiagnosisPlaybackLifecycle.PresentationOutcome.CANCELLED);
+
+        assertFalse(cancelled.ok(), "cancelled presentation must fail");
+        assertFalse(cancelled.opened(), "cancelled presentation must not report opened");
+        assertEquals(DiagnosisPlaybackLifecycle.PresentationOutcome.CANCELLED, cancelled.outcome(), "outcome CANCELLED");
+        assertEquals("ponder_screen_open_cancelled", cancelled.failureReason(), "cancelled reason");
+        assertEquals(1, firstRef.get().closeCalls.get(), "cancelled handle closed once");
+        assertEquals(0, lc.stats().activeSessionCount(), "no active session left");
+        assertFalse(reg.contains("mineagent:diagnosis/snap_001"), "structure unregistered on rollback");
+        assertTrue(sink.ready, "engine readiness stays healthy after UI cancel");
+
+        // Retry succeeds cleanly.
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> ok = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_001",
+                snap,
+                () -> new byte[] { 2 },
+                FakeSession::new,
+                true,
+                (handle, open) -> DiagnosisPlaybackLifecycle.PresentationOutcome.MOUNTED);
+        assertTrue(ok.ok() && ok.opened(), "retry opens cleanly");
+        assertEquals(DiagnosisPlaybackLifecycle.PresentationOutcome.MOUNTED, ok.outcome(), "outcome MOUNTED");
+        assertEquals(1, lc.stats().activeSessionCount(), "retry active session = 1");
+        assertTrue(reg.contains("mineagent:diagnosis/snap_001"), "retry structure registered");
+    }
+
+    private static void presentReplacedPreservesNewerSession() {
+        DiagnosisStructureRegistry reg = new DiagnosisStructureRegistry();
+        RecordingSink sink = new RecordingSink();
+        DiagnosisPlaybackLifecycle<FakeSession> lc = new DiagnosisPlaybackLifecycle<>(reg, sink);
+        StructureSnapshot snap = sampleSnapshot();
+
+        // Case 1: External screen replaces ours without touching lifecycle.
+        FakeSession extSession = new FakeSession();
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> replacedExt = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_ext",
+                snap,
+                () -> new byte[] { 1 },
+                () -> extSession,
+                true,
+                (handle, open) -> DiagnosisPlaybackLifecycle.PresentationOutcome.REPLACED);
+        assertFalse(replacedExt.ok(), "replaced must fail");
+        assertEquals("ponder_screen_open_replaced", replacedExt.failureReason(), "replaced reason");
+        assertEquals(1, extSession.closeCalls.get(), "replaced session closed once");
+        assertEquals(0, lc.stats().activeSessionCount(), "no leftover active session");
+        assertFalse(reg.contains("mineagent:diagnosis/snap_ext"), "replaced structure unregistered");
+
+        // Case 2: Re-entrant newer session H2 replaces H1 (same resourceId) during H1 presentation.
+        FakeSession h1 = new FakeSession();
+        FakeSession h2 = new FakeSession();
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> res1 = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_same",
+                snap,
+                () -> new byte[] { 1 },
+                () -> h1,
+                true,
+                (handle, open) -> {
+                    DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> res2 = lc.compileAndPresent(
+                            "mineagent:diagnosis/snap_same",
+                            snap,
+                            () -> new byte[] { 2 },
+                            () -> h2,
+                            true,
+                            (h, o) -> DiagnosisPlaybackLifecycle.PresentationOutcome.MOUNTED);
+                    assertTrue(res2.ok(), "newer session H2 mounted");
+                    return DiagnosisPlaybackLifecycle.PresentationOutcome.REPLACED;
+                });
+
+        assertFalse(res1.ok(), "superseded H1 reports failure");
+        assertEquals(1, h1.closeCalls.get(), "H1 closed exactly once");
+        assertEquals(0, h2.closeCalls.get(), "newer H2 untouched");
+        assertEquals(h2, lc.activeHandle(), "H2 remains active handle");
+        assertEquals(1, lc.stats().activeSessionCount(), "active count = 1 for H2");
+        assertTrue(reg.contains("mineagent:diagnosis/snap_same"), "H2 structure preserved in registry");
+    }
+
+    private static void presentExceptionRollsBackAndRecovers() {
+        DiagnosisStructureRegistry reg = new DiagnosisStructureRegistry();
+        RecordingSink sink = new RecordingSink();
+        DiagnosisPlaybackLifecycle<FakeSession> lc = new DiagnosisPlaybackLifecycle<>(reg, sink);
+        StructureSnapshot snap = sampleSnapshot();
+        FakeSession failingSession = new FakeSession();
+
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> failedPres = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_err",
+                snap,
+                () -> new byte[] { 1 },
+                () -> failingSession,
+                true,
+                (handle, open) -> {
+                    throw new IllegalStateException("ui_init_boom");
+                });
+
+        assertFalse(failedPres.ok(), "exception fails presentation");
+        assertFalse(failedPres.opened(), "exception must not report opened");
+        assertEquals(DiagnosisPlaybackLifecycle.PresentationOutcome.FAILED, failedPres.outcome(), "outcome FAILED");
+        assertTrue(failedPres.failureReason().contains("ui_init_boom"), "exception message kept");
+        assertEquals(1, failingSession.closeCalls.get(), "failing session closed once");
+        assertEquals(0, lc.stats().activeSessionCount(), "no active session after exception");
+        assertFalse(reg.contains("mineagent:diagnosis/snap_err"), "structure removed after exception");
+        assertTrue(sink.ready, "engine readiness preserved for recovery");
+
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> recovered = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_err",
+                snap,
+                () -> new byte[] { 2 },
+                FakeSession::new,
+                true,
+                (handle, open) -> DiagnosisPlaybackLifecycle.PresentationOutcome.MOUNTED);
+        assertTrue(recovered.ok() && recovered.opened(), "recovery open succeeds");
+    }
+
+    private static void presentCompileOnlyPreserved() {
+        DiagnosisStructureRegistry reg = new DiagnosisStructureRegistry();
+        RecordingSink sink = new RecordingSink();
+        DiagnosisPlaybackLifecycle<FakeSession> lc = new DiagnosisPlaybackLifecycle<>(reg, sink);
+        StructureSnapshot snap = sampleSnapshot();
+        FakeSession compileOnly = new FakeSession();
+
+        DiagnosisPlaybackLifecycle.PresentationResult<FakeSession> res = lc.compileAndPresent(
+                "mineagent:diagnosis/snap_headless",
+                snap,
+                () -> new byte[] { 1 },
+                () -> compileOnly,
+                false,
+                (handle, open) -> {
+                    assertFalse(open, "openScreen=false passed through");
+                    return DiagnosisPlaybackLifecycle.PresentationOutcome.SKIPPED;
+                });
+
+        assertTrue(res.ok(), "compile-only ok");
+        assertFalse(res.opened(), "compile-only opened=false");
+        assertEquals(DiagnosisPlaybackLifecycle.PresentationOutcome.SKIPPED, res.outcome(), "outcome SKIPPED");
+        assertEquals(1, lc.stats().activeSessionCount(), "compile-only handle stays active until closed");
+        assertTrue(lc.closeActive(), "compile-only closes cleanly");
+        assertEquals(1, compileOnly.closeCalls.get(), "compile-only handle closed once");
+    }
+
+    private static void guardedRunnerBlocksLateTasks() throws Exception {
+        // 1. Timeout cancels queued task before it is released.
+        List<Runnable> queue1 = new ArrayList<>();
+        AtomicInteger runs1 = new AtomicInteger();
+        DiagnosisPlaybackLifecycle.GuardedRunResult<String> timedOut = DiagnosisPlaybackLifecycle.runGuarded(
+                false,
+                queue1::add,
+                () -> {
+                    runs1.incrementAndGet();
+                    return "late";
+                },
+                50L);
+        assertTrue(timedOut.timedOut(), "must time out");
+        assertFalse(timedOut.completed(), "timed out not completed");
+        assertEquals(0, runs1.get(), "not run before release");
+        for (Runnable r : queue1) {
+            r.run();
+        }
+        assertEquals(0, runs1.get(), "late task must NOT execute after timeout");
+
+        // 2. Interrupt cancels queued task and restores interrupt flag.
+        List<Runnable> queue2 = new ArrayList<>();
+        AtomicInteger runs2 = new AtomicInteger();
+        CountDownLatch queued = new CountDownLatch(1);
+        AtomicBoolean interruptRestored = new AtomicBoolean(false);
+        AtomicBoolean wasInterrupted = new AtomicBoolean(false);
+        Thread waiter = new Thread(() -> {
+            DiagnosisPlaybackLifecycle.GuardedRunResult<String> res = DiagnosisPlaybackLifecycle.runGuarded(
+                    false,
+                    r -> {
+                        queue2.add(r);
+                        queued.countDown();
+                    },
+                    () -> {
+                        runs2.incrementAndGet();
+                        return "interrupted_late";
+                    },
+                    5_000L);
+            wasInterrupted.set(res.interrupted());
+            interruptRestored.set(Thread.currentThread().isInterrupted());
+        });
+        waiter.start();
+        assertTrue(queued.await(2, TimeUnit.SECONDS), "task queued");
+        waiter.interrupt();
+        waiter.join(2_000L);
+        assertTrue(wasInterrupted.get(), "result reports interrupted");
+        assertTrue(interruptRestored.get(), "interrupt flag restored");
+        for (Runnable r : queue2) {
+            r.run();
+        }
+        assertEquals(0, runs2.get(), "task must NOT execute after interruption");
+
+        // 3. Deadline already expired when dequeued (even before caller timeout fires).
+        List<Runnable> queue3 = new ArrayList<>();
+        AtomicInteger runs3 = new AtomicInteger();
+        DiagnosisPlaybackLifecycle.GuardedRunResult<String> deadlineExpired = DiagnosisPlaybackLifecycle.runGuarded(
+                false,
+                queue3::add,
+                () -> {
+                    runs3.incrementAndGet();
+                    return "expired";
+                },
+                30L);
+        assertTrue(deadlineExpired.timedOut(), "deadline expired reports timeout");
+        for (Runnable r : queue3) {
+            r.run();
+        }
+        assertEquals(0, runs3.get(), "expired queued task skipped");
+
+        // 4. Timely off-thread execution succeeds once.
+        AtomicInteger runs4 = new AtomicInteger();
+        DiagnosisPlaybackLifecycle.GuardedRunResult<String> okOffThread = DiagnosisPlaybackLifecycle.runGuarded(
+                false,
+                r -> {
+                    Thread t = new Thread(r);
+                    t.setDaemon(true);
+                    t.start();
+                },
+                () -> {
+                    runs4.incrementAndGet();
+                    return "ok_async";
+                },
+                2_000L);
+        assertTrue(okOffThread.completed(), "timely async completed");
+        assertEquals("ok_async", okOffThread.value(), "timely async value");
+        assertEquals(1, runs4.get(), "timely async executed once");
+
+        // 5. Same-thread runs synchronously once.
+        AtomicInteger runs5 = new AtomicInteger();
+        DiagnosisPlaybackLifecycle.GuardedRunResult<String> okSync = DiagnosisPlaybackLifecycle.runGuarded(
+                true,
+                Runnable::run,
+                () -> {
+                    runs5.incrementAndGet();
+                    return "ok_sync";
+                },
+                2_000L);
+        assertTrue(okSync.completed(), "same-thread completed");
+        assertEquals("ok_sync", okSync.value(), "same-thread value");
+        assertEquals(1, runs5.get(), "same-thread executed once");
     }
 
     private static void section62Fixture() {

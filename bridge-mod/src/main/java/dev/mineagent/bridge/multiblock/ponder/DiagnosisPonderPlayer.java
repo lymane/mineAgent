@@ -15,11 +15,15 @@ import com.nododiiiii.ponderer.scene.SceneSnapshot;
 import dev.mineagent.bridge.Json;
 import dev.mineagent.bridge.MineAgentBridge;
 import dev.mineagent.bridge.multiblock.DiagnosisPlaybackLifecycle;
+import dev.mineagent.bridge.multiblock.DiagnosisPlaybackLifecycle.GuardedRunResult;
+import dev.mineagent.bridge.multiblock.DiagnosisPlaybackLifecycle.PresentationOutcome;
+import dev.mineagent.bridge.multiblock.DiagnosisPlaybackLifecycle.PresentationResult;
 import dev.mineagent.bridge.multiblock.DiagnosisStructureRegistry;
 import dev.mineagent.bridge.multiblock.PonderDiagnosisApi;
 import dev.mineagent.bridge.multiblock.PonderSceneSpec;
 import dev.mineagent.bridge.multiblock.StructureSnapshot;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.resources.ResourceLocation;
 
 import java.io.IOException;
@@ -29,9 +33,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -53,6 +56,7 @@ final class DiagnosisPonderPlayer {
 
     private final class SessionHandle implements AutoCloseable {
         final CompilationResult compiled;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
         DiagnosisPonderUI ui;
 
         SessionHandle(CompilationResult compiled) {
@@ -61,6 +65,9 @@ final class DiagnosisPonderPlayer {
 
         @Override
         public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
             DiagnosisPonderUI currentUi = this.ui;
             this.ui = null;
             if (currentUi != null) {
@@ -149,7 +156,8 @@ final class DiagnosisPonderPlayer {
             }
         };
 
-        SessionHandle handle = lifecycle.compileAndOpen(
+        boolean[] streamVerifiedHolder = new boolean[1];
+        PresentationResult<SessionHandle> presentation = lifecycle.compileAndPresent(
                 spec.resourceId(),
                 spec.snapshot(),
                 nbtSupplier,
@@ -171,29 +179,53 @@ final class DiagnosisPonderPlayer {
                         throw new IllegalStateException("ponder_compile_missing_virtual_level");
                     }
                     return new SessionHandle(result);
+                },
+                openScreen,
+                (handle, shouldOpen) -> {
+                    // Verify in-memory stream open + close roundtrip on the whitelisted entry.
+                    streamVerifiedHolder[0] = verifyTrackedStreamRoundtrip(spec.resourceId());
+
+                    DiagnosisPonderUI ui = new DiagnosisPonderUI(
+                            handle.compiled,
+                            spec.emptySpaceOutlines(),
+                            emptySpaceOutlineFallback,
+                            lifecycle::recordReplay,
+                            () -> lifecycle.notifySessionClosed(handle));
+                    handle.ui = ui;
+
+                    if (!shouldOpen) {
+                        return PresentationOutcome.SKIPPED;
+                    }
+                    Screen prevScreen = mc.screen;
+                    mc.setScreen(ui);
+                    if (mc.screen == ui) {
+                        return PresentationOutcome.MOUNTED;
+                    }
+                    if (mc.screen != null && mc.screen != prevScreen) {
+                        return PresentationOutcome.REPLACED;
+                    }
+                    return PresentationOutcome.CANCELLED;
                 });
 
-        // Verify in-memory stream open + close roundtrip on the whitelisted entry.
-        boolean streamVerified = verifyTrackedStreamRoundtrip(spec.resourceId());
-
-        DiagnosisPonderUI ui = new DiagnosisPonderUI(
-                handle.compiled,
-                spec.emptySpaceOutlines(),
-                emptySpaceOutlineFallback,
-                lifecycle::recordReplay,
-                () -> lifecycle.notifySessionClosed(handle));
-        handle.ui = ui;
-
-        if (openScreen) {
-            mc.setScreen(ui);
+        if (!presentation.ok()) {
+            JsonObject fail = statusJson();
+            fail.addProperty("ok", false);
+            fail.addProperty("opened", false);
+            fail.addProperty("outcome", presentation.outcome().name().toLowerCase(Locale.ROOT));
+            fail.addProperty("reason", nonBlankOr(presentation.failureReason(), "ponder_screen_not_mounted"));
+            fail.addProperty("resourceId", spec.resourceId());
+            fail.addProperty("streamVerified", streamVerifiedHolder[0]);
+            return fail;
         }
 
+        SessionHandle handle = presentation.handle();
         JsonObject out = statusJson();
         out.addProperty("ok", true);
-        out.addProperty("opened", openScreen);
+        out.addProperty("opened", presentation.opened());
+        out.addProperty("outcome", presentation.outcome().name().toLowerCase(Locale.ROOT));
         out.addProperty("resourceId", spec.resourceId());
         out.addProperty("stepTickCount", handle.compiled.stepTicks().size());
-        out.addProperty("streamVerified", streamVerified);
+        out.addProperty("streamVerified", streamVerifiedHolder[0]);
         out.addProperty("emptySpaceOutlineFallback", emptySpaceOutlineFallback);
         out.addProperty("totalTime", handle.compiled.scene().getTotalTime());
         return out;
@@ -495,30 +527,25 @@ final class DiagnosisPonderPlayer {
 
     private JsonObject runOnClient(Supplier<JsonObject> task) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.isSameThread()) {
-            try {
-                return task.get();
-            } catch (Throwable t) {
-                MineAgentBridge.LOG.warn("[mineagent] Ponder client task failed: {}", t.toString());
-                return error(nonBlankOr(t.getMessage(), t.getClass().getSimpleName()));
-            }
+        GuardedRunResult<JsonObject> res = DiagnosisPlaybackLifecycle.runGuarded(
+                mc.isSameThread(),
+                mc::execute,
+                task,
+                TimeUnit.SECONDS.toMillis(CLIENT_TIMEOUT_SECONDS));
+        if (res.completed()) {
+            return res.value();
         }
-        CompletableFuture<JsonObject> future = new CompletableFuture<>();
-        mc.execute(() -> {
-            try {
-                future.complete(task.get());
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
-            }
-        });
-        try {
-            return future.get(CLIENT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        } catch (TimeoutException te) {
+        if (res.timedOut()) {
             return error("ponder_client_timeout");
-        } catch (Exception ex) {
-            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-            return error(nonBlankOr(cause.getMessage(), cause.getClass().getSimpleName()));
         }
+        if (res.interrupted()) {
+            return error("ponder_client_interrupted");
+        }
+        Throwable cause = res.error();
+        MineAgentBridge.LOG.warn("[mineagent] Ponder client task failed: {}", String.valueOf(cause));
+        return error(cause == null
+                ? "ponder_client_error"
+                : nonBlankOr(cause.getMessage(), cause.getClass().getSimpleName()));
     }
 
     private static JsonObject error(String reason) {

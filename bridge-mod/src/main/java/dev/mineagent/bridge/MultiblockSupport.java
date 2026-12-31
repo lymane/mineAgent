@@ -4,11 +4,17 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.mineagent.bridge.multiblock.BlockBox;
+import dev.mineagent.bridge.multiblock.CellSample;
+import dev.mineagent.bridge.multiblock.ControllerObservation;
 import dev.mineagent.bridge.multiblock.CreateMultiblockApi;
 import dev.mineagent.bridge.multiblock.PonderDiagnosisApi;
 import dev.mineagent.bridge.multiblock.PonderSceneSpec;
 import dev.mineagent.bridge.util.Dist2;
+import net.minecraft.server.level.ServerLevel;
 import net.neoforged.fml.ModList;
+
+import java.util.List;
 
 /**
  * Classloader-isolated entry point for optional Create multiblock validation and
@@ -186,6 +192,31 @@ public final class MultiblockSupport {
 
     public static boolean isMachineAvailable(String machineId) {
         return FLUID_TANK_MACHINE_ID.equals(machineId) && isCreateReady();
+    }
+
+    /**
+     * Reads Create fluid tank controller observations synchronously on the server thread
+     * via the classloader-isolated optional Create adapter.
+     */
+    public static ControllerObservation observeFluidTanks(
+            ServerLevel level,
+            BlockBox targetBounds,
+            List<CellSample> cells
+    ) {
+        CreateMultiblockApi api = createApi();
+        if (api == null || !api.available()) {
+            return ControllerObservation.unavailable(
+                    nonBlankOr(createUnavailableReason(), "create_adapter_unavailable"));
+        }
+        try {
+            ControllerObservation observation = api.observeFluidTanks(level, targetBounds, cells);
+            return observation != null
+                    ? observation
+                    : ControllerObservation.unavailable("controller_observation_missing");
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.warn("[mineagent] Create fluid tank controller read failed: {}", t.toString());
+            return ControllerObservation.unavailable("create_controller_read_failed");
+        }
     }
 
     public static boolean isPonderModInstalled() {
