@@ -143,6 +143,9 @@ public final class ValidationCoordinator {
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(validator, "validator");
 
+        // Reserve request order and invalidation epoch before prechecks without clearing active state.
+        DiagnosisSessionStore.RequestOrder order = store.reserveOrder();
+
         if (!context.serverRunning()) {
             throw new ValidationException(
                     ErrorCode.SESSION_EXPIRED,
@@ -169,8 +172,15 @@ public final class ValidationCoordinator {
                     reason != null ? reason : "machine_capability_unavailable");
         }
 
-        // Invalidates any previous active diagnosis immediately when a new request begins.
-        DiagnosisSessionStore.RequestTicket ticket = store.beginRequest(liveSessionId, request.dimension());
+        // Atomically activate only if not superseded during prechecks; clears any older active record only then.
+        DiagnosisSessionStore.RequestTicket ticket;
+        try {
+            ticket = store.activateRequest(order, liveSessionId, request.dimension());
+        } catch (DiagnosisSessionStore.StaleRequestException ex) {
+            throw new ValidationException(
+                    ErrorCode.SESSION_EXPIRED,
+                    "stale_validation_request: validation request superseded before activation");
+        }
 
         StructureSnapshot snapshot;
         try {

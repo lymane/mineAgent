@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -62,6 +63,10 @@ public final class DiagnosisLifecycleTest {
                 DiagnosisLifecycleTest::invalidationEventsReleaseDataAndBlockInFlightCommit);
         test("verify_freshness_detects_block_change_controller_change_session_and_dimension",
                 DiagnosisLifecycleTest::verifyFreshnessDetectsBlockChangeControllerChangeSessionAndDimension);
+        test("precheck_paused_earlier_request_cannot_overwrite_or_clear_later_request",
+                DiagnosisLifecycleTest::precheckPausedEarlierRequestCannotOverwriteOrClearLaterRequest);
+        test("stale_verify_freshness_failure_preserves_newer_world_record_and_in_flight_request",
+                DiagnosisLifecycleTest::staleVerifyFreshnessFailurePreservesNewerWorldRecordAndInFlightRequest);
 
         System.out.println("SUMMARY: passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -490,6 +495,226 @@ public final class DiagnosisLifecycleTest {
         assertEquals(FreshnessStatus.STALE, unloaded.status(), "unloaded -> STALE");
         assertEquals("structure_changed", unloaded.reason(), "unloaded reason");
         assertEquals(12, unloaded.changedCells(), "12 cells became unreadable");
+    }
+
+    private static void precheckPausedEarlierRequestCannotOverwriteOrClearLaterRequest() {
+        // 1. Same-session nested execution: A pauses in machineAvailable, B completes (diag_001), A resumes.
+        DiagnosisSessionStore store = new DiagnosisSessionStore();
+        AtomicBoolean ranNestedB = new AtomicBoolean(false);
+        AtomicReference<String> diagBId = new AtomicReference<>();
+        RuntimeContext ctxA = new RuntimeContext() {
+            @Override
+            public boolean serverRunning() {
+                return true;
+            }
+
+            @Override
+            public boolean openToLan() {
+                return false;
+            }
+
+            @Override
+            public String liveSessionId() {
+                return "sess_1";
+            }
+
+            @Override
+            public boolean machineAvailable(String machineId) {
+                if (ranNestedB.compareAndSet(false, true)) {
+                    ValidationResponse respB = ValidationCoordinator.execute(
+                            tankRequest("sess_1"),
+                            stubContext(true, false, "sess_1", true, null, true, null,
+                                    req -> buildFullSnapshot("snap_B", "sess_1", formedObs())),
+                            store, VALIDATOR);
+                    diagBId.set(respB.diagnosis().diagnosisId());
+                }
+                return true;
+            }
+
+            @Override
+            public String machineUnavailableReason(String machineId) {
+                return null;
+            }
+
+            @Override
+            public boolean ponderAvailable() {
+                return true;
+            }
+
+            @Override
+            public String ponderUnavailableReason() {
+                return null;
+            }
+
+            @Override
+            public StructureSnapshot captureSnapshot(ValidationRequest request) {
+                return buildGapSnapshot("snap_A", "sess_1", new BlockCoord(102, 66, 201), splitNotFormedObs());
+            }
+        };
+
+        assertThrowsCode(ErrorCode.SESSION_EXPIRED,
+                () -> ValidationCoordinator.execute(tankRequest("sess_1"), ctxA, store, VALIDATOR),
+                "paused earlier request A rejected after B finished");
+        assertEquals("diag_001", diagBId.get(), "B got diag_001");
+        assertEquals(LookupStatus.ACTIVE, store.lookup("diag_001", "sess_1", OVERWORLD).status(),
+                "B stays ACTIVE");
+        assertEquals("diag_001", store.current("sess_1", OVERWORLD).orElseThrow().diagnosis().diagnosisId(),
+                "current stays B");
+
+        // 2. Precheck failure variant must NOT clear active B.
+        assertThrowsCode(ErrorCode.NOT_SINGLEPLAYER,
+                () -> ValidationCoordinator.execute(
+                        tankRequest("sess_1"),
+                        stubContext(true, true, "sess_1", true, null, true, null,
+                                req -> buildFullSnapshot("s", "sess_1", formedObs())),
+                        store, VALIDATOR),
+                "openToLan precheck failure");
+        assertThrowsCode(ErrorCode.SESSION_EXPIRED,
+                () -> ValidationCoordinator.execute(
+                        tankRequest("sess_old"),
+                        stubContext(true, false, "sess_1", true, null, true, null,
+                                req -> buildFullSnapshot("s", "sess_1", formedObs())),
+                        store, VALIDATOR),
+                "expectedSessionId mismatch precheck failure");
+        assertThrowsCode(ErrorCode.CAPABILITY_UNAVAILABLE,
+                () -> ValidationCoordinator.execute(
+                        tankRequest("sess_1"),
+                        stubContext(true, false, "sess_1", false, "create_mod_not_loaded", true, null,
+                                req -> buildFullSnapshot("s", "sess_1", formedObs())),
+                        store, VALIDATOR),
+                "machineUnavailable precheck failure");
+        assertEquals(LookupStatus.ACTIVE, store.lookup("diag_001", "sess_1", OVERWORLD).status(),
+                "B preserved after failed prechecks");
+
+        // 3. World-switch variant: A pauses in machineAvailable, world_started + B completes, A resumes.
+        DiagnosisSessionStore switchStore = new DiagnosisSessionStore();
+        AtomicBoolean switchedToB = new AtomicBoolean(false);
+        AtomicReference<String> switchBId = new AtomicReference<>();
+        RuntimeContext switchCtxA = new RuntimeContext() {
+            @Override
+            public boolean serverRunning() {
+                return true;
+            }
+
+            @Override
+            public boolean openToLan() {
+                return false;
+            }
+
+            @Override
+            public String liveSessionId() {
+                return switchedToB.get() ? "sess_B" : "sess_A";
+            }
+
+            @Override
+            public boolean machineAvailable(String machineId) {
+                if (switchedToB.compareAndSet(false, true)) {
+                    switchStore.invalidate("world_started");
+                    ValidationResponse respB = ValidationCoordinator.execute(
+                            tankRequest("sess_B"),
+                            stubContext(true, false, "sess_B", true, null, true, null,
+                                    req -> buildFullSnapshot("snap_worldB", "sess_B", formedObs())),
+                            switchStore, VALIDATOR);
+                    switchBId.set(respB.diagnosis().diagnosisId());
+                }
+                return true;
+            }
+
+            @Override
+            public String machineUnavailableReason(String machineId) {
+                return null;
+            }
+
+            @Override
+            public boolean ponderAvailable() {
+                return true;
+            }
+
+            @Override
+            public String ponderUnavailableReason() {
+                return null;
+            }
+
+            @Override
+            public StructureSnapshot captureSnapshot(ValidationRequest request) {
+                return buildFullSnapshot("snap_worldA", "sess_A", formedObs());
+            }
+        };
+
+        assertThrowsCode(ErrorCode.SESSION_EXPIRED,
+                () -> ValidationCoordinator.execute(tankRequest("sess_A"), switchCtxA, switchStore, VALIDATOR),
+                "paused request A rejected after world switch and B");
+        assertEquals(LookupStatus.ACTIVE, switchStore.lookup(switchBId.get(), "sess_B", OVERWORLD).status(),
+                "world B record preserved after A resumes");
+    }
+
+    private static void staleVerifyFreshnessFailurePreservesNewerWorldRecordAndInFlightRequest() {
+        // Case 1: B already committed, stale A resample throws "world session changed".
+        DiagnosisSessionStore store1 = new DiagnosisSessionStore();
+        ValidationResponse a1 = ValidationCoordinator.execute(
+                tankRequest("sess_A"),
+                stubContext(true, false, "sess_A", true, null, true, null,
+                        req -> buildFullSnapshot("snap_a1", "sess_A", formedObs())),
+                store1, VALIDATOR);
+        FreshnessCheck c1 = store1.verifyFreshness(a1.diagnosis().diagnosisId(), "sess_A", OVERWORLD, () -> {
+            store1.invalidate("world_started");
+            ValidationCoordinator.execute(
+                    tankRequest("sess_B"),
+                    stubContext(true, false, "sess_B", true, null, true, null,
+                            req -> buildFullSnapshot("snap_b1", "sess_B", formedObs())),
+                    store1, VALIDATOR);
+            assertEquals(true, store1.current("sess_B", OVERWORLD).isPresent(), "B committed before A throws");
+            throw new IllegalStateException("world session changed during structure capture; aborting");
+        });
+        assertEquals(FreshnessStatus.SESSION_EXPIRED, c1.status(), "old verify returns SESSION_EXPIRED");
+        assertEquals("snap_b1", store1.current("sess_B", OVERWORLD).orElseThrow().snapshot().snapshotId(),
+                "committed B preserved when stale A throws");
+
+        // Case 2: B already committed, stale A resample returns B's snapshot.
+        DiagnosisSessionStore store2 = new DiagnosisSessionStore();
+        ValidationResponse a2 = ValidationCoordinator.execute(
+                tankRequest("sess_A"),
+                stubContext(true, false, "sess_A", true, null, true, null,
+                        req -> buildFullSnapshot("snap_a2", "sess_A", formedObs())),
+                store2, VALIDATOR);
+        FreshnessCheck c2 = store2.verifyFreshness(a2.diagnosis().diagnosisId(), "sess_A", OVERWORLD, () -> {
+            store2.invalidate("world_started");
+            ValidationCoordinator.execute(
+                    tankRequest("sess_B"),
+                    stubContext(true, false, "sess_B", true, null, true, null,
+                            req -> buildFullSnapshot("snap_b2", "sess_B", formedObs())),
+                    store2, VALIDATOR);
+            return buildFullSnapshot("snap_b2_re", "sess_B", formedObs());
+        });
+        assertEquals(FreshnessStatus.SESSION_EXPIRED, c2.status(), "old verify returns SESSION_EXPIRED on B snap");
+        assertEquals("snap_b2", store2.current("sess_B", OVERWORLD).orElseThrow().snapshot().snapshotId(),
+                "committed B preserved when stale A returns B snapshot");
+
+        // Case 3: B is still in-flight (activated, not yet committed) when stale A throws or returns B snap.
+        for (boolean throwEx : new boolean[]{true, false}) {
+            DiagnosisSessionStore store3 = new DiagnosisSessionStore();
+            ValidationResponse a3 = ValidationCoordinator.execute(
+                    tankRequest("sess_A"),
+                    stubContext(true, false, "sess_A", true, null, true, null,
+                            req -> buildFullSnapshot("snap_a3", "sess_A", formedObs())),
+                    store3, VALIDATOR);
+            AtomicReference<RequestTicket> ticketBRef = new AtomicReference<>();
+            FreshnessCheck c3 = store3.verifyFreshness(a3.diagnosis().diagnosisId(), "sess_A", OVERWORLD, () -> {
+                store3.invalidate("world_started");
+                ticketBRef.set(store3.beginRequest("sess_B", OVERWORLD));
+                if (throwEx) {
+                    throw new IllegalStateException("world session changed during structure capture; aborting");
+                }
+                return buildFullSnapshot("snap_b3_early", "sess_B", formedObs());
+            });
+            assertEquals(FreshnessStatus.SESSION_EXPIRED, c3.status(), "old verify returns SESSION_EXPIRED (throw=" + throwEx + ")");
+            StructureSnapshot snapB = buildFullSnapshot("snap_b3", "sess_B", formedObs());
+            DiagnosisResult diagB = VALIDATOR.validate(store3.nextDiagnosisId(), snapB);
+            DiagnosisRecord committedB = store3.commit(ticketBRef.get(), snapB, diagB);
+            assertEquals("snap_b3", committedB.snapshot().snapshotId(), "in-flight B commits cleanly (throw=" + throwEx + ")");
+            assertEquals("snap_b3", store3.current("sess_B", OVERWORLD).orElseThrow().snapshot().snapshotId(),
+                    "in-flight B stays active");
+        }
     }
 
     private static void await(CountDownLatch latch) {

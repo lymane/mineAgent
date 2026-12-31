@@ -15,7 +15,19 @@ import java.util.function.Supplier;
  * pre-open freshness re-verification.
  */
 public final class DiagnosisSessionStore {
-    /** Monotonic ticket allocated when a validation request starts. */
+    /** Order and invalidation-epoch token reserved before running validation prechecks. */
+    public record RequestOrder(long orderSeq, long invalidationEpoch) {
+        public RequestOrder {
+            if (orderSeq <= 0L) {
+                throw new IllegalArgumentException("orderSeq must be positive: " + orderSeq);
+            }
+            if (invalidationEpoch < 0L) {
+                throw new IllegalArgumentException("invalidationEpoch must be non-negative: " + invalidationEpoch);
+            }
+        }
+    }
+
+    /** Monotonic ticket allocated when a validation request is activated. */
     public record RequestTicket(long requestSeq, String sessionId, String dimension) {
         public RequestTicket {
             if (requestSeq <= 0L) {
@@ -126,7 +138,9 @@ public final class DiagnosisSessionStore {
     private final AtomicLong diagnosisSeq = new AtomicLong(0L);
     private final CopyOnWriteArrayList<Consumer<InvalidationEvent>> listeners = new CopyOnWriteArrayList<>();
 
+    private long orderCounter = 0L;
     private long activeRequestSeq = 0L;
+    private long invalidationEpoch = 0L;
     private DiagnosisRecord activeRecord = null;
 
     public String nextDiagnosisId() {
@@ -146,27 +160,50 @@ public final class DiagnosisSessionStore {
     }
 
     /**
-     * Reserves a new monotonic request sequence and immediately clears any previous diagnosis
-     * so stale UI/preview entries cannot survive once a new validation begins.
+     * Reserves a monotonic request order and captures the current invalidation epoch before
+     * running prechecks. Does not clear or modify the currently active diagnosis record.
      */
-    public RequestTicket beginRequest(String sessionId, String dimension) {
+    public RequestOrder reserveOrder() {
+        synchronized (lock) {
+            return new RequestOrder(++orderCounter, invalidationEpoch);
+        }
+    }
+
+    /**
+     * Atomically activates a previously reserved request order only if no newer request or
+     * invalidation event has occurred since reservation. Clears any previous active record
+     * only after activation succeeds.
+     */
+    public RequestTicket activateRequest(RequestOrder order, String sessionId, String dimension) {
+        Objects.requireNonNull(order, "order");
         String normSession = requireNonBlank(sessionId, "sessionId");
         String normDim = requireNonBlank(dimension, "dimension");
 
         InvalidationEvent event = null;
-        long seq;
         synchronized (lock) {
-            seq = ++activeRequestSeq;
+            if (order.invalidationEpoch() != invalidationEpoch || order.orderSeq() <= activeRequestSeq) {
+                throw new StaleRequestException(
+                        "validation request superseded by newer request or invalidation before activation");
+            }
+            activeRequestSeq = order.orderSeq();
             if (activeRecord != null) {
                 String prevId = activeRecord.diagnosis().diagnosisId();
                 activeRecord = null;
-                event = new InvalidationEvent(seq, "new_validation_started", prevId);
+                event = new InvalidationEvent(order.orderSeq(), "new_validation_started", prevId);
             }
         }
         if (event != null) {
             notifyListeners(event);
         }
-        return new RequestTicket(seq, normSession, normDim);
+        return new RequestTicket(order.orderSeq(), normSession, normDim);
+    }
+
+    /**
+     * Reserves a new monotonic request sequence and immediately clears any previous diagnosis
+     * so stale UI/preview entries cannot survive once a new validation begins.
+     */
+    public RequestTicket beginRequest(String sessionId, String dimension) {
+        return activateRequest(reserveOrder(), sessionId, dimension);
     }
 
     /**
@@ -262,12 +299,14 @@ public final class DiagnosisSessionStore {
         return new LookupResult(LookupStatus.ACTIVE, rec, null);
     }
 
-    /** Advances request sequence, clears any active record, and notifies invalidation listeners. */
+    /** Advances request sequence and invalidation epoch, clears any active record, and notifies listeners. */
     public InvalidationEvent invalidate(String reason) {
         String normReason = (reason == null || reason.isBlank()) ? "invalidated" : reason.trim();
         InvalidationEvent event;
         synchronized (lock) {
-            long seq = ++activeRequestSeq;
+            long seq = ++orderCounter;
+            activeRequestSeq = seq;
+            invalidationEpoch++;
             String prevId = activeRecord != null ? activeRecord.diagnosis().diagnosisId() : null;
             activeRecord = null;
             event = new InvalidationEvent(seq, normReason, prevId);
@@ -276,16 +315,80 @@ public final class DiagnosisSessionStore {
         return event;
     }
 
-    /** Marks the matching active record as stale and notifies listeners. */
+    /**
+     * Conditionally invalidates the store only when the active record matches both
+     * {@code expectedRequestSeq} and {@code expectedDiagnosisId} with no newer in-flight request.
+     * Prevents stale background checks from wiping a newer world's record or in-flight ticket.
+     */
+    public boolean invalidateIfCurrent(long expectedRequestSeq, String expectedDiagnosisId, String reason) {
+        if (expectedRequestSeq <= 0L || expectedDiagnosisId == null || expectedDiagnosisId.isBlank()) {
+            return false;
+        }
+        String trimmedId = expectedDiagnosisId.trim();
+        String normReason = (reason == null || reason.isBlank()) ? "invalidated" : reason.trim();
+        InvalidationEvent event;
+        synchronized (lock) {
+            if (activeRecord == null
+                    || activeRecord.requestSeq() != expectedRequestSeq
+                    || activeRequestSeq != expectedRequestSeq
+                    || !trimmedId.equals(activeRecord.diagnosis().diagnosisId())) {
+                return false;
+            }
+            long seq = ++orderCounter;
+            activeRequestSeq = seq;
+            invalidationEpoch++;
+            activeRecord = null;
+            event = new InvalidationEvent(seq, normReason, trimmedId);
+        }
+        notifyListeners(event);
+        return true;
+    }
+
+    /**
+     * Conditionally marks the matching active record as stale only when no newer request or
+     * invalidation has replaced or superseded it.
+     */
+    public boolean markStaleIfCurrent(long expectedRequestSeq, String diagnosisId, String reason) {
+        if (expectedRequestSeq <= 0L || diagnosisId == null || diagnosisId.isBlank()) {
+            return false;
+        }
+        String trimmed = diagnosisId.trim();
+        String normReason = (reason == null || reason.isBlank()) ? "diagnosis_stale" : reason.trim();
+        InvalidationEvent event;
+        synchronized (lock) {
+            if (activeRecord == null
+                    || activeRecord.requestSeq() != expectedRequestSeq
+                    || activeRequestSeq != expectedRequestSeq
+                    || !trimmed.equals(activeRecord.diagnosis().diagnosisId())) {
+                return false;
+            }
+            if (activeRecord.stale() && Objects.equals(activeRecord.staleReason(), normReason)) {
+                return true;
+            }
+            activeRecord = new DiagnosisRecord(
+                    activeRecord.requestSeq(),
+                    activeRecord.snapshot(),
+                    activeRecord.diagnosis(),
+                    true,
+                    normReason);
+            event = new InvalidationEvent(activeRequestSeq, normReason, trimmed);
+        }
+        notifyListeners(event);
+        return true;
+    }
+
+    /** Marks the matching active record as stale when no newer in-flight request supersedes it. */
     public boolean markStale(String diagnosisId, String reason) {
         if (diagnosisId == null || diagnosisId.isBlank()) {
             return false;
         }
         String trimmed = diagnosisId.trim();
         String normReason = (reason == null || reason.isBlank()) ? "diagnosis_stale" : reason.trim();
-        InvalidationEvent event = null;
+        InvalidationEvent event;
         synchronized (lock) {
-            if (activeRecord == null || !trimmed.equals(activeRecord.diagnosis().diagnosisId())) {
+            if (activeRecord == null
+                    || activeRequestSeq != activeRecord.requestSeq()
+                    || !trimmed.equals(activeRecord.diagnosis().diagnosisId())) {
                 return false;
             }
             if (activeRecord.stale() && Objects.equals(activeRecord.staleReason(), normReason)) {
@@ -322,11 +425,17 @@ public final class DiagnosisSessionStore {
                 return FreshnessCheck.missing(lookup.reason());
             }
             case SESSION_MISMATCH -> {
-                invalidate("session_changed");
+                invalidateIfCurrent(
+                        lookup.record().requestSeq(),
+                        lookup.record().diagnosis().diagnosisId(),
+                        "session_changed");
                 return FreshnessCheck.sessionExpired("session_changed");
             }
             case DIMENSION_MISMATCH -> {
-                invalidate("dimension_changed");
+                invalidateIfCurrent(
+                        lookup.record().requestSeq(),
+                        lookup.record().diagnosis().diagnosisId(),
+                        "dimension_changed");
                 return FreshnessCheck.stale(lookup.record(), "dimension_changed", 0, null);
             }
             case STALE -> {
@@ -338,6 +447,7 @@ public final class DiagnosisSessionStore {
         }
 
         DiagnosisRecord record = lookup.record();
+        long expectedSeq = record.requestSeq();
         StructureSnapshot original = record.snapshot();
         StructureSnapshot fresh;
         try {
@@ -345,34 +455,34 @@ public final class DiagnosisSessionStore {
         } catch (IllegalStateException ex) {
             String msg = ex.getMessage() == null ? "" : ex.getMessage();
             if (msg.contains("open to LAN")) {
-                invalidate("open_to_lan");
+                invalidateIfCurrent(expectedSeq, diagnosisId, "open_to_lan");
                 return FreshnessCheck.sessionExpired("open_to_lan");
             }
             if (msg.contains("session") || msg.contains("world changed") || msg.contains("no server running")) {
-                invalidate("session_changed");
+                invalidateIfCurrent(expectedSeq, diagnosisId, "session_changed");
                 return FreshnessCheck.sessionExpired("session_changed");
             }
             if (msg.contains("dimension changed")) {
-                invalidate("dimension_changed");
+                invalidateIfCurrent(expectedSeq, diagnosisId, "dimension_changed");
                 return FreshnessCheck.stale(record, "dimension_changed", 0, null);
             }
-            markStale(diagnosisId, "resample_failed");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "resample_failed");
             return FreshnessCheck.stale(record, "resample_failed", 0, null);
         } catch (RuntimeException ex) {
-            markStale(diagnosisId, "resample_failed");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "resample_failed");
             return FreshnessCheck.stale(record, "resample_failed", 0, null);
         }
 
         if (fresh == null) {
-            markStale(diagnosisId, "resample_unavailable");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "resample_unavailable");
             return FreshnessCheck.stale(record, "resample_unavailable", 0, null);
         }
         if (!Objects.equals(original.sessionId(), fresh.sessionId())) {
-            invalidate("session_changed");
+            invalidateIfCurrent(expectedSeq, diagnosisId, "session_changed");
             return FreshnessCheck.sessionExpired("session_changed");
         }
         if (!Objects.equals(original.dimension(), fresh.dimension()) || !original.bounds().equals(fresh.bounds())) {
-            markStale(diagnosisId, "bounds_or_dimension_changed");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "bounds_or_dimension_changed");
             return FreshnessCheck.stale(record, "bounds_or_dimension_changed", 0, null);
         }
 
@@ -391,18 +501,21 @@ public final class DiagnosisSessionStore {
             }
         }
         if (changedCells > 0) {
-            markStale(diagnosisId, "structure_changed");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "structure_changed");
             return FreshnessCheck.stale(record, "structure_changed", changedCells, firstChangedPos);
         }
 
         if (!sameControllerObservation(original.controllerObservation(), fresh.controllerObservation())) {
-            markStale(diagnosisId, "controller_state_changed");
+            markStaleIfCurrent(expectedSeq, diagnosisId, "controller_state_changed");
             return FreshnessCheck.stale(record, "controller_state_changed", 0, null);
         }
 
         // Re-check that no newer request or invalidation raced with the live re-sample.
         synchronized (lock) {
-            if (activeRecord == null || activeRecord.requestSeq() != record.requestSeq() || activeRecord.stale()) {
+            if (activeRecord == null
+                    || activeRecord.requestSeq() != expectedSeq
+                    || activeRequestSeq != expectedSeq
+                    || activeRecord.stale()) {
                 return FreshnessCheck.stale(record, "superseded_during_verify", 0, null);
             }
             return FreshnessCheck.fresh(activeRecord);

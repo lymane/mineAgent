@@ -138,18 +138,21 @@ public final class MultiblockDiagnosisManager {
      */
     public static FreshnessCheck verifyBeforeOpen(String diagnosisId, String playerName) {
         if (!GameBridge.running()) {
-            invalidate("no_server_running");
+            STORE.findByDiagnosisId(diagnosisId)
+                    .ifPresent(r -> STORE.invalidateIfCurrent(r.requestSeq(), diagnosisId, "no_server_running"));
             return FreshnessCheck.sessionExpired("no_server_running");
         }
         boolean published;
         try {
             published = GameBridge.server().isPublished();
         } catch (IllegalStateException ex) {
-            invalidate("no_server_running");
+            STORE.findByDiagnosisId(diagnosisId)
+                    .ifPresent(r -> STORE.invalidateIfCurrent(r.requestSeq(), diagnosisId, "no_server_running"));
             return FreshnessCheck.sessionExpired("no_server_running");
         }
         if (published) {
-            invalidate("open_to_lan");
+            STORE.findByDiagnosisId(diagnosisId)
+                    .ifPresent(r -> STORE.invalidateIfCurrent(r.requestSeq(), diagnosisId, "open_to_lan"));
             return FreshnessCheck.sessionExpired("open_to_lan");
         }
 
@@ -175,12 +178,9 @@ public final class MultiblockDiagnosisManager {
             currentDimension = state[1];
         } catch (IllegalStateException ex) {
             String msg = ex.getMessage() == null ? "" : ex.getMessage();
-            if (msg.contains("open to LAN")) {
-                invalidate("open_to_lan");
-                return FreshnessCheck.sessionExpired("open_to_lan");
-            }
-            invalidate("session_changed");
-            return FreshnessCheck.sessionExpired("session_changed");
+            String reason = msg.contains("open to LAN") ? "open_to_lan" : "session_changed";
+            STORE.invalidateIfCurrent(record.requestSeq(), diagnosisId, reason);
+            return FreshnessCheck.sessionExpired(reason);
         }
 
         return STORE.verifyFreshness(
