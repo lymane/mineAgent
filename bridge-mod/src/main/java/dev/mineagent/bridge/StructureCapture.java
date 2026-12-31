@@ -3,6 +3,7 @@ package dev.mineagent.bridge;
 import dev.mineagent.bridge.multiblock.BlockCoord;
 import dev.mineagent.bridge.multiblock.CaptureBounds;
 import dev.mineagent.bridge.multiblock.CellSample;
+import dev.mineagent.bridge.multiblock.ControllerObservation;
 import dev.mineagent.bridge.multiblock.FluidTankValidator;
 import dev.mineagent.bridge.multiblock.SnapshotAssembler;
 import dev.mineagent.bridge.multiblock.StructureSnapshot;
@@ -25,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * Read-only integrated server capture shell producing immutable {@link StructureSnapshot} values.
@@ -39,19 +41,37 @@ public final class StructureCapture {
 
     private StructureCapture() {}
 
-    /** Captures a 3x4x3 fluid tank selection in the player's current dimension using default timeout. */
+    /**
+     * Captures a 3x4x3 fluid tank selection in the player's current dimension using default timeout,
+     * including synchronous read-only Create controller observations.
+     */
     public static StructureSnapshot captureFluidTank(
             String dimension,
             BlockCoord from,
             BlockCoord to,
             String playerName
     ) {
-        return capture(dimension, from, to, FluidTankValidator.EXPECTED_SIZE, playerName, DEFAULT_TIMEOUT_MS);
+        return captureFluidTank(dimension, from, to, playerName, DEFAULT_TIMEOUT_MS);
+    }
+
+    /**
+     * Captures a 3x4x3 fluid tank selection on the integrated server thread with synchronous
+     * read-only Create controller observations.
+     */
+    public static StructureSnapshot captureFluidTank(
+            String dimension,
+            BlockCoord from,
+            BlockCoord to,
+            String playerName,
+            long timeoutMs
+    ) {
+        return captureInternal(
+                dimension, from, to, FluidTankValidator.EXPECTED_SIZE, playerName, timeoutMs, true);
     }
 
     /**
      * Captures a fixed {@code [3,4,3]} (36-block) selection in the player's current dimension
-     * using default timeout. Any size outside the phase-one limit is rejected before scheduling.
+     * using default timeout without machine controller observation.
      */
     public static StructureSnapshot capture(
             String dimension,
@@ -75,6 +95,18 @@ public final class StructureCapture {
             String playerName,
             long timeoutMs
     ) {
+        return captureInternal(dimension, from, to, expectedSize, playerName, timeoutMs, false);
+    }
+
+    private static StructureSnapshot captureInternal(
+            String dimension,
+            BlockCoord from,
+            BlockCoord to,
+            BlockCoord expectedSize,
+            String playerName,
+            long timeoutMs,
+            boolean observeFluidTanks
+    ) {
         if (dimension == null || dimension.isBlank()) {
             throw new IllegalArgumentException("dimension must be non-blank");
         }
@@ -96,7 +128,7 @@ public final class StructureCapture {
                 GameBridge::onServer,
                 GameBridge::worldSessionId,
                 StructureCapture::isStillPrivateSingleplayer,
-                () -> captureOnServer(requestedDim, from, to, expectedSize, playerName)
+                () -> captureOnServer(requestedDim, from, to, expectedSize, playerName, observeFluidTanks)
         );
     }
 
@@ -113,7 +145,8 @@ public final class StructureCapture {
             BlockCoord from,
             BlockCoord to,
             BlockCoord expectedSize,
-            String playerName
+            String playerName,
+            boolean observeFluidTanks
     ) {
         MinecraftServer server = GameBridge.server();
         assertPrivateSingleplayer(server);
@@ -160,6 +193,9 @@ public final class StructureCapture {
                 snapshotId, worldId, sessionId, requestedDim, dataRevision, sampledAt);
 
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        Function<java.util.List<CellSample>, ControllerObservation> controllerObserver = observeFluidTanks
+                ? cells -> MultiblockSupport.observeFluidTanks(level, plan.box(), cells)
+                : null;
         StructureSnapshot snapshot = SnapshotAssembler.assemble(meta, plan.box(), worldPos -> {
             LevelChunk chunk = loadedChunks.get(CaptureBounds.ChunkKey.ofBlock(worldPos));
             if (chunk == null) {
@@ -174,7 +210,7 @@ public final class StructureCapture {
             String displayName = state.getBlock().getName().getString();
             Map<String, String> rawProps = extractRawProperties(state);
             return new SnapshotAssembler.BlockReading(blockId, displayName, rawProps);
-        });
+        }, controllerObserver);
 
         // Re-verify singleplayer, session, and dimension before leaving the server thread.
         assertPrivateSingleplayer(server);

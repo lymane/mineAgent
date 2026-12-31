@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -165,9 +166,23 @@ public final class SnapshotAssembler {
 
     /**
      * Assembles an immutable {@link StructureSnapshot} by calling {@code reader} for every
-     * coordinate in {@code box} in strict Y -> Z -> X order.
+     * coordinate in {@code box} in strict Y -> Z -> X order without controller observation.
      */
     public static StructureSnapshot assemble(SnapshotMeta meta, BlockBox box, CellReader reader) {
+        return assemble(meta, box, reader, null);
+    }
+
+    /**
+     * Assembles an immutable {@link StructureSnapshot} by calling {@code reader} for every
+     * coordinate in {@code box} in strict Y -> Z -> X order, then optionally attaching a
+     * read-only {@link ControllerObservation} derived from the immutable cell list.
+     */
+    public static StructureSnapshot assemble(
+            SnapshotMeta meta,
+            BlockBox box,
+            CellReader reader,
+            Function<List<CellSample>, ControllerObservation> controllerObserver
+    ) {
         Objects.requireNonNull(meta, "meta");
         Objects.requireNonNull(box, "box");
         Objects.requireNonNull(reader, "reader");
@@ -199,8 +214,17 @@ public final class SnapshotAssembler {
             }
         }
 
+        List<CellSample> immutableCells = List.copyOf(cells);
         List<UnreadableRange> ranges = buildUnreadableRanges(unreadableGroups);
-        ControllerObservation notSampled = ControllerObservation.unavailable("controller_not_sampled");
+        ControllerObservation observation;
+        if (controllerObserver == null) {
+            observation = ControllerObservation.unavailable("controller_not_sampled");
+        } else {
+            ControllerObservation supplied = controllerObserver.apply(immutableCells);
+            observation = supplied != null
+                    ? supplied
+                    : ControllerObservation.unavailable("controller_observation_missing");
+        }
 
         return new StructureSnapshot(
                 meta.snapshotId(),
@@ -210,9 +234,9 @@ public final class SnapshotAssembler {
                 meta.dataRevision(),
                 meta.sampledAt(),
                 box,
-                cells,
+                immutableCells,
                 ranges,
-                notSampled
+                observation
         );
     }
 
