@@ -43,6 +43,8 @@ public final class FluidTankValidatorTest {
         test("valid_geometry_with_matching_controller_is_formed", FluidTankValidatorTest::validGeometryWithMatchingControllerIsFormed);
         test("valid_geometry_multiple_controllers_not_formed", FluidTankValidatorTest::validGeometryMultipleControllersNotFormed);
         test("valid_geometry_controller_outside_or_bounds_mismatch", FluidTankValidatorTest::validGeometryControllerOutsideOrBoundsMismatch);
+        test("controller_in_selection_flag_conflicts_are_unknown", FluidTankValidatorTest::controllerInSelectionFlagConflictsAreUnknown);
+        test("missing_controller_actual_bounds_is_unknown", FluidTankValidatorTest::missingControllerActualBoundsIsUnknown);
         test("invalid_geometry_with_conflicting_full_controller", FluidTankValidatorTest::invalidGeometryWithConflictingFullController);
         test("all_air_with_empty_controller_groups_is_not_formed", FluidTankValidatorTest::allAirWithEmptyControllerGroupsIsNotFormed);
         test("immutability_and_defensive_copies", FluidTankValidatorTest::immutabilityAndDefensiveCopies);
@@ -385,9 +387,10 @@ public final class FluidTankValidatorTest {
 
     private static void validGeometryControllerOutsideOrBoundsMismatch() {
         BlockBox box = BlockBox.fromCorners(FROM, TO);
+        BlockBox shifted = BlockBox.fromCorners(new BlockCoord(100, 63, 200), new BlockCoord(102, 67, 202));
         BlockBox larger = BlockBox.fromCorners(FROM, new BlockCoord(102, 68, 202));
         ControllerObservation outside = ControllerObservation.available("create", List.of(
-                new ControllerGroup(new BlockCoord(100, 63, 200), 3, 5, Axis.Y, larger, 45, false, true, null)));
+                new ControllerGroup(new BlockCoord(100, 63, 200), 3, 5, Axis.Y, shifted, 45, false, true, null)));
         DiagnosisResult d1 = VALIDATOR.validate("diag_out", buildSnapshot(box, Map.of(), outside));
         assertEquals(StructureStatus.VALID, d1.structureStatus(), "VALID");
         assertEquals(FormationStatus.NOT_FORMED, d1.formationStatus(), "NOT_FORMED");
@@ -404,6 +407,48 @@ public final class FluidTankValidatorTest {
         DiagnosisResult d3 = VALIDATOR.validate("diag_ax", buildSnapshot(box, Map.of(), wrongAxis));
         assertEquals(FormationStatus.NOT_FORMED, d3.formationStatus(), "wrong axis NOT_FORMED");
         assertEquals("dimensions_mismatch", d3.formationReason(), "axis reason");
+    }
+
+    private static void controllerInSelectionFlagConflictsAreUnknown() {
+        BlockBox box = BlockBox.fromCorners(FROM, TO);
+
+        // P1: controller coordinate is outside selection while controllerInSelection=true.
+        ControllerObservation outClaimedIn = ControllerObservation.available("review", List.of(
+                new ControllerGroup(new BlockCoord(99, 64, 200), 3, 4, Axis.Y, box, 36, true, true, null)));
+        DiagnosisResult d1 = VALIDATOR.validate("diag_p1_fwd", buildSnapshot(box, Map.of(), outClaimedIn));
+        assertEquals(StructureStatus.VALID, d1.structureStatus(), "VALID");
+        assertEquals(FormationStatus.UNKNOWN, d1.formationStatus(), "out-claimed-in -> UNKNOWN");
+        assertEquals("controller_in_selection_conflict", d1.formationReason(), "conflict reason");
+        assertFalse(d1.isTargetFormed(), "not formed");
+
+        // Reverse conflict: controller coordinate is inside selection while controllerInSelection=false.
+        ControllerObservation inClaimedOut = ControllerObservation.available("review", List.of(
+                new ControllerGroup(box.origin(), 3, 4, Axis.Y, box, 36, false, true, null)));
+        DiagnosisResult d2 = VALIDATOR.validate("diag_p1_rev", buildSnapshot(box, Map.of(), inClaimedOut));
+        assertEquals(StructureStatus.VALID, d2.structureStatus(), "VALID");
+        assertEquals(FormationStatus.UNKNOWN, d2.formationStatus(), "in-claimed-out -> UNKNOWN");
+        assertEquals("controller_in_selection_conflict", d2.formationReason(), "reverse conflict reason");
+        assertFalse(d2.isTargetFormed(), "not formed");
+
+        // Self-inconsistent bounds: controller coordinate is outside its own actualBounds.
+        ControllerObservation boundsConflict = ControllerObservation.available("review", List.of(
+                new ControllerGroup(new BlockCoord(99, 64, 200), 3, 4, Axis.Y, box, 36, false, true, null)));
+        DiagnosisResult d3 = VALIDATOR.validate("diag_bounds_cf", buildSnapshot(box, Map.of(), boundsConflict));
+        assertEquals(StructureStatus.VALID, d3.structureStatus(), "VALID");
+        assertEquals(FormationStatus.UNKNOWN, d3.formationStatus(), "controller outside actualBounds -> UNKNOWN");
+        assertEquals("controller_bounds_conflict", d3.formationReason(), "bounds conflict reason");
+        assertFalse(d3.isTargetFormed(), "not formed");
+    }
+
+    private static void missingControllerActualBoundsIsUnknown() {
+        BlockBox box = BlockBox.fromCorners(FROM, TO);
+        ControllerObservation missingBounds = ControllerObservation.available("review", List.of(
+                new ControllerGroup(box.origin(), 3, 4, Axis.Y, null, 36, true, true, null)));
+        DiagnosisResult diag = VALIDATOR.validate("diag_p2", buildSnapshot(box, Map.of(), missingBounds));
+        assertEquals(StructureStatus.VALID, diag.structureStatus(), "VALID");
+        assertEquals(FormationStatus.UNKNOWN, diag.formationStatus(), "null actualBounds -> UNKNOWN");
+        assertEquals("controller_bounds_missing", diag.formationReason(), "missing bounds reason");
+        assertFalse(diag.isTargetFormed(), "not formed");
     }
 
     private static void invalidGeometryWithConflictingFullController() {

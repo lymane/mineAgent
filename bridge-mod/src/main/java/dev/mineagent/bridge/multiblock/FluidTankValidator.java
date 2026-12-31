@@ -181,6 +181,13 @@ public final class FluidTankValidator implements MultiblockValidator {
             if (group == null || !group.ready() || group.controllerPos() == null || group.mainAxis() == null) {
                 return new FormationDecision(FormationStatus.UNKNOWN, "controller_not_ready");
             }
+            boolean actualInSelection = targetBounds.containsWorld(group.controllerPos());
+            if (actualInSelection != group.controllerInSelection()) {
+                return new FormationDecision(FormationStatus.UNKNOWN, "controller_in_selection_conflict");
+            }
+            if (group.actualBounds() != null && !group.actualBounds().containsWorld(group.controllerPos())) {
+                return new FormationDecision(FormationStatus.UNKNOWN, "controller_bounds_conflict");
+            }
         }
 
         if (groups.size() > 1) {
@@ -188,22 +195,8 @@ public final class FluidTankValidator implements MultiblockValidator {
         }
 
         ControllerGroup single = groups.get(0);
-        boolean matchesTarget = single.width() == EXPECTED_SIZE.x()
-                && single.height() == EXPECTED_SIZE.y()
-                && single.mainAxis() == Axis.Y
-                && single.memberCount() == EXPECTED_VOLUME
-                && single.controllerInSelection()
-                && targetBounds.equals(single.actualBounds());
-
-        if (matchesTarget) {
-            if (structureStatus == StructureStatus.VALID) {
-                return new FormationDecision(FormationStatus.FORMED, null);
-            }
-            // A controller claiming full 36-block formation conflicts with observed missing/wrong blocks.
-            return new FormationDecision(FormationStatus.UNKNOWN, "controller_observation_conflicts_with_blocks");
-        }
-
-        if (!single.controllerInSelection()) {
+        boolean actualInSelection = targetBounds.containsWorld(single.controllerPos());
+        if (!actualInSelection) {
             return new FormationDecision(FormationStatus.NOT_FORMED, "controller_outside_selection");
         }
         if (single.actualBounds() != null && !targetBounds.equals(single.actualBounds())) {
@@ -215,9 +208,13 @@ public final class FluidTankValidator implements MultiblockValidator {
                 || single.memberCount() != EXPECTED_VOLUME) {
             return new FormationDecision(FormationStatus.NOT_FORMED, "dimensions_mismatch");
         }
-        if (structureStatus == StructureStatus.INVALID) {
-            return new FormationDecision(FormationStatus.NOT_FORMED, "structure_invalid");
+        if (single.actualBounds() == null) {
+            return new FormationDecision(FormationStatus.UNKNOWN, "controller_bounds_missing");
         }
-        return new FormationDecision(FormationStatus.NOT_FORMED, "actual_bounds_mismatch");
+        if (structureStatus == StructureStatus.VALID) {
+            return new FormationDecision(FormationStatus.FORMED, null);
+        }
+        // A controller claiming full 36-block formation conflicts with observed missing/wrong blocks.
+        return new FormationDecision(FormationStatus.UNKNOWN, "controller_observation_conflicts_with_blocks");
     }
 }
