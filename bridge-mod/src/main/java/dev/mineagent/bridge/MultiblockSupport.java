@@ -38,10 +38,12 @@ public final class MultiblockSupport {
         probeCreate();
         probePonderPlayback();
         MineAgentBridge.LOG.info(
-                "[mineagent] multiblock capabilities: createReady={} (installed={}, reason={}), ponderReady={} (ponder={}, pondererlib={}, editor={}, reason={})",
-                isCreateReady(), createInstalled, createUnavailableReason,
-                isPonderReady(), ponderModInstalled, pondererLibInstalled, pondererEditorInstalled,
-                ponderUnavailableReason);
+                "[mineagent] multiblock capabilities: createReady={} (installed={}, reason={}), "
+                        + "ponderApiAvailable={}, ponderReady={} (ponder={}, pondererlib={}, editor={}, reason={})",
+                isCreateReady(), createInstalled, createUnavailableReason(),
+                isPonderApiAvailable(), isPonderReady(),
+                ponderModInstalled, pondererLibInstalled, pondererEditorInstalled,
+                ponderUnavailableReason());
     }
 
     private static void probeCreate() {
@@ -130,9 +132,11 @@ public final class MultiblockSupport {
         }
         try {
             PonderDiagnosisApi api = (PonderDiagnosisApi) implCls.getDeclaredConstructor().newInstance();
-            if (api.available() && api.runtimeReady()) {
+            // Cache whenever API signatures are available so LYM-23 can transition runtimeReady
+            // from false (not initialized) to true and back to false upon release.
+            if (api.available()) {
                 ponderApi = api;
-                ponderUnavailableReason = null;
+                ponderUnavailableReason = api.unavailableReason();
             } else {
                 ponderApi = null;
                 ponderUnavailableReason = nonBlankOr(api.unavailableReason(), "ponder_adapter_init_failed");
@@ -196,6 +200,16 @@ public final class MultiblockSupport {
         return pondererEditorInstalled;
     }
 
+    public static boolean isPonderApiAvailable() {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) return false;
+        try {
+            return api.available();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static boolean isPonderReady() {
         PonderDiagnosisApi api = ponderApi();
         if (api == null) return false;
@@ -206,6 +220,40 @@ public final class MultiblockSupport {
         }
     }
 
+    /** Transitions cached Ponder adapter to ready after live runtime initialization succeeds (LYM-23). */
+    public static boolean markPonderRuntimeReady() {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) return false;
+        try {
+            return api.markRuntimeReady();
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.warn("[mineagent] failed to mark Ponder runtime ready: {}", t.toString());
+            return false;
+        }
+    }
+
+    /** Records live Ponder runtime initialization/playback failure (LYM-23). */
+    public static void markPonderRuntimeFailed(String reason) {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) return;
+        try {
+            api.markRuntimeFailed(reason);
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.warn("[mineagent] failed to mark Ponder runtime failed: {}", t.toString());
+        }
+    }
+
+    /** Drops Ponder runtime readiness after session release or world teardown (LYM-23). */
+    public static void markPonderRuntimeReleased() {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) return;
+        try {
+            api.markRuntimeReleased();
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.warn("[mineagent] failed to mark Ponder runtime released: {}", t.toString());
+        }
+    }
+
     public static String createUnavailableReason() {
         if (!initialized) init();
         return isCreateReady() ? null : createUnavailableReason;
@@ -213,13 +261,23 @@ public final class MultiblockSupport {
 
     public static String ponderUnavailableReason() {
         if (!initialized) init();
-        return isPonderReady() ? null : ponderUnavailableReason;
+        if (isPonderReady()) return null;
+        PonderDiagnosisApi api = ponderApi;
+        if (api != null) {
+            try {
+                return nonBlankOr(api.unavailableReason(), "ponder_runtime_not_initialized");
+            } catch (Throwable t) {
+                return "ponder_adapter_init_failed";
+            }
+        }
+        return ponderUnavailableReason;
     }
 
     public static JsonObject statusJson() {
         if (!initialized) init();
         JsonObject o = Json.obj();
         boolean cReady = isCreateReady();
+        boolean pApiAvailable = isPonderApiAvailable();
         boolean pReady = isPonderReady();
         o.addProperty("createInstalled", createInstalled);
         o.addProperty("createReady", cReady);
@@ -229,8 +287,9 @@ public final class MultiblockSupport {
         o.addProperty("ponderModInstalled", ponderModInstalled);
         o.addProperty("pondererLibInstalled", pondererLibInstalled);
         o.addProperty("pondererEditorInstalled", pondererEditorInstalled);
+        o.addProperty("ponderApiAvailable", pApiAvailable);
         o.addProperty("ponderReady", pReady);
-        addNullableString(o, "ponderUnavailableReason", pReady ? null : ponderUnavailableReason);
+        addNullableString(o, "ponderUnavailableReason", pReady ? null : ponderUnavailableReason());
         return o;
     }
 

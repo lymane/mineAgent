@@ -8,6 +8,7 @@ import com.nododiiiii.ponderer.runtime.spi.RegistrationContribution;
 import com.nododiiiii.ponderer.runtime.spi.StructureSource;
 import com.nododiiiii.ponderer.scene.SceneSnapshot;
 import dev.mineagent.bridge.multiblock.PonderDiagnosisApi;
+import dev.mineagent.bridge.multiblock.PonderRuntimeState;
 import dev.mineagent.bridge.util.Dist2;
 import net.createmod.ponder.foundation.ui.PonderUI;
 
@@ -16,24 +17,21 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Optional client-side Ponder + Ponderer Lib playback capability probe.
- * Does not require the full Ponderer editor mod and never mutates Ponder's global catalog.
+ * Probing only marks dependency/API availability; live runtime readiness remains false
+ * until LYM-23 explicitly signals successful initialization via {@link #markRuntimeReady()}.
  */
 public final class PonderDiagnosisBridgeImpl implements PonderDiagnosisApi {
-    private final boolean available;
-    private final boolean runtimeReady;
-    private final String unavailableReason;
+    private final PonderRuntimeState state;
 
     public PonderDiagnosisBridgeImpl() {
         if (!Dist2.isClient()) {
-            this.available = false;
-            this.runtimeReady = false;
-            this.unavailableReason = "client_only";
+            this.state = PonderRuntimeState.forUnavailableApi("client_only");
             return;
         }
         String failure = verifyPlaybackApi();
-        this.available = (failure == null);
-        this.runtimeReady = (failure == null);
-        this.unavailableReason = failure;
+        this.state = (failure == null)
+                ? PonderRuntimeState.forAvailableApi()
+                : PonderRuntimeState.forUnavailableApi(failure);
     }
 
     private static String verifyPlaybackApi() {
@@ -61,16 +59,31 @@ public final class PonderDiagnosisBridgeImpl implements PonderDiagnosisApi {
 
     @Override
     public boolean available() {
-        return available;
+        return state.apiAvailable();
     }
 
     @Override
     public boolean runtimeReady() {
-        return runtimeReady;
+        return state.runtimeReady();
     }
 
     @Override
     public String unavailableReason() {
-        return unavailableReason;
+        return state.unavailableReason();
+    }
+
+    @Override
+    public boolean markRuntimeReady() {
+        return state.markReady();
+    }
+
+    @Override
+    public void markRuntimeFailed(String reason) {
+        state.markFailed(reason);
+    }
+
+    @Override
+    public void markRuntimeReleased() {
+        state.markReleased();
     }
 }
