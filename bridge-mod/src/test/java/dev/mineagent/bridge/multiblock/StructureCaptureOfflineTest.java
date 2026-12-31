@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -52,6 +53,10 @@ public final class StructureCaptureOfflineTest {
                 StructureCaptureOfflineTest::snapshotImmutabilityAndNoMutableLeaks);
         test("guarded_execution_discards_on_timeout_session_change_dimension_change_and_lan",
                 StructureCaptureOfflineTest::guardedExecutionDiscardsOnTimeoutSessionChangeDimensionChangeAndLan);
+        test("volume_and_phase_one_limits_reject_before_dispatch_and_allocation",
+                StructureCaptureOfflineTest::volumeAndPhaseOneLimitsRejectBeforeDispatchAndAllocation);
+        test("guarded_execution_enforces_initial_session_baseline_across_scheduling",
+                StructureCaptureOfflineTest::guardedExecutionEnforcesInitialSessionBaselineAcrossScheduling);
 
         System.out.println("SUMMARY: passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -454,16 +459,40 @@ public final class StructureCaptureOfflineTest {
                 }
         ), "session changed", "session switched during capture");
 
-        // Open to LAN detected on caller post-check.
+        // Open to LAN detected before dispatch.
+        AtomicInteger runnerCallsOnLan = new AtomicInteger();
+        assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                new SnapshotAssembler.TaskRunner() {
+                    @Override
+                    public <T> T run(Supplier<T> task, long timeoutMs) {
+                        runnerCallsOnLan.incrementAndGet();
+                        return task.get();
+                    }
+                },
+                liveSession::get,
+                () -> false,
+                () -> SnapshotAssembler.assemble(meta("sess_ok"), box,
+                        pos -> new BlockReading(TANK, "Fluid Tank", Map.of()))
+        ), "open to LAN", "LAN publish pre-check");
+        assertEquals(0, runnerCallsOnLan.get(), "runner not called when already open to LAN");
+
+        // Open to LAN detected on post-check after capture finishes.
+        AtomicBoolean stillPrivate = new AtomicBoolean(true);
         assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
                 OVERWORLD,
                 5_000L,
                 clock::get,
                 directRunner,
                 liveSession::get,
-                () -> false,
-                () -> SnapshotAssembler.assemble(meta("sess_ok"), box,
-                        pos -> new BlockReading(TANK, "Fluid Tank", Map.of()))
+                stillPrivate::get,
+                () -> {
+                    stillPrivate.set(false);
+                    return SnapshotAssembler.assemble(meta("sess_ok"), box,
+                            pos -> new BlockReading(TANK, "Fluid Tank", Map.of()));
+                }
         ), "open to LAN", "LAN publish post-check");
 
         // Dimension change error propagates without wrapping.
@@ -478,6 +507,195 @@ public final class StructureCaptureOfflineTest {
                     throw new IllegalStateException("dimension changed during structure capture; aborting");
                 }
         ), "dimension changed", "dimension changed mid-capture");
+    }
+
+    private static void volumeAndPhaseOneLimitsRejectBeforeDispatchAndAllocation() {
+        // Normal 36-block [3,4,3] selection passes pre-dispatch, plan, and assemble.
+        BlockBox okBox = CaptureBounds.validatePreDispatch(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(2, 67, 2),
+                SIZE,
+                SIZE);
+        assertEquals(36, okBox.volume(), "normal 36 blocks");
+        CaptureBounds okPlan = CaptureBounds.plan(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(2, 67, 2),
+                SIZE, -64, 320);
+        assertEquals(36, okPlan.box().volume(), "normal plan volume");
+        StructureSnapshot okSnap = SnapshotAssembler.assemble(
+                meta("sess_ok"), okPlan.box(), pos -> new BlockReading(TANK, "Fluid Tank", Map.of()));
+        assertEquals(36, okSnap.checkedBlocks(), "normal assembled");
+
+        // Codex reproduction: matching [256,64,256] (volume=4,194,304) must fail everywhere before allocation.
+        BlockCoord hugeFrom = new BlockCoord(0, 64, 0);
+        BlockCoord hugeTo = new BlockCoord(255, 127, 255);
+        BlockCoord hugeSize = new BlockCoord(256, 64, 256);
+        assertThrowsIllegal(() -> CaptureBounds.validatePreDispatch(hugeFrom, hugeTo, hugeSize, SIZE),
+                "pre-dispatch rejects huge [256,64,256]");
+        assertThrowsIllegal(() -> CaptureBounds.plan(hugeFrom, hugeTo, hugeSize, -64, 320),
+                "plan rejects huge [256,64,256]");
+        AtomicInteger readerCalls = new AtomicInteger();
+        BlockBox hugeBox = BlockBox.fromCorners(hugeFrom, hugeTo).requireSize(hugeSize);
+        assertThrowsIllegal(() -> SnapshotAssembler.assemble(meta("sess_huge"), hugeBox, pos -> {
+            readerCalls.incrementAndGet();
+            return new BlockReading(TANK, "Fluid Tank", Map.of());
+        }), "assemble rejects huge [256,64,256]");
+        assertEquals(0, readerCalls.get(), "reader never called for huge box");
+
+        // Matching [4,4,4] (volume=64) is within generic cap but exceeds phase-one fixed [3,4,3].
+        assertThrowsIllegal(() -> CaptureBounds.validatePreDispatch(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(3, 67, 3),
+                new BlockCoord(4, 4, 4),
+                SIZE), "pre-dispatch rejects [4,4,4] outside phase-one [3,4,3]");
+
+        // Generic volume limit exact boundary: 16x16x16 = 4096 allowed, 17x16x16 = 4352 rejected.
+        CaptureBounds atVolumeCap = CaptureBounds.plan(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(15, 79, 15),
+                new BlockCoord(16, 16, 16), -64, 320);
+        assertEquals(4_096, atVolumeCap.box().volume(), "4096 passes generic volume cap");
+        assertThrowsIllegal(() -> CaptureBounds.plan(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(16, 79, 15),
+                new BlockCoord(17, 16, 16), -64, 320), "4352 exceeds generic volume cap");
+
+        // Generic chunk span limit exact boundary: 128x1x32 = 4096 aligned -> 8x2 = 16 chunks allowed,
+        // shifted to [15..142] x [15..46] -> 9x3 = 27 chunks (> 16) rejected before chunk list allocation.
+        CaptureBounds atChunkCap = CaptureBounds.plan(
+                new BlockCoord(0, 64, 0),
+                new BlockCoord(127, 64, 31),
+                new BlockCoord(128, 1, 32), -64, 320);
+        assertEquals(16, atChunkCap.chunks().size(), "16 chunks passes generic chunk cap");
+        assertThrowsIllegal(() -> CaptureBounds.plan(
+                new BlockCoord(15, 64, 15),
+                new BlockCoord(142, 64, 46),
+                new BlockCoord(128, 1, 32), -64, 320), "27 chunks exceeds MAX_CAPTURE_CHUNKS=16");
+    }
+
+    private static void guardedExecutionEnforcesInitialSessionBaselineAcrossScheduling() {
+        BlockBox box = BlockBox.fromCorners(new BlockCoord(0, 64, 0), new BlockCoord(2, 67, 2));
+        AtomicLong clock = new AtomicLong(1_000_000L);
+
+        // Stable session A succeeds.
+        AtomicReference<String> stableSession = new AtomicReference<>("sess_A");
+        SnapshotAssembler.TaskRunner directRunner = new SnapshotAssembler.TaskRunner() {
+            @Override
+            public <T> T run(Supplier<T> task, long timeoutMs) {
+                return task.get();
+            }
+        };
+        StructureSnapshot ok = SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                directRunner,
+                stableSession::get,
+                () -> true,
+                () -> SnapshotAssembler.assemble(meta(stableSession.get()), box,
+                        pos -> new BlockReading(TANK, "Fluid Tank", Map.of()))
+        );
+        assertEquals("sess_A", ok.sessionId(), "stable session A returns snapshot A");
+
+        // Codex reproduction: initial A, runner switches to B before task.get(), captureTask reads B.
+        AtomicReference<String> switchToB = new AtomicReference<>("sess_A");
+        AtomicInteger captureCallsB = new AtomicInteger();
+        SnapshotAssembler.TaskRunner switchRunnerB = new SnapshotAssembler.TaskRunner() {
+            @Override
+            public <T> T run(Supplier<T> task, long timeoutMs) {
+                switchToB.set("sess_B");
+                return task.get();
+            }
+        };
+        assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                switchRunnerB,
+                switchToB::get,
+                () -> true,
+                () -> {
+                    captureCallsB.incrementAndGet();
+                    return SnapshotAssembler.assemble(meta(switchToB.get()), box,
+                            pos -> new BlockReading(TANK, "Fluid Tank", Map.of()));
+                }
+        ), "session changed", "A->B before execution discarded");
+        assertEquals(0, captureCallsB.get(), "captureTask not run after A->B before execution");
+
+        // A -> null and A -> blank before task.get() must both be discarded without running captureTask.
+        for (String cleared : new String[]{null, "   "}) {
+            AtomicReference<String> switchToNone = new AtomicReference<>("sess_A");
+            AtomicInteger captureCallsNone = new AtomicInteger();
+            SnapshotAssembler.TaskRunner clearRunner = new SnapshotAssembler.TaskRunner() {
+                @Override
+                public <T> T run(Supplier<T> task, long timeoutMs) {
+                    switchToNone.set(cleared);
+                    return task.get();
+                }
+            };
+            assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                    OVERWORLD,
+                    5_000L,
+                    clock::get,
+                    clearRunner,
+                    switchToNone::get,
+                    () -> true,
+                    () -> {
+                        captureCallsNone.incrementAndGet();
+                        return SnapshotAssembler.assemble(meta("sess_A"), box,
+                                pos -> new BlockReading(TANK, "Fluid Tank", Map.of()));
+                    }
+            ), "session changed", "A->" + cleared + " before execution discarded");
+            assertEquals(0, captureCallsNone.get(), "captureTask not run after session cleared");
+        }
+
+        // Missing initial session before dispatch must reject without scheduling.
+        AtomicInteger runnerCallsNoSession = new AtomicInteger();
+        assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                new SnapshotAssembler.TaskRunner() {
+                    @Override
+                    public <T> T run(Supplier<T> task, long timeoutMs) {
+                        runnerCallsNoSession.incrementAndGet();
+                        return task.get();
+                    }
+                },
+                () -> null,
+                () -> true,
+                () -> SnapshotAssembler.assemble(meta("sess_A"), box,
+                        pos -> new BlockReading(TANK, "Fluid Tank", Map.of()))
+        ), "session is unavailable", "null initial session rejected");
+        assertEquals(0, runnerCallsNoSession.get(), "runner not called without initial session");
+
+        // Snapshot sessionId mismatching initial baseline A must be discarded even if live session is still A.
+        assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                directRunner,
+                stableSession::get,
+                () -> true,
+                () -> SnapshotAssembler.assemble(meta("sess_B"), box,
+                        pos -> new BlockReading(TANK, "Fluid Tank", Map.of()))
+        ), "session changed", "snapshot B mismatched initial baseline A");
+
+        // A -> null during captureTask must be discarded.
+        AtomicReference<String> clearDuring = new AtomicReference<>("sess_A");
+        assertThrowsStateContaining(() -> SnapshotAssembler.executeGuarded(
+                OVERWORLD,
+                5_000L,
+                clock::get,
+                directRunner,
+                clearDuring::get,
+                () -> true,
+                () -> {
+                    clearDuring.set(null);
+                    return SnapshotAssembler.assemble(meta("sess_A"), box,
+                            pos -> new BlockReading(TANK, "Fluid Tank", Map.of()));
+                }
+        ), "session changed", "A->null during capture discarded");
     }
 
     private static void assertTrue(boolean cond, String message) {

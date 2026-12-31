@@ -96,15 +96,49 @@ public final class SnapshotAssembler {
         Objects.requireNonNull(callerStillPrivateSingleplayer, "callerStillPrivateSingleplayer");
         Objects.requireNonNull(captureTask, "captureTask");
 
+        // Capture and lock the initial private-singleplayer session baseline before scheduling.
+        if (!callerStillPrivateSingleplayer.getAsBoolean()) {
+            throw new IllegalStateException(
+                    "world is open to LAN or unavailable; MineAgent structure capture is disabled outside private singleplayer");
+        }
+        String initialSessionId = callerSessionIdSupplier.get();
+        if (initialSessionId == null || initialSessionId.isBlank()) {
+            throw new IllegalStateException("world session is unavailable");
+        }
+
         long deadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
 
         StructureSnapshot snapshot = runner.run(() -> {
             if (nanoClock.getAsLong() >= deadline) {
                 throw new IllegalStateException("structure capture timed out before execution");
             }
+            if (!callerStillPrivateSingleplayer.getAsBoolean()) {
+                throw new IllegalStateException(
+                        "world is open to LAN or unavailable; structure capture aborted");
+            }
+            String beforeRunSession = callerSessionIdSupplier.get();
+            if (beforeRunSession == null || beforeRunSession.isBlank()
+                    || !Objects.equals(initialSessionId, beforeRunSession)) {
+                throw new IllegalStateException(
+                        "world session changed before structure capture execution; result discarded");
+            }
             StructureSnapshot result = captureTask.get();
             if (result == null) {
                 throw new IllegalStateException("structure capture returned null snapshot");
+            }
+            if (!Objects.equals(initialSessionId, result.sessionId())) {
+                throw new IllegalStateException(
+                        "world session changed during structure capture; result discarded");
+            }
+            if (!callerStillPrivateSingleplayer.getAsBoolean()) {
+                throw new IllegalStateException(
+                        "world is open to LAN or unavailable; structure capture result discarded");
+            }
+            String afterRunSession = callerSessionIdSupplier.get();
+            if (afterRunSession == null || afterRunSession.isBlank()
+                    || !Objects.equals(initialSessionId, afterRunSession)) {
+                throw new IllegalStateException(
+                        "world session changed during structure capture; result discarded");
             }
             if (nanoClock.getAsLong() > deadline) {
                 throw new IllegalStateException("structure capture timed out; result discarded");
@@ -120,7 +154,9 @@ public final class SnapshotAssembler {
                     "world is open to LAN or unavailable; structure capture result discarded");
         }
         String currentSession = callerSessionIdSupplier.get();
-        if (currentSession == null || currentSession.isBlank() || !Objects.equals(snapshot.sessionId(), currentSession)) {
+        if (currentSession == null || currentSession.isBlank()
+                || !Objects.equals(initialSessionId, currentSession)
+                || !Objects.equals(initialSessionId, snapshot.sessionId())) {
             throw new IllegalStateException(
                     "world session changed during structure capture; result discarded");
         }
@@ -135,6 +171,7 @@ public final class SnapshotAssembler {
         Objects.requireNonNull(meta, "meta");
         Objects.requireNonNull(box, "box");
         Objects.requireNonNull(reader, "reader");
+        CaptureBounds.validateVolumeLimit(box, CaptureBounds.MAX_CAPTURE_VOLUME);
 
         List<BlockCoord> localCoords = box.localCoordsInOrder();
         List<CellSample> cells = new ArrayList<>(localCoords.size());

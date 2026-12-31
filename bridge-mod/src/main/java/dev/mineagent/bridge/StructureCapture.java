@@ -1,6 +1,5 @@
 package dev.mineagent.bridge;
 
-import dev.mineagent.bridge.multiblock.BlockBox;
 import dev.mineagent.bridge.multiblock.BlockCoord;
 import dev.mineagent.bridge.multiblock.CaptureBounds;
 import dev.mineagent.bridge.multiblock.CellSample;
@@ -50,7 +49,10 @@ public final class StructureCapture {
         return capture(dimension, from, to, FluidTankValidator.EXPECTED_SIZE, playerName, DEFAULT_TIMEOUT_MS);
     }
 
-    /** Captures an inclusive bounding box in the player's current dimension using default timeout. */
+    /**
+     * Captures a fixed {@code [3,4,3]} (36-block) selection in the player's current dimension
+     * using default timeout. Any size outside the phase-one limit is rejected before scheduling.
+     */
     public static StructureSnapshot capture(
             String dimension,
             BlockCoord from,
@@ -61,7 +63,10 @@ public final class StructureCapture {
         return capture(dimension, from, to, expectedSize, playerName, DEFAULT_TIMEOUT_MS);
     }
 
-    /** Captures an inclusive bounding box on the integrated server thread with session and timeout guards. */
+    /**
+     * Captures a fixed {@code [3,4,3]} (36-block) selection on the integrated server thread with
+     * pre-dispatch size/volume limits, session baseline checks, and timeout guards.
+     */
     public static StructureSnapshot capture(
             String dimension,
             BlockCoord from,
@@ -81,8 +86,8 @@ public final class StructureCapture {
             throw new IllegalArgumentException("timeoutMs must be positive: " + timeoutMs);
         }
 
-        // Fast-fail pure coordinate, size, and overflow checks before scheduling onto the server thread.
-        BlockBox.fromCorners(from, to).requireSize(expectedSize);
+        // Fast-fail phase-one [3,4,3] size, volume, and overflow checks before scheduling onto the server thread.
+        CaptureBounds.validatePreDispatch(from, to, expectedSize, FluidTankValidator.EXPECTED_SIZE);
 
         return SnapshotAssembler.executeGuarded(
                 requestedDim,

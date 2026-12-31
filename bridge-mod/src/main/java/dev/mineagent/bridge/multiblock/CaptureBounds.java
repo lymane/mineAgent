@@ -13,6 +13,10 @@ import java.util.Objects;
 public record CaptureBounds(BlockBox box, List<ChunkKey> chunks) {
     /** Legal Minecraft horizontal block coordinates are [-WORLD_HORIZONTAL_LIMIT, WORLD_HORIZONTAL_LIMIT - 1]. */
     public static final int WORLD_HORIZONTAL_LIMIT = 30_000_000;
+    /** Hard per-capture volume cap guarding server-thread allocation and runtime. */
+    public static final int MAX_CAPTURE_VOLUME = 4_096;
+    /** Hard per-capture chunk span cap guarding chunk lookups on the server thread. */
+    public static final int MAX_CAPTURE_CHUNKS = 16;
 
     public CaptureBounds {
         Objects.requireNonNull(box, "box");
@@ -41,9 +45,45 @@ public record CaptureBounds(BlockBox box, List<ChunkKey> chunks) {
         }
     }
 
+    /** Validates that {@code box} does not exceed {@code maxVolume} before per-cell allocation. */
+    public static void validateVolumeLimit(BlockBox box, int maxVolume) {
+        Objects.requireNonNull(box, "box");
+        if (maxVolume <= 0) {
+            throw new IllegalArgumentException("maxVolume must be positive: " + maxVolume);
+        }
+        int volume = box.volume();
+        if (volume > maxVolume) {
+            throw new IllegalArgumentException(
+                    "capture_volume_limit_exceeded: volume " + volume + " exceeds max " + maxVolume);
+        }
+    }
+
     /**
-     * Validates corners, expected size, build height {@code [minY, maxYExclusive)}, and
-     * horizontal world hard limits, then computes covered chunks in deterministic {@code (cz, cx)} order.
+     * Pre-dispatch guard enforcing an allowed fixed selection size and hard volume cap
+     * before scheduling work onto the integrated server thread.
+     */
+    public static BlockBox validatePreDispatch(
+            BlockCoord from,
+            BlockCoord to,
+            BlockCoord expectedSize,
+            BlockCoord allowedSize
+    ) {
+        Objects.requireNonNull(from, "from");
+        Objects.requireNonNull(to, "to");
+        Objects.requireNonNull(expectedSize, "expectedSize");
+        Objects.requireNonNull(allowedSize, "allowedSize");
+        if (!expectedSize.equals(allowedSize)) {
+            throw new IllegalArgumentException(
+                    "unsupported_capture_size: expected " + allowedSize + ", got " + expectedSize);
+        }
+        BlockBox box = BlockBox.fromCorners(from, to).requireSize(expectedSize);
+        validateVolumeLimit(box, MAX_CAPTURE_VOLUME);
+        return box;
+    }
+
+    /**
+     * Validates corners, expected size, volume/chunk limits, build height {@code [minY, maxYExclusive)},
+     * and horizontal world hard limits, then computes covered chunks in deterministic {@code (cz, cx)} order.
      */
     public static CaptureBounds plan(
             BlockCoord from,
@@ -58,6 +98,7 @@ public record CaptureBounds(BlockBox box, List<ChunkKey> chunks) {
         }
         BlockBox box = BlockBox.fromCorners(from, to);
         box.requireSize(expectedSize);
+        validateVolumeLimit(box, MAX_CAPTURE_VOLUME);
 
         if (box.origin().y() < minY || box.max().y() >= maxYExclusive) {
             throw new IllegalArgumentException(
@@ -77,7 +118,13 @@ public record CaptureBounds(BlockBox box, List<ChunkKey> chunks) {
         int minCz = box.origin().z() >> 4;
         int maxCz = box.max().z() >> 4;
 
-        List<ChunkKey> chunks = new ArrayList<>((maxCx - minCx + 1) * (maxCz - minCz + 1));
+        long chunkCount = ((long) maxCx - (long) minCx + 1L) * ((long) maxCz - (long) minCz + 1L);
+        if (chunkCount <= 0L || chunkCount > MAX_CAPTURE_CHUNKS) {
+            throw new IllegalArgumentException(
+                    "capture_chunk_limit_exceeded: chunk span " + chunkCount + " exceeds max " + MAX_CAPTURE_CHUNKS);
+        }
+
+        List<ChunkKey> chunks = new ArrayList<>((int) chunkCount);
         for (int cz = minCz; cz <= maxCz; cz++) {
             for (int cx = minCx; cx <= maxCx; cx++) {
                 chunks.add(new ChunkKey(cx, cz));
