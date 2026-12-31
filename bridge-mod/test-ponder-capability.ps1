@@ -30,9 +30,18 @@ $testClasses = Join-Path $root 'build\test-ponder-classes'
 if (Test-Path $testClasses) { Remove-Item $testClasses -Recurse -Force }
 New-Item -ItemType Directory -Path $testClasses -Force | Out-Null
 
+$mainSrc = Join-Path $root 'src\main\java'
 $sources = @(
-    (Join-Path $root 'src\main\java\dev\mineagent\bridge\multiblock\PonderDiagnosisApi.java'),
-    (Join-Path $root 'src\main\java\dev\mineagent\bridge\multiblock\PonderRuntimeState.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\BlockCoord.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\BlockBox.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\CellSample.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\ControllerObservation.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\UnreadableRange.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\StructureSnapshot.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\DiagnosisStructureRegistry.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\PonderSceneSpec.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\PonderDiagnosisApi.java'),
+    (Join-Path $mainSrc 'dev\mineagent\bridge\multiblock\PonderRuntimeState.java'),
     (Join-Path $root 'src\test\java\dev\mineagent\bridge\multiblock\PonderCapabilityStateTest.java')
 )
 Write-Host "Compiling $($sources.Count) source files (pure JDK 21)..." -ForegroundColor Cyan

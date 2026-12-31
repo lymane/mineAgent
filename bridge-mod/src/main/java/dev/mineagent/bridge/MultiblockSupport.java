@@ -1,12 +1,15 @@
 package dev.mineagent.bridge;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import dev.mineagent.bridge.multiblock.BlockBox;
 import dev.mineagent.bridge.multiblock.CellSample;
 import dev.mineagent.bridge.multiblock.ControllerObservation;
 import dev.mineagent.bridge.multiblock.CreateMultiblockApi;
 import dev.mineagent.bridge.multiblock.PonderDiagnosisApi;
+import dev.mineagent.bridge.multiblock.PonderSceneSpec;
 import dev.mineagent.bridge.util.Dist2;
 import net.minecraft.server.level.ServerLevel;
 import net.neoforged.fml.ModList;
@@ -283,6 +286,100 @@ public final class MultiblockSupport {
         } catch (Throwable t) {
             MineAgentBridge.LOG.warn("[mineagent] failed to mark Ponder runtime released: {}", t.toString());
         }
+    }
+
+    /** Production entry point: compiles and opens a single temporary Ponder scene from an external spec. */
+    public static JsonObject playPonderScene(PonderSceneSpec spec) {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) {
+            return unavailablePonderJson();
+        }
+        try {
+            return parseObjectOrWrap(api.playSingleSceneJson(spec));
+        } catch (Throwable t) {
+            return errorPonderJson("ponder_play_failed", t);
+        }
+    }
+
+    /** Replays the currently active temporary Ponder scene from its PonderLevel backup. */
+    public static JsonObject replayPonderScene() {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) {
+            return unavailablePonderJson();
+        }
+        try {
+            return parseObjectOrWrap(api.replayActiveSceneJson());
+        } catch (Throwable t) {
+            return errorPonderJson("ponder_replay_failed", t);
+        }
+    }
+
+    /** Idempotently closes the currently active temporary Ponder scene. */
+    public static JsonObject closePonderScene() {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) {
+            return unavailablePonderJson();
+        }
+        try {
+            return parseObjectOrWrap(api.closeActiveSceneJson());
+        } catch (Throwable t) {
+            return errorPonderJson("ponder_close_failed", t);
+        }
+    }
+
+    /** Releases active UI, PlaybackSession, RuntimeEngine, and cached diagnosis structures. */
+    public static void releasePonderRuntime() {
+        PonderDiagnosisApi api = ponderApi;
+        if (api == null) return;
+        try {
+            api.releaseRuntime();
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.warn("[mineagent] failed to release Ponder runtime: {}", t.toString());
+        }
+    }
+
+    /** Client-only dev verification runner (never exposed as an MCP tool). */
+    public static JsonObject runPonderDevCommand(String action) {
+        PonderDiagnosisApi api = ponderApi();
+        if (api == null) {
+            return unavailablePonderJson();
+        }
+        try {
+            return parseObjectOrWrap(api.runDevSingleGapVerificationJson(action));
+        } catch (Throwable t) {
+            return errorPonderJson("ponder_dev_command_failed", t);
+        }
+    }
+
+    private static JsonObject unavailablePonderJson() {
+        JsonObject o = Json.obj();
+        o.addProperty("ok", false);
+        o.addProperty("reason", nonBlankOr(ponderUnavailableReason(), "ponder_api_unavailable"));
+        return o;
+    }
+
+    private static JsonObject errorPonderJson(String fallbackCode, Throwable t) {
+        JsonObject o = Json.obj();
+        o.addProperty("ok", false);
+        String msg = t.getMessage();
+        o.addProperty("reason", (msg == null || msg.isBlank()) ? fallbackCode : msg);
+        return o;
+    }
+
+    private static JsonObject parseObjectOrWrap(String raw) {
+        if (raw == null || raw.isBlank()) {
+            JsonObject o = Json.obj();
+            o.addProperty("ok", false);
+            o.addProperty("reason", "empty_response");
+            return o;
+        }
+        JsonElement el = JsonParser.parseString(raw);
+        if (el.isJsonObject()) {
+            return el.getAsJsonObject();
+        }
+        JsonObject o = Json.obj();
+        o.add("value", el);
+        return o;
     }
 
     public static String createUnavailableReason() {

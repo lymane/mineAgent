@@ -23,4 +23,40 @@ public interface PonderDiagnosisApi {
 
     /** Signals playback runtime release/teardown, dropping readiness back to not-initialized. */
     void markRuntimeReleased();
+
+    /**
+     * Production entry point: compiles and opens a single temporary Ponder scene backed by an
+     * external {@link PonderSceneSpec}. Returns a JSON object string summarizing outcome/state.
+     */
+    default String playSingleSceneJson(PonderSceneSpec spec) {
+        return "{\"ok\":false,\"reason\":\"ponder_playback_not_supported\"}";
+    }
+
+    /** Replays the currently active temporary Ponder scene from its backup. */
+    default String replayActiveSceneJson() {
+        return "{\"ok\":false,\"reason\":\"ponder_playback_not_supported\"}";
+    }
+
+    /** Idempotently closes the active temporary Ponder scene and releases its PlaybackSession. */
+    default String closeActiveSceneJson() {
+        return "{\"ok\":false,\"reason\":\"ponder_playback_not_supported\"}";
+    }
+
+    /** Returns a JSON object string describing current playback runtime stats and stream counters. */
+    default String playbackStatusJson() {
+        return "{\"available\":" + available() + ",\"runtimeReady\":" + runtimeReady() + "}";
+    }
+
+    /** Releases active UI/session/engine resources and drops runtime readiness. */
+    default void releaseRuntime() {
+        markRuntimeReleased();
+    }
+
+    /**
+     * Client-only dev verification entry point (never exposed as an MCP tool).
+     * {@code action}: {@code open} | {@code replay} | {@code close} | {@code recompile} | {@code verify} | {@code status}.
+     */
+    default String runDevSingleGapVerificationJson(String action) {
+        return "{\"ok\":false,\"reason\":\"ponder_playback_not_supported\"}";
+    }
 }
