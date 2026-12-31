@@ -79,3 +79,10 @@ mineagent-ws_a81f29c3de42
 - **不得阻断游戏查询**：继续正常调用 `pack_get_profile`、`world_get_player_context`、`recipe_lookup`、`storage_get_inventory`、`bom_calculate` 与 `quest_plan_path`。
 - **禁止虚报保存成功**：只有在记忆写入工具明确返回成功时，才向玩家确认「已记录」；遇到服务离线（端口不可达 / 进程未启动）、超时或鉴权失败时，立即降级为**仅当前会话模式**。
 - **明确告知玩家**：清楚说明当前记忆服务不可用或本次保存失败（例如「Hindsight 当前不可达，本轮计算与排查结论仅在当前对话有效，未能写入持久记忆」），待服务恢复并核对 `worldId` 后再补录。
+
+---
+
+## 5. 与自动游玩日志（`playlog_list` / `playlog_edit`）的配合
+
+- Hindsight 作为主记忆源时，自动游玩日志按 `(worldId, sessionId)` 保存已确认的时长（不含单机暂停）、完成事项、故障原因与解决方法、任务变化及下次计划，避免写入原始对话、临时背包快照或连接配置。
+- 游戏退出时若宿主未能响应通知或 Hindsight 暂不可达，退出事件仍会保留为 `pending_summary`；下次重连同一 `worldId` 后调用 `playlog_edit(action="save_summary")` 补总结，并在 Hindsight 恢复后按同一 `session:<sessionId>` 幂等补录到 `mineagent-<worldId>`。

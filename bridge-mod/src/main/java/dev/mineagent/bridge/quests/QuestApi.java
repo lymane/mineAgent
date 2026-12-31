@@ -23,4 +23,8 @@ public interface QuestApi {
     default void onBeforeLevelSave(MinecraftServer server) {}
 
     void onServerStopping(MinecraftServer server);
+
+    default com.google.gson.JsonObject completedSnapshot(String playerName, String locale) {
+        return null;
+    }
 }

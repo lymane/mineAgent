@@ -7,6 +7,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import dev.mineagent.bridge.GameBridge;
 import dev.mineagent.bridge.Json;
+import dev.mineagent.bridge.PlaySessionTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -15,6 +16,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.common.NeoForge;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -23,11 +26,20 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Physical-client implementation of {@link ClientApi}, including crosshair target and timed outlines. */
 public final class ClientApiImpl implements ClientApi {
+    private static final AtomicBoolean TICK_LISTENER_REGISTERED = new AtomicBoolean(false);
+
     public ClientApiImpl() {
         ClientHighlightRenderer.registerListeners();
+        if (TICK_LISTENER_REGISTERED.compareAndSet(false, true)) {
+            NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> {
+                Minecraft client = mc();
+                PlaySessionTracker.onClientTick(client.isPaused());
+            });
+        }
     }
 
     private static Minecraft mc() {
@@ -185,6 +197,7 @@ public final class ClientApiImpl implements ClientApi {
         o.addProperty("window", client.getWindow().getWidth() + "x" + client.getWindow().getHeight());
         o.addProperty("guiScale", client.options.guiScale().get());
         o.addProperty("worldLoaded", client.level != null && client.player != null);
+        o.addProperty("paused", client.isPaused());
         o.addProperty("screen", client.screen == null ? null : client.screen.getClass().getSimpleName());
 
         HitResult hit = client.hitResult;

@@ -11,6 +11,7 @@ import {
   type BlockInspectResult,
   type BlockPos3,
   type BomUncertainty,
+  type BridgeSessionEventFile,
   type CommandSafetyTier,
   type DataEnvelope,
   type EnvelopeMeta,
@@ -43,11 +44,20 @@ import {
   type PrivateQuestManageResult,
   type PrivateQuestTaskSpec,
   type PrivateQuestUpsertSpec,
+  type PlayLogEditInput,
+  type PlayLogEditResult,
+  type PlayLogListInput,
+  type PlayLogListResult,
+  type PlayLogQuestItem,
+  type PlayLogQuestProgress,
+  type PlayLogResolvedIssue,
+  type PlayLogSessionRecord,
   type QuestNode,
   type QuestPlanFilters,
   type QuestPlanInput,
   type QuestPlanResult,
   type QuestTaskInfo,
+  type QuestProgress,
   type RecipeQueryInput,
   type RecipeQueryResult,
   type RecipeRecord,
@@ -74,6 +84,7 @@ import {
   type UiMapOverlayResult,
   type UnresolvedRecipeDetail,
   type WaypointRecord,
+  type WorldIdentity,
 } from "./contracts.js";
 import { AdvisorError } from "./errors.js";
 import {
@@ -88,8 +99,9 @@ import {
 } from "./inventory-scope.js";
 import { NetworkAliasStore } from "./networks.js";
 import { analyzePatternGaps } from "./pattern-gaps.js";
+import { PlayLogStore } from "./playlog.js";
 import { RegionStore } from "./regions.js";
-import type { RecipePreferenceStore } from "./workspace.js";
+import { computeWorkspaceId, type RecipePreferenceStore } from "./workspace.js";
 
 export interface BomToolInput {
   targetItemId: string;
@@ -337,6 +349,8 @@ export interface AdvisorServiceOptions {
   enablePrivateQuestTools?: boolean;
   regionStore?: RegionStore;
   networkAliasStore?: NetworkAliasStore;
+  playLogStore?: PlayLogStore;
+  sessionEventsDir?: string | null;
   workspaceDir?: string;
 }
 
@@ -541,12 +555,23 @@ export class AdvisorService {
   private readonly preferenceStore?: RecipePreferenceStore;
   private readonly regionStore: RegionStore;
   private readonly networkAliasStore: NetworkAliasStore;
+  private readonly playLogStore: PlayLogStore;
   private readonly enableClientUiTools: boolean;
   private readonly enableCommandTools: boolean;
   private readonly enablePatternOutputterTools: boolean;
   private readonly enablePrivateQuestTools: boolean;
   private readonly pendingCommandConfirmations = new Map<string, PendingCommandConfirmation>();
   private readonly pendingPrivateQuestConfirmations = new Map<string, PendingPrivateQuestConfirmation>();
+  private readonly questSnapshots = new Map<
+    string,
+    { baseline: Map<string, PlayLogQuestItem>; latest: Map<string, PlayLogQuestItem>; teamId: string; teamName: string; totalQuestCount: number }
+  >();
+  private lastKnownWorld: {
+    world: WorldIdentity;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null = null;
 
   constructor(
     dataSource: GameDataSource,
@@ -561,6 +586,21 @@ export class AdvisorService {
     this.networkAliasStore =
       options?.networkAliasStore ??
       new NetworkAliasStore(options?.workspaceDir ? { baseDir: options.workspaceDir } : undefined);
+    if (options?.playLogStore) {
+      this.playLogStore = options.playLogStore;
+    } else if (dataSource.kind === "mock" && !options?.workspaceDir) {
+      this.playLogStore = new PlayLogStore({
+        inMemory: true,
+        sessionEventsDir: options?.sessionEventsDir ?? null,
+      });
+    } else {
+      this.playLogStore = new PlayLogStore({
+        ...(options?.workspaceDir ? { baseDir: options.workspaceDir } : {}),
+        ...(options?.sessionEventsDir !== undefined
+          ? { sessionEventsDir: options.sessionEventsDir }
+          : {}),
+      });
+    }
     this.enableClientUiTools = options?.enableClientUiTools ?? false;
     this.enableCommandTools = options?.enableCommandTools ?? false;
     this.enablePatternOutputterTools = options?.enablePatternOutputterTools ?? false;
@@ -573,6 +613,156 @@ export class AdvisorService {
 
   getNetworkAliasStore(): NetworkAliasStore {
     return this.networkAliasStore;
+  }
+
+  getPlayLogStore(): PlayLogStore {
+    return this.playLogStore;
+  }
+
+  getLastKnownWorld(): {
+    world: WorldIdentity;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null {
+    return this.lastKnownWorld
+      ? {
+          world: structuredClone(this.lastKnownWorld.world),
+          sessionId: this.lastKnownWorld.sessionId,
+          dataRevision: this.lastKnownWorld.dataRevision,
+          ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+        }
+      : null;
+  }
+
+  private rememberActiveWorld(verified: DataEnvelope<PackProfile>): void {
+    const sessionsDir = verified.data.activeSession?.sessionsDir;
+    this.lastKnownWorld = {
+      world: structuredClone(verified.data.world),
+      sessionId: verified.sessionId,
+      dataRevision: verified.dataRevision,
+      ...(sessionsDir ? { sessionsDir } : {}),
+    };
+    if (sessionsDir) {
+      this.playLogStore.registerDiscoveredSessionsDir(sessionsDir);
+    }
+  }
+
+  private resolveOfflinePlayLogWorld(requestedWorldId?: string): {
+    world: WorldIdentity;
+    worldId: string;
+    sessionId: string;
+    dataRevision: number;
+    sessionsDir?: string;
+  } | null {
+    const trimmed = requestedWorldId?.trim();
+    if (trimmed) {
+      if (this.lastKnownWorld && computeWorkspaceId(this.lastKnownWorld.world) === trimmed) {
+        return {
+          world: structuredClone(this.lastKnownWorld.world),
+          worldId: trimmed,
+          sessionId: this.lastKnownWorld.sessionId,
+          dataRevision: this.lastKnownWorld.dataRevision,
+          ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+        };
+      }
+      const resolved = this.playLogStore.resolveKnownWorldById(
+        trimmed,
+        this.lastKnownWorld?.sessionsDir
+      );
+      if (!resolved) return null;
+      return {
+        world: resolved,
+        worldId: trimmed,
+        sessionId: "offline",
+        dataRevision: 0,
+        ...(this.lastKnownWorld?.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+      };
+    }
+    if (!this.lastKnownWorld) return null;
+    return {
+      world: structuredClone(this.lastKnownWorld.world),
+      worldId: computeWorkspaceId(this.lastKnownWorld.world),
+      sessionId: this.lastKnownWorld.sessionId,
+      dataRevision: this.lastKnownWorld.dataRevision,
+      ...(this.lastKnownWorld.sessionsDir ? { sessionsDir: this.lastKnownWorld.sessionsDir } : {}),
+    };
+  }
+
+  async ingestBridgeSessionEvent(
+    world: WorldIdentity,
+    event: BridgeSessionEventFile,
+    activeSessionId?: string
+  ): Promise<{ changed: boolean; newlyPending: PlayLogSessionRecord | null }> {
+    return this.playLogStore.ingestEvent(world, event, activeSessionId);
+  }
+
+  /**
+   * Background poll strictly for confirmed ended_normal / openedToLan events.
+   * Never uses a cached active sessionId to infer abnormal_exit for another session.
+   */
+  async pollSessionEventsForWorld(
+    world: WorldIdentity,
+    overrideSessionsDir?: string | null
+  ): Promise<PlayLogSessionRecord[]> {
+    const res = await this.playLogStore.pollEndedSessionEvents(world, {
+      overrideSessionEventsDir: overrideSessionsDir ?? this.lastKnownWorld?.sessionsDir,
+    });
+    return res.newlyPending;
+  }
+
+  private recordQuestSnapshotForPlayLog(
+    worldId: string,
+    sessionId: string,
+    progress: QuestProgress
+  ): void {
+    const key = `${worldId}:${sessionId}`;
+    const completed = new Map<string, PlayLogQuestItem>();
+    for (const node of progress.nodes) {
+      if (node.completed) {
+        completed.set(node.id, { id: node.id, title: node.title, chapter: node.chapter });
+      }
+    }
+    const existing = this.questSnapshots.get(key);
+    if (!existing) {
+      this.questSnapshots.set(key, {
+        baseline: new Map(completed),
+        latest: completed,
+        teamId: progress.teamId,
+        teamName: progress.teamName,
+        totalQuestCount: progress.nodes.length,
+      });
+      return;
+    }
+    existing.latest = completed;
+    existing.teamId = progress.teamId;
+    existing.teamName = progress.teamName;
+    existing.totalQuestCount = progress.nodes.length;
+  }
+
+  private buildFallbackQuestProgress(
+    worldId: string,
+    sessionId: string
+  ): PlayLogQuestProgress | undefined {
+    const snap = this.questSnapshots.get(`${worldId}:${sessionId}`);
+    if (!snap) return undefined;
+    const newlyCompleted: PlayLogQuestItem[] = [];
+    const reopened: PlayLogQuestItem[] = [];
+    for (const [id, item] of snap.latest.entries()) {
+      if (!snap.baseline.has(id)) newlyCompleted.push(item);
+    }
+    for (const [id, item] of snap.baseline.entries()) {
+      if (!snap.latest.has(id)) reopened.push(item);
+    }
+    return {
+      available: true,
+      teamId: snap.teamId,
+      teamName: snap.teamName,
+      newlyCompleted,
+      ...(reopened.length > 0 ? { reopened } : {}),
+      totalCompletedCount: snap.latest.size,
+      totalQuestCount: snap.totalQuestCount,
+    };
   }
 
   getAvailableToolNames(): ExposedToolName[] {
@@ -644,7 +834,31 @@ export class AdvisorService {
       throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
     }
     const profile = await this.dataSource.getProfile(sessionId);
-    return this.verifyActiveEnvelope(profile, "before returning pack profile");
+    const verified = await this.verifyActiveEnvelope(profile, "before returning pack profile");
+    this.rememberActiveWorld(verified);
+    try {
+      const synced = await this.playLogStore.syncWorldSession(
+        verified.data.world,
+        verified.sessionId,
+        {
+          dataRevision: verified.dataRevision,
+          liveSession: verified.data.activeSession,
+          nowIso: verified.sampledAt,
+          mode: "live_verify",
+        }
+      );
+      return {
+        ...verified,
+        data: {
+          ...verified.data,
+          playLog: synced.summary,
+        },
+      };
+    } catch {
+      // Do not block core profile discovery if playlog.json is unreadable or corrupt;
+      // playlog_list / playlog_edit will surface CORRUPT_DATA explicitly.
+      return verified;
+    }
   }
 
   async worldGetPlayerContext(sessionId?: string): Promise<DataEnvelope<PlayerContext>> {
@@ -1064,6 +1278,7 @@ export class AdvisorService {
 
     const progress = await this.dataSource.getQuestProgress(normalized.sessionId);
     await this.verifyActiveEnvelope(progress, "before returning quest path");
+    this.recordQuestSnapshotForPlayLog(progress.worldId, progress.sessionId, progress.data);
     const allNodes = progress.data.nodes;
     let filtered = allNodes;
     const appliedFilters: QuestPlanFilters = {};
@@ -3324,6 +3539,281 @@ export class AdvisorService {
         routeSelectionMessage: "toEmit is empty because items have multiple valid recipes and need your choice. gapPlan.routeChoices lists each item, its options, and the recommended recipe. Preview again with one selectedRecipeIds entry per routeChoice.",
       } : {}),
     } };
+  }
+
+  async playLogList(input?: PlayLogListInput): Promise<DataEnvelope<PlayLogListResult>> {
+    if (input !== undefined && !isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "playlog_list input must be a plain object.");
+    }
+    const raw = input ?? {};
+    if (raw.sessionId !== undefined && typeof raw.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (raw.worldId !== undefined && (typeof raw.worldId !== "string" || !raw.worldId.trim())) {
+      throw new AdvisorError("INVALID_ARGUMENT", "worldId must be a non-empty string.");
+    }
+    if (
+      raw.status !== undefined &&
+      raw.status !== "all" &&
+      raw.status !== "active" &&
+      raw.status !== "pending_summary" &&
+      raw.status !== "saved" &&
+      raw.status !== "skipped"
+    ) {
+      throw new AdvisorError(
+        "INVALID_ARGUMENT",
+        'status must be "all", "active", "pending_summary", "saved", or "skipped".'
+      );
+    }
+    if (raw.query !== undefined && typeof raw.query !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "query must be a string.");
+    }
+    if (
+      raw.limit !== undefined &&
+      (typeof raw.limit !== "number" || !Number.isInteger(raw.limit) || raw.limit <= 0 || raw.limit > 200)
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "limit must be an integer between 1 and 200.");
+    }
+    if (
+      raw.order !== undefined &&
+      raw.order !== "newest_first" &&
+      raw.order !== "oldest_first"
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", 'order must be "newest_first" or "oldest_first".');
+    }
+
+    let verified: DataEnvelope<PackProfile>;
+    try {
+      const profile = await this.dataSource.getProfile(raw.sessionId);
+      verified = await this.verifyActiveEnvelope(profile, "before listing play logs");
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "BRIDGE_OFFLINE") {
+        const offline = this.resolveOfflinePlayLogWorld(raw.worldId);
+        if (!offline) {
+          if (raw.worldId?.trim()) {
+            throw new AdvisorError(
+              "NOT_FOUND",
+              `No saved play log archive or ended session event found for worldId "${raw.worldId.trim()}".`
+            );
+          }
+          throw err;
+        }
+        await this.playLogStore.pollEndedSessionEvents(offline.world, {
+          overrideSessionEventsDir: offline.sessionsDir,
+        });
+        const data = await this.playLogStore.list(offline.world, raw, true);
+        return {
+          worldId: offline.worldId,
+          sessionId: offline.sessionId,
+          dataRevision: offline.dataRevision,
+          source: this.dataSource.kind,
+          sampledAt: new Date().toISOString(),
+          data,
+        };
+      }
+      throw err;
+    }
+
+    if (raw.worldId !== undefined && raw.worldId.trim() !== verified.worldId) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Requested worldId "${raw.worldId.trim()}" does not match active world "${verified.worldId}".`,
+        { requestedWorldId: raw.worldId.trim(), activeWorldId: verified.worldId }
+      );
+    }
+
+    this.rememberActiveWorld(verified);
+    await this.playLogStore.syncWorldSession(verified.data.world, verified.sessionId, {
+      dataRevision: verified.dataRevision,
+      liveSession: verified.data.activeSession,
+      nowIso: verified.sampledAt,
+      mode: "live_verify",
+    });
+    const data = await this.playLogStore.list(verified.data.world, raw, false);
+    return {
+      worldId: verified.worldId,
+      sessionId: verified.sessionId,
+      dataRevision: verified.dataRevision,
+      source: verified.source,
+      sampledAt: verified.sampledAt,
+      data,
+    };
+  }
+
+  async playLogEdit(input: PlayLogEditInput): Promise<DataEnvelope<PlayLogEditResult>> {
+    if (!isPlainObject(input)) {
+      throw new AdvisorError("INVALID_ARGUMENT", "playlog_edit input must be a plain object.");
+    }
+    if (input.sessionId !== undefined && typeof input.sessionId !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "sessionId must be a string.");
+    }
+    if (input.worldId !== undefined && (typeof input.worldId !== "string" || !input.worldId.trim())) {
+      throw new AdvisorError("INVALID_ARGUMENT", "worldId must be a non-empty string.");
+    }
+    if (
+      input.action !== "note" &&
+      input.action !== "save_summary" &&
+      input.action !== "skip"
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", 'action must be "note", "save_summary", or "skip".');
+    }
+    if (
+      input.mode !== undefined &&
+      input.mode !== "append" &&
+      input.mode !== "replace"
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", 'mode must be "append" or "replace".');
+    }
+    if (
+      input.expectedRevision !== undefined &&
+      (typeof input.expectedRevision !== "number" || !Number.isInteger(input.expectedRevision) || input.expectedRevision < 0)
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "expectedRevision must be a non-negative integer.");
+    }
+    if (input.targetSessionId !== undefined && (typeof input.targetSessionId !== "string" || !input.targetSessionId.trim())) {
+      throw new AdvisorError("INVALID_ARGUMENT", "targetSessionId must be a non-empty string.");
+    }
+    if (input.summary !== undefined && typeof input.summary !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "summary must be a string.");
+    }
+    if (
+      input.completedItems !== undefined &&
+      (!Array.isArray(input.completedItems) || !input.completedItems.every((s) => typeof s === "string"))
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "completedItems must be an array of strings.");
+    }
+    if (
+      input.openIssues !== undefined &&
+      (!Array.isArray(input.openIssues) || !input.openIssues.every((s) => typeof s === "string"))
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "openIssues must be an array of strings.");
+    }
+    if (
+      input.nextSteps !== undefined &&
+      (!Array.isArray(input.nextSteps) || !input.nextSteps.every((s) => typeof s === "string"))
+    ) {
+      throw new AdvisorError("INVALID_ARGUMENT", "nextSteps must be an array of strings.");
+    }
+    if (input.issuesResolved !== undefined) {
+      if (!Array.isArray(input.issuesResolved)) {
+        throw new AdvisorError("INVALID_ARGUMENT", "issuesResolved must be an array of objects.");
+      }
+      for (const [idx, item] of input.issuesResolved.entries()) {
+        if (
+          !isPlainObject(item) ||
+          typeof item.cause !== "string" ||
+          typeof item.resolution !== "string" ||
+          (item.topic !== undefined && typeof item.topic !== "string")
+        ) {
+          throw new AdvisorError(
+            "INVALID_ARGUMENT",
+            `issuesResolved[${idx}] must have string cause and resolution (and optional string topic).`
+          );
+        }
+      }
+    }
+    if (input.overwriteExisting !== undefined && typeof input.overwriteExisting !== "boolean") {
+      throw new AdvisorError("INVALID_ARGUMENT", "overwriteExisting must be a boolean.");
+    }
+    if (input.reason !== undefined && typeof input.reason !== "string") {
+      throw new AdvisorError("INVALID_ARGUMENT", "reason must be a string.");
+    }
+
+    let verified: DataEnvelope<PackProfile>;
+    try {
+      const profile = await this.dataSource.getProfile(input.sessionId);
+      verified = await this.verifyActiveEnvelope(profile, `before playlog_edit(${input.action})`);
+    } catch (err) {
+      if (err instanceof AdvisorError && err.code === "BRIDGE_OFFLINE") {
+        if (input.action === "note") {
+          throw err;
+        }
+        const offline = this.resolveOfflinePlayLogWorld(input.worldId);
+        if (!offline) {
+          if (input.worldId?.trim()) {
+            throw new AdvisorError(
+              "NOT_FOUND",
+              `No saved play log archive or ended session event found for worldId "${input.worldId.trim()}".`
+            );
+          }
+          throw err;
+        }
+        await this.playLogStore.pollEndedSessionEvents(offline.world, {
+          overrideSessionEventsDir: offline.sessionsDir,
+        });
+        let data: PlayLogEditResult;
+        if (input.action === "save_summary") {
+          const targetId = input.targetSessionId?.trim();
+          const fallbackQuest = targetId
+            ? this.buildFallbackQuestProgress(offline.worldId, targetId)
+            : undefined;
+          data = await this.playLogStore.saveSummary(offline.world, input, fallbackQuest, true);
+        } else {
+          data = await this.playLogStore.skipSession(offline.world, undefined, input, true);
+        }
+        return {
+          worldId: offline.worldId,
+          sessionId: offline.sessionId,
+          dataRevision: offline.dataRevision,
+          source: this.dataSource.kind,
+          sampledAt: new Date().toISOString(),
+          data,
+        };
+      }
+      throw err;
+    }
+
+    if (input.worldId !== undefined && input.worldId.trim() !== verified.worldId) {
+      throw new AdvisorError(
+        "CONFLICT",
+        `Requested worldId "${input.worldId.trim()}" does not match active world "${verified.worldId}".`,
+        { requestedWorldId: input.worldId.trim(), activeWorldId: verified.worldId }
+      );
+    }
+
+    this.rememberActiveWorld(verified);
+    await this.playLogStore.syncWorldSession(verified.data.world, verified.sessionId, {
+      dataRevision: verified.dataRevision,
+      liveSession: verified.data.activeSession,
+      nowIso: verified.sampledAt,
+      mode: "live_verify",
+    });
+
+    let data: PlayLogEditResult;
+    if (input.action === "note") {
+      data = await this.playLogStore.recordActiveNote(
+        verified.data.world,
+        verified.sessionId,
+        input
+      );
+    } else if (input.action === "save_summary") {
+      const targetId = input.targetSessionId?.trim();
+      const fallbackQuest = targetId
+        ? this.buildFallbackQuestProgress(verified.worldId, targetId)
+        : undefined;
+      data = await this.playLogStore.saveSummary(
+        verified.data.world,
+        input,
+        fallbackQuest,
+        false
+      );
+    } else {
+      data = await this.playLogStore.skipSession(
+        verified.data.world,
+        verified.sessionId,
+        input,
+        false
+      );
+    }
+
+    return {
+      worldId: verified.worldId,
+      sessionId: verified.sessionId,
+      dataRevision: verified.dataRevision,
+      source: verified.source,
+      sampledAt: verified.sampledAt,
+      data,
+    };
   }
 }
 

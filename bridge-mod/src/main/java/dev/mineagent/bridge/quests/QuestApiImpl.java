@@ -315,6 +315,43 @@ public final class QuestApiImpl implements QuestApi {
     }
 
     @Override
+    public JsonObject completedSnapshot(String playerName, String locale) {
+        try {
+            ServerQuestFile file = ServerQuestFile.INSTANCE;
+            if (file == null) return null;
+            ServerPlayer player = GameBridge.player(playerName);
+            TeamData data = file.getOrCreateTeamData(player);
+            Map<String, String> lang = loadLangTitles(locale);
+
+            JsonArray completed = Json.arr();
+            int[] totalCount = new int[]{0};
+            file.forAllQuests(quest -> {
+                if (syntheticBlockerQuestId != 0L && quest.getId() == syntheticBlockerQuestId) return;
+                totalCount[0]++;
+                if (data.getCompletedTime(quest.getId()).isPresent()) {
+                    JsonObject entry = Json.obj();
+                    entry.addProperty("id", String.valueOf(quest.getId()));
+                    entry.addProperty("title", stripFormatting(title(quest, file, locale, lang)));
+                    Chapter chapter = quest.getQuestChapter();
+                    entry.addProperty("chapter", chapter == null ? "General" : stripFormatting(title(chapter, file, locale, lang)));
+                    completed.add(entry);
+                }
+            });
+
+            JsonObject out = Json.obj();
+            out.addProperty("available", true);
+            out.addProperty("teamId", String.valueOf(data.getTeamId()));
+            out.addProperty("teamName", data.getName());
+            out.addProperty("totalQuestCount", totalCount[0]);
+            out.add("completed", completed);
+            return out;
+        } catch (Throwable t) {
+            MineAgentBridge.LOG.debug("[mineagent] failed to capture completed quest snapshot: {}", t.toString());
+            return null;
+        }
+    }
+
+    @Override
     public JsonObject queryGraph(String playerName, String chapterFilter, String locale, boolean privateOnly) {
         ServerQuestFile file = ServerQuestFile.INSTANCE;
         if (file == null) throw new IllegalStateException("quest file not loaded");
@@ -2166,6 +2203,11 @@ public final class QuestApiImpl implements QuestApi {
             return localized;
         }
         return safeTitle(object, lang);
+    }
+
+    private static String stripFormatting(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[&§][0-9a-fk-orA-FK-OR]", "").trim();
     }
 
     private static String safeTitle(QuestObjectBase object, Map<String, String> lang) {

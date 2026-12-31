@@ -143,6 +143,10 @@ public final class GameBridge {
         o.addProperty("world", String.valueOf(s.overworld().dimension().location()));
         o.addProperty("worldSessionId", worldSessionId);
         o.addProperty("saveFolder", s.getWorldPath(LevelResource.ROOT).normalize().getFileName().toString());
+        JsonObject liveSession = PlaySessionTracker.liveSessionJson();
+        if (liveSession != null) {
+            o.add("session", liveSession);
+        }
         JsonArray players = Json.arr();
         for (ServerPlayer p : s.getPlayerList().getPlayers()) {
             JsonObject po = Json.obj();

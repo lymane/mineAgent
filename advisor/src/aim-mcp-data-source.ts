@@ -161,6 +161,7 @@ interface ResolvedAimEndpoint {
   url: string;
   token?: string;
   instancePath: string;
+  sessionsDir?: string;
 }
 
 interface AimStatusPayload {
@@ -187,6 +188,7 @@ interface AimStatusPayload {
   }>;
   client?: {
     worldLoaded?: boolean;
+    paused?: boolean;
     screen?: string;
     lookingAt?: {
       blockId: string;
@@ -196,6 +198,15 @@ interface AimStatusPayload {
       face?: string;
       dimension?: string;
     } | null;
+  };
+  session?: {
+    startedAt?: string;
+    timingPolicy?: string;
+    wallDurationSeconds?: number;
+    activePlaySeconds?: number;
+    pausedSeconds?: number;
+    paused?: boolean;
+    sessionsDir?: string;
   };
   bridge?: {
     id?: string;
@@ -946,6 +957,7 @@ export class AimMcpDataSource implements GameDataSource {
     }
 
     let configPath = this.options.configPath;
+    let discoveredSessionsDir: string | undefined;
     if (!configPath) {
       let activePath: string;
       if (this.options.activeJsonPath) {
@@ -972,8 +984,15 @@ export class AimMcpDataSource implements GameDataSource {
         );
       }
       try {
-        const active = JSON.parse(readFileSync(activePath, "utf8")) as { configPath?: string };
+        const active = JSON.parse(readFileSync(activePath, "utf8")) as {
+          configPath?: string;
+          sessionsDir?: string;
+        };
         configPath = active.configPath;
+        discoveredSessionsDir =
+          typeof active.sessionsDir === "string" && active.sessionsDir.trim().length > 0
+            ? active.sessionsDir.trim()
+            : undefined;
       } catch (err) {
         throw new AdvisorError(
           "BRIDGE_OFFLINE",
@@ -1002,6 +1021,7 @@ export class AimMcpDataSource implements GameDataSource {
         url: this.options.url ?? `http://${host}:${port}/mcp`,
         token: this.options.token ?? cfg.token,
         instancePath,
+        ...(discoveredSessionsDir ? { sessionsDir: discoveredSessionsDir } : {}),
       };
       if (this.cachedEndpoint && this.cachedEndpoint.url !== endpoint.url) {
         this.mcpSessionId = null;
@@ -1588,6 +1608,29 @@ export class AimMcpDataSource implements GameDataSource {
       );
     }
 
+    const rawSession = live.status.session;
+    const effectiveSessionsDir =
+      (typeof rawSession?.sessionsDir === "string" && rawSession.sessionsDir.trim().length > 0
+        ? rawSession.sessionsDir.trim()
+        : undefined) ?? live.endpoint.sessionsDir;
+    const activeSession =
+      rawSession &&
+      typeof rawSession.startedAt === "string" &&
+      rawSession.startedAt.trim().length > 0 &&
+      typeof rawSession.wallDurationSeconds === "number" &&
+      typeof rawSession.activePlaySeconds === "number" &&
+      typeof rawSession.pausedSeconds === "number"
+        ? {
+            startedAt: rawSession.startedAt,
+            timingPolicy: "exclude_singleplayer_pause" as const,
+            wallDurationSeconds: Math.max(0, Math.round(rawSession.wallDurationSeconds)),
+            activePlaySeconds: Math.max(0, Math.round(rawSession.activePlaySeconds)),
+            pausedSeconds: Math.max(0, Math.round(rawSession.pausedSeconds)),
+            ...(typeof rawSession.paused === "boolean" ? { paused: rawSession.paused } : {}),
+            ...(effectiveSessionsDir ? { sessionsDir: effectiveSessionsDir } : {}),
+          }
+        : undefined;
+
     return {
       worldId: live.worldId,
       sessionId: live.sessionId,
@@ -1606,6 +1649,7 @@ export class AimMcpDataSource implements GameDataSource {
           recipes: "partial_modded",
           notes,
         },
+        ...(activeSession ? { activeSession } : {}),
       },
     };
   }
@@ -1724,7 +1768,10 @@ export class AimMcpDataSource implements GameDataSource {
         },
         mainHand,
         lookingAt,
-        gamePaused: live.status.client?.screen === "PauseScreen",
+        gamePaused:
+          typeof live.status.client?.paused === "boolean"
+            ? live.status.client.paused
+            : live.status.client?.screen === "PauseScreen",
         equipment,
       },
     };

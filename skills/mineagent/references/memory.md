@@ -65,3 +65,28 @@
   - 上述内容带入新档前，仍须用新档的 `pack_get_profile` 与 `recipe_lookup` 复核版本和魔改是否一致。
 - **严格限定单一 `worldId`**：
   - 已建设施、基地坐标与维度、实时库存、任务进度、当前目标、暂缓事项、未解决问题以及世界级 `- **建设偏好**`。
+
+## 7. 自动游玩日志与会话生命周期（`playlog_list` / `playlog_edit`）
+
+Advisor 在每个世界独立目录中维护 `.mineagent/worlds/<worldId>/playlog.json`（默认位于 `~/.mineagent/worlds/<worldId>/playlog.json`，与 `regions.json`、`networks.json` 并存），只做**按会话归档的游玩日志**，不取代单一主记忆源，也不另存一份会与 `WORLD.md` 冲突的「当前目标」。
+
+### 会话起止与暂停计时口径
+
+- **起止识别**：Bridge 在 `ServerStartedEvent` 开启会话（仅私密单机），在 `ServerStoppingEvent` 原子写出 `ended_normal` 事件后再清理状态、撤销 `active.json` 并 `detach`。短暂断线重连、`TIMEOUT`、`/reload`（仅递增 `dataRevision`）和单纯玩家登出事件均**不会提前结算会话**。
+- **计时口径（`exclude_singleplayer_pause`）**：单机按 Esc 暂停期间不计入有效游玩时长；记录同时保留 `wallDurationSeconds`（总墙钟时长）、`pausedSeconds`（单机暂停时长）与 `activePlaySeconds`（有效游玩时长）。
+- **正常退出 vs 异常退出**：
+  - 收到 `ended_normal`：进入 `pending_summary`（`exitKind: "normal_exit"`、`endTimeUncertain: false`），结束时间与时长明确。
+  - 游戏崩溃/强杀缺少结束事件：下次重连新会话时自动将遗留 `active` 转为 `pending_summary`（`exitKind: "abnormal_exit"`、`endedAt: null`、`endTimeUncertain: true`），向玩家说明结束时间不确定（可附 `lastHeartbeatAt`）。
+
+### 自动触发与离线补总结
+
+- **正常退出通知与离线保存**：Bridge 写出 `ended_normal` 后，运行中的 Advisor 会通过 MCP logging notification（`mineagent-playlog` / `playlog_pending_summary`）尝试通知宿主发起总结（仅后台摄取 `ended_normal` / `openedToLan`，不会用旧缓存 `sessionId` 将新开活跃会话误判为异常退出）。若此时 Bridge 已撤销连接（离线），宿主可直接凭已核实的 `{ worldId, targetSessionId }` 调用 `playlog_list` 与 `playlog_edit(action="save_summary"|"skip")` 立即完成落盘（返回 `offlineMode: true`；离线模式下仍拒绝 `note` 与跨档操作）。
+- **宿主无法主动唤起或退出时助手未启动**：Bridge 的事件文件持久保留在 `sessionsDir`（默认 `~/.mineagent/sessions/session-<worldSessionId>.json`；若 Bridge 使用 `-Dmineagent.sessionsDir` 覆盖，会通过 `active.json` 与 `mc_status.session.sessionsDir` 自动与 Advisor 对齐）。下次进入同一存档调用 `pack_get_profile` 时，Advisor 会自动摄取该事件并在 `data.playLog.pendingSummaryCount` 中提示，Agent 随后调用 `playlog_list(status="pending_summary")` 读取已保存的草稿、时长与任务变化，再调用 `playlog_edit(action="save_summary")` 补总结一次。
+- **状态区分与去重**：严格区分 `active`（游玩中）、`pending_summary`（待总结）、`saved`（已保存）和 `skipped`（已按「别记」跳过或开放局域网后退役 `opened_to_lan`）。按 `(worldId, sessionId)` 严格去重，重复结束通知不会把 `saved` 回退为 `pending_summary`，重复 `save_summary` 返回 `duplicate: true`。
+
+### 与单一主记忆源和「别记」的边界
+
+- **主记忆源兼容**：`save_summary` 返回的 `worldArchiveMarkdownLine` 含 `[session:<sessionId>]` 标识，可按 `mergePlayLogIntoWorldMarkdown` 语义幂等追加到 `WORLD.md` 的 `## 历史记录`（保留玩家手动编辑的头部字段与自定义小节）。
+- **任务进度变化**：有 FTB Quests / LYM-13 任务进度时自动带入 `newlyCompleted`（保留 64 位字符串 ID，并剥离原始 MC 颜色格式码）；无任务 Mod 时 `questProgress.available: false` 仍可正常记录进展、故障处理、遗留问题和下一步。
+- **禁止保存的内容**：`playlog_edit` 对 `note`、`summary`、`issuesResolved`、`openIssues`、`nextSteps` 以及 `questProgress`（含 `teamName`、`note`、任务标题/章节）统一拒绝写入令牌（`Bearer ...`）、连接配置文件名（`mineagent.json`、`active.json`）、本地端点地址、原始背包快照和多轮原始对话转录。
+- **「别记」约定与目标选择规则**：玩家明确说「别记」时，不记录草稿也不保存总结。在线调用 `playlog_edit(action="skip", reason="user_do_not_record")` 且省略 `targetSessionId` 时，**固定只清空并跳过当前活跃会话**，不会误清任何历史 `pending_summary`；若需跳过某条历史待总结，必须显式传入 `targetSessionId`（离线时也必须显式传入 `targetSessionId`）。开放局域网（`openedToLan: true`）后，已存档的该活跃会话会被退役为 `skipped (opened_to_lan)` 并清空草稿。

@@ -114,3 +114,5 @@ codex exec --json "检查当前存档并算 10 块铁板还需要多少铁锭。
 | **工作区文件方式（推荐）** | 保持工作区可写，Agent 维护 `.mineagent/worlds/<worldId>/WORLD.md` | 按 `worldId` 物理分文件，确定性读写；当前状态与 `## 历史记录` 清晰分离；玩家可直接查看编辑 | 每次更新前须先读取原文并核对文件内 `worldId` 与 `pack_get_profile().worldId` 一致 |
 | **Codex 原生记忆（`features.memories`）** | 在配置或命令行启用 `--enable memories`（或 `features.memories = true`） | 由 Codex 原生管理跨会话记忆与自动归纳 | 原生记忆（如 `memories_1.sqlite`）若未按 `worldId` 分库，存在跨存档混入风险：必须要求每条记忆携带 `[MineAgent][world:<worldId>]` 标识，并在召回后逐条核对 `worldId`，归属不清的记录一律跳过，关键目标须向玩家核实 |
 | **仅会话模式** | 使用 `--ephemeral` 或在只读沙箱下运行，且不写入工作区文件 | 零副作用、不留状态；适合临时算料或公共设备 | 每次对话仅依赖当前上下文与实时 MCP 游戏数据，Agent 须明确告知本轮未持久化保存 |
+
+> **自动游玩日志提示**：Codex CLI 若无法在游戏退出时被后台 MCP 通知主动唤起，下次重新进入同一存档并调用 `pack_get_profile` 时，会自动检出 `data.playLog.pendingSummaryCount` 并通过 `playlog_list` / `playlog_edit` 完成补总结（与单一主记忆源配合，不另存冲突的当前目标）。
