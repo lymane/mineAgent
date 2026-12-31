@@ -433,6 +433,8 @@ final class DiagnosisPonderPlayer {
             o.addProperty("unavailableReason", ownerApi.unavailableReason());
         }
         o.addProperty("engineInitialized", engine != null);
+        o.addProperty("playerFeatureEnabled", RuntimeFeatures.enabled(RuntimeFeature.PLAYER));
+        o.addProperty("playerEnhancedActive", RuntimeFeatures.playerEnabled());
         o.addProperty("emptySpaceOutlineFallback", emptySpaceOutlineFallback);
         o.addProperty("compileCount", st.compileCount());
         o.addProperty("openCount", st.openCount());

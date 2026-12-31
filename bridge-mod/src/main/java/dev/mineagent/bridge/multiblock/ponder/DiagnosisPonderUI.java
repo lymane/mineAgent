@@ -1,6 +1,12 @@
 package dev.mineagent.bridge.multiblock.ponder;
 
 import com.nododiiiii.ponderer.runtime.api.CompilationResult;
+import com.nododiiiii.ponderer.runtime.api.PonderSceneViewOffsetAccess;
+import com.nododiiiii.ponderer.runtime.api.RuntimeFeature;
+import com.nododiiiii.ponderer.runtime.api.RuntimeFeatures;
+import com.nododiiiii.ponderer.runtime.viewer.PonderFreePreview;
+import com.nododiiiii.ponderer.runtime.viewer.PonderUiPreviewAccess;
+import dev.mineagent.bridge.MineAgentBridge;
 import dev.mineagent.bridge.multiblock.BlockCoord;
 import dev.mineagent.bridge.multiblock.PonderSceneSpec;
 import net.createmod.ponder.api.PonderPalette;
@@ -33,6 +39,7 @@ public final class DiagnosisPonderUI extends PonderUI {
     private final Runnable onReplay;
     private final Runnable onClosed;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private AutoCloseable playerEnhancementLease;
     private boolean started;
 
     public DiagnosisPonderUI(
@@ -56,12 +63,38 @@ public final class DiagnosisPonderUI extends PonderUI {
 
     @Override
     protected void init() {
+        acquirePlayerEnhancements();
         super.init();
         if (!started) {
             started = true;
             PonderScene scene = compiled.scene();
             if (scene != null) {
                 scene.begin();
+            }
+        }
+    }
+
+    private void acquirePlayerEnhancements() {
+        if (playerEnhancementLease != null || closed.get()) {
+            return;
+        }
+        if (RuntimeFeatures.enabled(RuntimeFeature.PLAYER)) {
+            try {
+                playerEnhancementLease = RuntimeFeatures.requestPlayerEnhancements("mineagent:diagnosis");
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] failed to request Ponderer Lib player enhancements: {}", t.toString());
+            }
+        }
+    }
+
+    private void releasePlayerEnhancements() {
+        AutoCloseable lease = playerEnhancementLease;
+        playerEnhancementLease = null;
+        if (lease != null) {
+            try {
+                lease.close();
+            } catch (Throwable t) {
+                MineAgentBridge.LOG.warn("[mineagent] failed to release Ponderer Lib player enhancements: {}", t.toString());
             }
         }
     }
@@ -93,6 +126,15 @@ public final class DiagnosisPonderUI extends PonderUI {
     protected void replay() {
         PonderScene scene = getActiveScene();
         if (scene != null) {
+            if ((Object) this instanceof PonderUiPreviewAccess previewAccess) {
+                PonderFreePreview freePreview = previewAccess.ponderer$getFreePreview();
+                if (freePreview != null) {
+                    freePreview.stop();
+                }
+            }
+            if ((Object) scene instanceof PonderSceneViewOffsetAccess viewOffset) {
+                viewOffset.ponderer$resetViewOffset();
+            }
             scene.getWorld().restore();
             scene.begin();
             onReplay.run();
@@ -123,7 +165,11 @@ public final class DiagnosisPonderUI extends PonderUI {
                 compiled.playback().close();
             }
         } finally {
-            onClosed.run();
+            try {
+                releasePlayerEnhancements();
+            } finally {
+                onClosed.run();
+            }
         }
     }
 
