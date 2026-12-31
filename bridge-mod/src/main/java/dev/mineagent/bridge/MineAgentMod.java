@@ -32,6 +32,7 @@ public final class MineAgentMod {
                 ClientSupport.get();
                 MapSupport.initClient();
             }
+            MultiblockSupport.init();
             MineAgentBridge.startHttp();
         } catch (Throwable t) {
             MineAgentBridge.LOG.error("[mineagent] failed to start HTTP bridge; game will still load", t);

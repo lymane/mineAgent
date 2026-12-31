@@ -4,8 +4,11 @@ param(
     [string]$Libraries = 'E:\minecraft\异界生活幻想v1.33\.minecraft\libraries',
     [string]$ModLibs = 'E:\minecraft\异界生活幻想v1.33\.minecraft\versions\All the Mods 10：To the Sky   ATM10SKY\mods',
     [string]$InstallTo = '',
+    [string]$PondererLibJar = '',
     [switch]$SkipMissingMapMods,
-    [switch]$SkipMissingStorageMods
+    [switch]$SkipMissingStorageMods,
+    [switch]$SkipMissingCreateMods,
+    [switch]$SkipMissingPonderMods
 )
 
 $ErrorActionPreference = 'Stop'
@@ -157,6 +160,100 @@ if ($rsJar) {
     Write-Host "Using RS2 jar: $($rsJar.Name)" -ForegroundColor DarkGray
 }
 
+function Extract-JarJarEntry {
+    param([string]$OuterJar, [string]$EntryPattern, [string]$DestDir)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($OuterJar)
+    try {
+        $entry = $zip.Entries | Where-Object { $_.FullName -like $EntryPattern } | Sort-Object FullName -Descending | Select-Object -First 1
+        if (-not $entry) { return $null }
+        $destPath = Join-Path $DestDir $entry.Name
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+        return $destPath
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+$hasCreateJar = $false
+$extractedPonderJar = $null
+if ($SkipMissingCreateMods) {
+    Write-Host "Skipping Create multiblock adapter compilation (-SkipMissingCreateMods)" -ForegroundColor Yellow
+} else {
+    $createJar = Get-ChildItem $ModLibs -Filter 'create-*.jar' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^create-\d+\.\d+.*\.jar$' } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+    if ($createJar) {
+        $classpathJars += $createJar.FullName
+        $hasCreateJar = $true
+        Write-Host "Using Create jar: $($createJar.Name)" -ForegroundColor DarkGray
+        $extractedPonderJar = Extract-JarJarEntry $createJar.FullName 'META-INF/jarjar/ponder-neoforge-*.jar' $depJars
+        if ($extractedPonderJar) {
+            Write-Host "Extracted Ponder jar from Create: $(Split-Path $extractedPonderJar -Leaf)" -ForegroundColor DarkGray
+        }
+        $extractedFlywheelJar = Extract-JarJarEntry $createJar.FullName 'META-INF/jarjar/flywheel-neoforge-*.jar' $depJars
+        if ($extractedFlywheelJar) {
+            $classpathJars += $extractedFlywheelJar
+            Write-Host "Extracted Flywheel jar from Create: $(Split-Path $extractedFlywheelJar -Leaf)" -ForegroundColor DarkGray
+        }
+    } else {
+        throw "Optional integration jar 'create-*.jar' not found in '$ModLibs'. Pass -ModLibs <instance/mods> or -SkipMissingCreateMods."
+    }
+}
+
+$hasPonderJar = $false
+$hasPondererLibJar = $false
+$hasPonderPlaybackJars = $false
+if ($SkipMissingPonderMods) {
+    Write-Host "Skipping Ponder/Ponderer Lib diagnosis playback adapter compilation (-SkipMissingPonderMods)" -ForegroundColor Yellow
+} else {
+    $resolvedPondererLib = $null
+    if ($PondererLibJar) {
+        if (-not (Test-Path -LiteralPath $PondererLibJar)) {
+            throw "Specified -PondererLibJar not found: '$PondererLibJar'"
+        }
+        $resolvedPondererLib = (Get-Item -LiteralPath $PondererLibJar).FullName
+    } else {
+        $plHit = Get-ChildItem $ModLibs -Filter 'pondererlib-*.jar' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($plHit) { $resolvedPondererLib = $plHit.FullName }
+    }
+
+    if ($resolvedPondererLib) {
+        $classpathJars += $resolvedPondererLib
+        $hasPondererLibJar = $true
+        Write-Host "Using Ponderer Lib jar: $(Split-Path $resolvedPondererLib -Leaf)" -ForegroundColor DarkGray
+    }
+
+    $ponderJar = $extractedPonderJar
+    if (-not $ponderJar) {
+        $pHit = Get-ChildItem $ModLibs -Filter '*ponder*.jar' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^[Pp]onder-[Nn]eo[Ff]orge-.*\.jar$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($pHit) { $ponderJar = $pHit.FullName }
+    }
+    if (-not $ponderJar -and $resolvedPondererLib) {
+        $ponderJar = Extract-JarJarEntry $resolvedPondererLib 'META-INF/jarjar/*ponder*.jar' $depJars
+    }
+    if ($ponderJar) {
+        $classpathJars += $ponderJar
+        $hasPonderJar = $true
+        Write-Host "Using Ponder jar: $(Split-Path $ponderJar -Leaf)" -ForegroundColor DarkGray
+    }
+
+    if ($hasPonderJar -and $hasPondererLibJar) {
+        $hasPonderPlaybackJars = $true
+    } else {
+        $missing = @()
+        if (-not $hasPonderJar) { $missing += 'ponder' }
+        if (-not $hasPondererLibJar) { $missing += 'pondererlib' }
+        Write-Host "Skipping Ponder/Ponderer Lib diagnosis playback adapter compilation (missing: $($missing -join ', '); pass -PondererLibJar <path> or -SkipMissingPonderMods)" -ForegroundColor Yellow
+    }
+}
+
 $cp = ($classpathJars -join ';')
 
 if (Test-Path $classes) { Remove-Item $classes -Recurse -Force }
@@ -168,6 +265,8 @@ $sources = Get-ChildItem (Join-Path $root 'src\main\java') -Recurse -Filter '*.j
     if (-not $hasMapFrontiersJar -and $norm -match '/dev/mineagent/bridge/map/mapfrontiers/') { return $false }
     if (-not $hasAe2Jar -and $norm -match '/dev/mineagent/bridge/storage/ae2/') { return $false }
     if (-not $hasRsJar -and $norm -match '/dev/mineagent/bridge/storage/rs/') { return $false }
+    if (-not $hasCreateJar -and $norm -match '/dev/mineagent/bridge/multiblock/create/') { return $false }
+    if (-not $hasPonderPlaybackJars -and $norm -match '/dev/mineagent/bridge/multiblock/ponder/') { return $false }
     return $true
 } | ForEach-Object { $_.FullName }
 Write-Host "Compiling $($sources.Count) Java source files..." -ForegroundColor Cyan
