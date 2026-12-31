@@ -17,7 +17,8 @@ public final class ToolRegistry {
             "mc_status", "mc_inventory", "mc_recipe", "mc_quests", "mc_knowledge",
             "mc_inspect_block", "mc_equipment", "mc_scan_nearby",
             "mc_scan_region", "mc_map_import_frontiers", "mc_network_list",
-            "mc_network_inventory", "mc_network_patterns", "mc_network_jobs");
+            "mc_network_inventory", "mc_network_patterns", "mc_network_jobs",
+            "world_validate_multiblock");
 
     static boolean readsOnly(String name) {
         return READ_ONLY.contains(name);

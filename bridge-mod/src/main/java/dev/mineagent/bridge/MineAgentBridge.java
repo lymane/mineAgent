@@ -34,6 +34,7 @@ public final class MineAgentBridge {
             ReadOnlyTools.registerAll(TOOLS);
             CommandTools.registerAll(TOOLS);
             PrivateQuestTools.registerAll(TOOLS);
+            MultiblockValidationTools.registerAll(TOOLS);
             dev.mineagent.bridge.pattern.PatternOutputterTools.registerAll(TOOLS);
             toolsRegistered = true;
         }
