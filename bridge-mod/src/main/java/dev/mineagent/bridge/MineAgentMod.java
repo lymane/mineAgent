@@ -93,6 +93,7 @@ public final class MineAgentMod {
                 client.clearHighlights();
             }
             MapSupport.clearJourneyMapOverlays();
+            MultiblockSupport.releasePonderRuntime();
             // Withdraw discovery pointer before detaching the server facade.
             BridgeDiscovery.withdraw();
             GameBridge.detach();
