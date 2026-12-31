@@ -50,6 +50,12 @@ public final class CreateTankAdapterTest {
                 CreateTankAdapterTest::missingBlockAndAllAirPreserveBothStatusFields);
         test("assembler_with_controller_observer_attaches_observation_immutably",
                 CreateTankAdapterTest::assemblerWithControllerObserverAttachesObservationImmutably);
+        test("controller_claiming_air_cell_is_conflict_unknown",
+                CreateTankAdapterTest::controllerClaimingAirCellIsConflictUnknown);
+        test("overlapping_controller_bounds_is_conflict_unknown_vs_disjoint_not_formed",
+                CreateTankAdapterTest::overlappingControllerBoundsIsConflictUnknownVsDisjointNotFormed);
+        test("controller_map_key_pos_mismatch_is_conflict_unknown",
+                CreateTankAdapterTest::controllerMapKeyPosMismatchIsConflictUnknown);
 
         System.out.println("SUMMARY: passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -339,19 +345,33 @@ public final class CreateTankAdapterTest {
     }
 
     private static void missingBlockAndAllAirPreserveBothStatusFields() {
-        // Case 1: 35 tanks + 1 air + split controllers -> INVALID + NOT_FORMED.
+        // Case 1: 35 tanks + 1 air gap at [102,66,201] with realistic disjoint segments -> INVALID + NOT_FORMED.
         BlockCoord gap = new BlockCoord(102, 66, 201);
         List<CellSample> gapCells = buildCells(Map.of(gap, CellSample.ofAir(new BlockCoord(2, 2, 1), gap, "minecraft:air")));
         List<TankMemberSample> gapMembers = new ArrayList<>();
         Map<BlockCoord, ControllerSample> gapControllers = new LinkedHashMap<>();
         for (CellSample c : gapCells) {
             if (c.readState() == CellSample.ReadState.BLOCK) {
-                BlockCoord col = new BlockCoord(c.worldPos().x(), 64, c.worldPos().z());
-                gapMembers.add(TankMemberSample.ok(c.worldPos(), col));
-                gapControllers.putIfAbsent(col, ControllerSample.ok(col, 1, 4, Axis.Y, null));
+                BlockCoord wp = c.worldPos();
+                if (wp.x() == 102 && wp.z() == 201) {
+                    if (wp.y() < 66) {
+                        BlockCoord lower = new BlockCoord(102, 64, 201);
+                        gapMembers.add(TankMemberSample.ok(wp, lower));
+                        gapControllers.putIfAbsent(lower, ControllerSample.ok(lower, 1, 2, Axis.Y, null));
+                    } else {
+                        BlockCoord upper = new BlockCoord(102, 67, 201);
+                        gapMembers.add(TankMemberSample.ok(wp, upper));
+                        gapControllers.putIfAbsent(upper, ControllerSample.ok(upper, 1, 1, Axis.Y, null));
+                    }
+                } else {
+                    BlockCoord col = new BlockCoord(wp.x(), 64, wp.z());
+                    gapMembers.add(TankMemberSample.ok(wp, col));
+                    gapControllers.putIfAbsent(col, ControllerSample.ok(col, 1, 4, Axis.Y, null));
+                }
             }
         }
         ControllerObservation gapObs = CreateTankAdapter.observe(BOX, gapCells, gapMembers, gapControllers, null);
+        assertEquals(ObservationStatus.AVAILABLE, gapObs.status(), "disjoint gap segments AVAILABLE");
         DiagnosisResult gapDiag = VALIDATOR.validate("diag_gap", snapshotOf(gapCells, gapObs));
         assertEquals(StructureStatus.INVALID, gapDiag.structureStatus(), "gap INVALID");
         assertEquals(FormationStatus.NOT_FORMED, gapDiag.formationStatus(), "gap NOT_FORMED");
@@ -393,6 +413,86 @@ public final class CreateTankAdapterTest {
         assertEquals(StructureStatus.VALID, diag.structureStatus(), "VALID");
         assertEquals(FormationStatus.FORMED, diag.formationStatus(), "FORMED");
         assertEquals(true, diag.isTargetFormed(), "formed");
+    }
+
+    private static void controllerClaimingAirCellIsConflictUnknown() {
+        BlockCoord gap = new BlockCoord(102, 66, 201); // local [2,2,1], layer 3
+        List<CellSample> cells = buildCells(Map.of(gap, CellSample.ofAir(new BlockCoord(2, 2, 1), gap, "minecraft:air")));
+        List<TankMemberSample> members = new ArrayList<>();
+        for (CellSample c : cells) {
+            if (!c.worldPos().equals(gap)) {
+                members.add(TankMemberSample.ok(c.worldPos(), FROM));
+            }
+        }
+        Map<BlockCoord, ControllerSample> controllers = Map.of(
+                FROM, ControllerSample.ok(FROM, 3, 4, Axis.Y, null));
+
+        ControllerObservation obs = CreateTankAdapter.observe(BOX, cells, members, controllers, null);
+        assertEquals(ObservationStatus.CONFLICT, obs.status(), "claiming air -> CONFLICT");
+        assertEquals("controller_bounds_block_conflict", obs.unavailableReason(), "conflict reason");
+        assertEquals(false, obs.groups().get(0).ready(), "group marked not ready");
+
+        DiagnosisResult diag = VALIDATOR.validate("diag_claim_air", snapshotOf(cells, obs));
+        assertEquals(StructureStatus.INVALID, diag.structureStatus(), "structureStatus INVALID");
+        assertEquals(FormationStatus.UNKNOWN, diag.formationStatus(), "formationStatus UNKNOWN");
+        assertEquals(1, diag.issues().size(), "gap issue preserved");
+        assertEquals(IssueType.MISSING_BLOCK, diag.issues().get(0).type(), "missing_block preserved");
+        assertEquals(gap, diag.issues().get(0).worldPos(), "gap worldPos preserved");
+        assertEquals(List.of(new MaterialRequirement(TANK, 1)), diag.materials(), "material preserved");
+    }
+
+    private static void overlappingControllerBoundsIsConflictUnknownVsDisjointNotFormed() {
+        BlockCoord ctrlA = new BlockCoord(100, 64, 200);
+        BlockCoord ctrlB = new BlockCoord(100, 66, 200);
+        List<CellSample> cells = buildCells(Map.of());
+        List<TankMemberSample> members = new ArrayList<>();
+        for (CellSample c : cells) {
+            BlockCoord owner = c.worldPos().y() <= 65 ? ctrlA : ctrlB;
+            members.add(TankMemberSample.ok(c.worldPos(), owner));
+        }
+
+        // Overlapping: A claims 3x4 (y=64..67), B claims 3x2 (y=66..67) -> CONFLICT / VALID / UNKNOWN.
+        Map<BlockCoord, ControllerSample> overlapping = new LinkedHashMap<>();
+        overlapping.put(ctrlA, ControllerSample.ok(ctrlA, 3, 4, Axis.Y, null));
+        overlapping.put(ctrlB, ControllerSample.ok(ctrlB, 3, 2, Axis.Y, null));
+        ControllerObservation overlapObs = CreateTankAdapter.observe(BOX, cells, members, overlapping, null);
+        assertEquals(ObservationStatus.CONFLICT, overlapObs.status(), "overlapping -> CONFLICT");
+        assertEquals("controller_bounds_owner_conflict", overlapObs.unavailableReason(), "overlap reason");
+        DiagnosisResult overlapDiag = VALIDATOR.validate("diag_overlap", snapshotOf(cells, overlapObs));
+        assertEquals(StructureStatus.VALID, overlapDiag.structureStatus(), "overlap VALID");
+        assertEquals(FormationStatus.UNKNOWN, overlapDiag.formationStatus(), "overlap UNKNOWN");
+
+        // Disjoint control: A claims 3x2 (y=64..65), B claims 3x2 (y=66..67) -> AVAILABLE / VALID / NOT_FORMED.
+        Map<BlockCoord, ControllerSample> disjoint = new LinkedHashMap<>();
+        disjoint.put(ctrlA, ControllerSample.ok(ctrlA, 3, 2, Axis.Y, null));
+        disjoint.put(ctrlB, ControllerSample.ok(ctrlB, 3, 2, Axis.Y, null));
+        ControllerObservation disjointObs = CreateTankAdapter.observe(BOX, cells, members, disjoint, null);
+        assertEquals(ObservationStatus.AVAILABLE, disjointObs.status(), "disjoint -> AVAILABLE");
+        DiagnosisResult disjointDiag = VALIDATOR.validate("diag_disjoint", snapshotOf(cells, disjointObs));
+        assertEquals(StructureStatus.VALID, disjointDiag.structureStatus(), "disjoint VALID");
+        assertEquals(FormationStatus.NOT_FORMED, disjointDiag.formationStatus(), "disjoint NOT_FORMED");
+        assertEquals("multiple_controller_groups", disjointDiag.formationReason(), "disjoint reason");
+    }
+
+    private static void controllerMapKeyPosMismatchIsConflictUnknown() {
+        BlockCoord ctrlA = new BlockCoord(100, 64, 200);
+        BlockCoord ctrlB = new BlockCoord(100, 66, 200);
+        List<CellSample> cells = buildCells(Map.of());
+        List<TankMemberSample> members = new ArrayList<>();
+        for (CellSample c : cells) {
+            members.add(TankMemberSample.ok(c.worldPos(), ctrlA));
+        }
+        Map<BlockCoord, ControllerSample> mismatched = Map.of(
+                ctrlA, ControllerSample.ok(ctrlB, 3, 4, Axis.Y, null));
+
+        ControllerObservation obs = CreateTankAdapter.observe(BOX, cells, members, mismatched, null);
+        assertEquals(ObservationStatus.CONFLICT, obs.status(), "key mismatch -> CONFLICT");
+        assertEquals("controller_key_pos_mismatch", obs.unavailableReason(), "mismatch reason");
+        assertEquals(false, obs.groups().get(0).ready(), "group not ready");
+
+        DiagnosisResult diag = VALIDATOR.validate("diag_key_mismatch", snapshotOf(cells, obs));
+        assertEquals(StructureStatus.VALID, diag.structureStatus(), "VALID");
+        assertEquals(FormationStatus.UNKNOWN, diag.formationStatus(), "UNKNOWN");
     }
 
     private static void assertEquals(Object expected, Object actual, String message) {

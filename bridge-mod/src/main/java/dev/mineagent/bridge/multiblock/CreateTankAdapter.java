@@ -235,6 +235,7 @@ public final class CreateTankAdapter {
         }
 
         Set<BlockCoord> seenMemberPositions = new HashSet<>(safeMembers.size() * 2);
+        Map<BlockCoord, BlockCoord> ownerByPos = new HashMap<>(safeMembers.size() * 2);
         Map<BlockCoord, List<BlockCoord>> membersByController = new TreeMap<>(COORD_YZX_ORDER);
 
         for (TankMemberSample member : safeMembers) {
@@ -252,9 +253,12 @@ public final class CreateTankAdapter {
                 continue;
             }
             switch (member.status()) {
-                case OK -> membersByController
-                        .computeIfAbsent(member.controllerPos(), ignored -> new ArrayList<>())
-                        .add(pos);
+                case OK -> {
+                    ownerByPos.put(pos, member.controllerPos());
+                    membersByController
+                            .computeIfAbsent(member.controllerPos(), ignored -> new ArrayList<>())
+                            .add(pos);
+                }
                 case UNREADABLE_CELL -> partialReason = firstNonNull(partialReason, "member_chunk_unloaded");
                 case BLOCK_ENTITY_MISSING -> partialReason = firstNonNull(partialReason, "tank_block_entity_not_ready");
                 case CONTROLLER_POS_MISSING -> partialReason = firstNonNull(partialReason, "controller_pos_missing");
@@ -284,6 +288,13 @@ public final class CreateTankAdapter {
             }
 
             ControllerSample cs = safeControllers.get(controllerPos);
+            if (cs != null && !controllerPos.equals(cs.controllerPos())) {
+                conflictReason = firstNonNull(conflictReason, "controller_key_pos_mismatch");
+                groups.add(new ControllerGroup(
+                        controllerPos, 0, 0, null, null, memberList.size(), inSelection, false,
+                        "controller_key_pos_mismatch"));
+                continue;
+            }
             if (cs == null || cs.status() == ControllerReadStatus.CHUNK_UNLOADED) {
                 partialReason = firstNonNull(partialReason, "controller_chunk_unloaded");
                 groups.add(new ControllerGroup(
@@ -362,6 +373,19 @@ public final class CreateTankAdapter {
                         continue;
                     }
 
+                    // Reverse-check readable cells inside (actualBounds ∩ targetBounds) without leaving
+                    // the selection or treating unreadable cells as conflicts.
+                    String coverageConflict = checkClaimedCoverage(
+                            controllerPos, actualBounds, targetBounds, cellByPos, ownerByPos);
+                    if (coverageConflict != null) {
+                        conflictReason = firstNonNull(conflictReason, coverageConflict);
+                        groups.add(new ControllerGroup(
+                                controllerPos, cs.width(), cs.height(), cs.mainAxis(), actualBounds,
+                                memberList.size(), inSelection, false,
+                                coverageConflict));
+                        continue;
+                    }
+
                     groups.add(new ControllerGroup(
                             controllerPos, cs.width(), cs.height(), cs.mainAxis(), actualBounds,
                             memberList.size(), inSelection, true, cs.note()));
@@ -376,6 +400,45 @@ public final class CreateTankAdapter {
             return new ControllerObservation(ObservationStatus.PARTIAL, normalizedSource, groups, partialReason);
         }
         return ControllerObservation.available(normalizedSource, groups);
+    }
+
+    private static String checkClaimedCoverage(
+            BlockCoord controllerPos,
+            BlockBox actualBounds,
+            BlockBox targetBounds,
+            Map<BlockCoord, CellSample> cellByPos,
+            Map<BlockCoord, BlockCoord> ownerByPos
+    ) {
+        int ixMin = Math.max(actualBounds.origin().x(), targetBounds.origin().x());
+        int ixMax = Math.min(actualBounds.max().x(), targetBounds.max().x());
+        int iyMin = Math.max(actualBounds.origin().y(), targetBounds.origin().y());
+        int iyMax = Math.min(actualBounds.max().y(), targetBounds.max().y());
+        int izMin = Math.max(actualBounds.origin().z(), targetBounds.origin().z());
+        int izMax = Math.min(actualBounds.max().z(), targetBounds.max().z());
+
+        if (ixMin > ixMax || iyMin > iyMax || izMin > izMax) {
+            return null;
+        }
+        for (int y = iyMin; y <= iyMax; y++) {
+            for (int z = izMin; z <= izMax; z++) {
+                for (int x = ixMin; x <= ixMax; x++) {
+                    BlockCoord pos = new BlockCoord(x, y, z);
+                    CellSample cell = cellByPos.get(pos);
+                    if (cell == null || cell.isUnreadable()) {
+                        continue;
+                    }
+                    if (cell.readState() != CellSample.ReadState.BLOCK
+                            || !FluidTankValidator.MACHINE_ID.equals(cell.blockId())) {
+                        return "controller_bounds_block_conflict";
+                    }
+                    BlockCoord actualOwner = ownerByPos.get(pos);
+                    if (actualOwner != null && !actualOwner.equals(controllerPos)) {
+                        return "controller_bounds_owner_conflict";
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static String firstNonNull(String existing, String candidate) {
