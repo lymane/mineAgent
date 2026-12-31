@@ -118,6 +118,7 @@ public final class ReadOnlyTools {
                     storage.addProperty("rs2Installed", StorageNetworkSupport.hasRs2());
                     storage.addProperty("rs2Ready", StorageNetworkSupport.isRs2Ready());
                     bridge.add("storage", storage);
+                    bridge.add("multiblock", MultiblockSupport.statusJson());
                     snap.add("bridge", bridge);
                     return McpResult.text(Json.GSON.toJson(snap));
                 });
