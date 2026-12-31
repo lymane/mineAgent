@@ -60,3 +60,9 @@ Write-Host "Running CreateTankAdapterTest..." -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) {
     throw "CreateTankAdapterTest failed with exit code $LASTEXITCODE"
 }
+
+Write-Host "Running DiagnosisLifecycleTest..." -ForegroundColor Cyan
+& "$jdk\bin\java.exe" -cp $testClasses dev.mineagent.bridge.multiblock.DiagnosisLifecycleTest
+if ($LASTEXITCODE -ne 0) {
+    throw "DiagnosisLifecycleTest failed with exit code $LASTEXITCODE"
+}
