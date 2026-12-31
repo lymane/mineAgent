@@ -92,7 +92,7 @@ public final class QuestApiImpl implements QuestApi {
     private volatile boolean pendingMount;
     private volatile boolean pendingRemount;
     private volatile String corruptedDefError;
-    private PrivateChapterDef activeDef;
+    private volatile PrivateChapterDef activeDef;
     private long activeChapterId;
     private long syntheticBlockerQuestId;
     private final Map<String, Set<String>> injectedTranslations = new HashMap<>();
@@ -325,8 +325,10 @@ public final class QuestApiImpl implements QuestApi {
 
             JsonArray completed = Json.arr();
             int[] totalCount = new int[]{0};
+            Set<Long> seenIds = new HashSet<>();
             file.forAllQuests(quest -> {
                 if (syntheticBlockerQuestId != 0L && quest.getId() == syntheticBlockerQuestId) return;
+                if (!seenIds.add(quest.getId())) return;
                 totalCount[0]++;
                 if (data.getCompletedTime(quest.getId()).isPresent()) {
                     JsonObject entry = Json.obj();
@@ -337,6 +339,39 @@ public final class QuestApiImpl implements QuestApi {
                     completed.add(entry);
                 }
             });
+
+            // Read-only fallback for private quests that are temporarily detached during LevelEvent.Save
+            // (pendingRemount) or not yet mounted at very early player login (pendingMount).
+            // Never remount into ServerQuestFile here so save/shutdown isolation remains strictly untouched.
+            PrivateChapterDef detachedDef = this.activeDef;
+            if (detachedDef == null && pendingMount) {
+                MinecraftServer server = GameBridge.server();
+                if (server != null) {
+                    LoadResult loaded = loadPrivateDef(server);
+                    if (loaded.state == LoadState.LOADED && loaded.def != null) {
+                        detachedDef = loaded.def;
+                    }
+                }
+            }
+            if (detachedDef != null && detachedDef.quests != null) {
+                String privateChapterTitle = stripFormatting(
+                        detachedDef.chapterTitle == null || detachedDef.chapterTitle.isBlank()
+                                ? DEFAULT_CHAPTER_TITLE
+                                : detachedDef.chapterTitle
+                );
+                for (PrivateQuestDef qd : detachedDef.quests) {
+                    if (qd == null || qd.id == 0L || !seenIds.add(qd.id)) continue;
+                    totalCount[0]++;
+                    if (data.getCompletedTime(qd.id).isPresent()) {
+                        JsonObject entry = Json.obj();
+                        entry.addProperty("id", String.valueOf(qd.id));
+                        String qTitle = qd.title == null || qd.title.isBlank() ? String.valueOf(qd.id) : qd.title;
+                        entry.addProperty("title", stripFormatting(qTitle));
+                        entry.addProperty("chapter", privateChapterTitle);
+                        completed.add(entry);
+                    }
+                }
+            }
 
             JsonObject out = Json.obj();
             out.addProperty("available", true);
